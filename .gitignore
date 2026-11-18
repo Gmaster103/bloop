@@ -1,0 +1,13 @@
+# Rust
+/target
+**/target
+Cargo.lock.bak
+
+# Superpowers (brainstorm mockups, SDD workspace)
+.superpowers/
+
+# Local tooling
+*.pdb
+*.ilk
+.vs/
+.idea/
