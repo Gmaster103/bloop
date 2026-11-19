@@ -2,6 +2,7 @@
 
 pub mod clock;
 pub mod color;
+pub mod ring;
 
 #[test]
 fn ffmpeg_has_required_encoders() {
