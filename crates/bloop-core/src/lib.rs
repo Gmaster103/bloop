@@ -1,5 +1,7 @@
 //! bloop core types and pipeline.
 
+pub mod color;
+
 #[test]
 fn ffmpeg_has_required_encoders() {
     let codecs = ffmpeg_next::codec::encoder::find_by_name("hevc_nvenc");
