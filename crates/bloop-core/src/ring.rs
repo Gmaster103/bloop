@@ -63,17 +63,21 @@ impl RingIndex {
         }
     }
 
-    /// Append a sealed segment, then evict the oldest segments that push the
-    /// span past the replay length. Returns the evicted segments in eviction
-    /// order.
+    /// Append a sealed segment, then evict the oldest segments that are no
+    /// longer needed to keep a full replay window. Returns the evicted segments
+    /// in eviction order.
     ///
     /// At least two segments are always kept: with coarse segments, evicting to
-    /// one would leave a clip that is entirely boundary.
+    /// one would leave a clip that is entirely boundary. The kept span is at
+    /// least `replay_ns` whenever the pushed history can provide it, and at most
+    /// `replay_ns` plus one segment.
     pub fn push(&mut self, seg: Segment) -> Vec<Segment> {
         self.segments.push(seg);
 
         let mut evicted = Vec::new();
-        while self.segments.len() > 2 && self.len_ns() > self.replay_ns {
+        while self.segments.len() > 2
+            && self.segments.last().unwrap().end_ns - self.segments[1].start_ns >= self.replay_ns
+        {
             evicted.push(self.segments.remove(0));
         }
         evicted
@@ -177,22 +181,13 @@ mod tests {
         }
     }
 
-    /// Build a ring directly, bypassing eviction, so a plan test can hold more
-    /// history than `push` would keep for the same replay length.
-    fn ring_with(replay_s: i64, segments: Vec<Segment>) -> RingIndex {
-        RingIndex {
-            replay_ns: replay_s * SEC,
-            segments,
-        }
-    }
-
     #[test]
     fn plan_covers_the_requested_window() {
         // 10 segments of 10 s each; replay 45 s; newest 100 s.
-        let segments = (0..10_i64)
-            .map(|i| segment(i as u64, i * 10, i * 10 + 10))
-            .collect::<Vec<_>>();
-        let ring = ring_with(45, segments);
+        let mut ring = RingIndex::new(45 * SEC);
+        for i in 0..10_i64 {
+            let _ = ring.push(segment(i as u64, i * 10, i * 10 + 10));
+        }
 
         let plan = ring.plan_clip(100 * SEC).expect("a full ring plans a clip");
 
@@ -209,6 +204,31 @@ mod tests {
         );
         assert_eq!(plan.interior.first().map(|s| s.start_ns), Some(60 * SEC));
         assert_eq!(plan.interior.last().map(|s| s.end_ns), Some(90 * SEC));
+    }
+
+    #[test]
+    fn push_keeps_a_full_replay_window() {
+        // Replay 45 s; ten 10 s segments. The ring keeps the newest 50 s: a full
+        // replay window plus the boundary segment.
+        let mut ring = RingIndex::new(45 * SEC);
+        let mut evicted = Vec::new();
+        for i in 0..10_i64 {
+            evicted.extend(ring.push(segment(i as u64, i * 10, i * 10 + 10)));
+        }
+
+        assert!(ring.len_ns() >= 45 * SEC);
+        assert_eq!(
+            evicted.iter().map(|s| s.index).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            ring.segments().iter().map(|s| s.index).collect::<Vec<_>>(),
+            [5, 6, 7, 8, 9]
+        );
+
+        let plan = ring.plan_clip(100 * SEC).expect("a full ring plans a clip");
+        assert!(!plan.truncated);
+        assert_eq!(plan.start_ns, 55 * SEC);
     }
 
     #[test]
