@@ -16,7 +16,7 @@
 
 - Windows 10 2004+ floor. Display capture, HDR, and simple audio need 2004+; per-process audio is build 20348+ (Windows 11) and is not in this plan.
 - All first-party code is Rust. FFmpeg, D3D11, and Windows APIs are called through FFI and are not reimplemented.
-- Licence GPL-2.0. FFmpeg must be built `--enable-gpl --disable-version3`, with libplacebo present, and must report `hevc_nvenc`, `h264_nvenc`, and `h264_amf`.
+- Licence GPL-3.0-or-later (`license = "GPL-3.0-or-later"` in every manifest). FFmpeg must be a GPL shared build with `--enable-gpl --enable-version3` and libplacebo present, and must report `hevc_nvenc`, `h264_nvenc`, and `h264_amf`.
 - No process injection, ever. No hooks into other processes.
 - Hardware encoding for HDR masters (NVENC, AMF, QuickSync, AV1 where available). x264 is permitted only as an 8-bit SDR fallback and cannot produce HDR.
 - A colour-metadata mismatch at any stage is a **hard error**, never a warning.
@@ -63,7 +63,7 @@ cd /d/dev/bloop && git init && git add . && git commit -m "chore: initial commit
 
 - [ ] **Step 2: Create the workspace and pin the toolchain**
 
-`Cargo.toml` declares a virtual workspace with members `crates/bloop-core`, `crates/bloop-platform`, `crates/bloop-store`, `crates/bloop-cli`, workspace resolver `"2"`, and `[workspace.package] edition = "2021"`, `version = "0.1.0"`, `license = "GPL-2.0-only"`.
+`Cargo.toml` declares a virtual workspace with members `crates/bloop-core`, `crates/bloop-platform`, `crates/bloop-store`, `crates/bloop-cli`, workspace resolver `"2"`, and `[workspace.package] edition = "2021"`, `version = "0.1.0"`, `license = "GPL-3.0-or-later"`.
 
 `rust-toolchain.toml` pins a stable channel with `rustfmt` and `clippy`.
 

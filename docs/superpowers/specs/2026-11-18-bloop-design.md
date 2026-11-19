@@ -2,7 +2,7 @@
 
 Date: 2026-11-18
 Status: draft, revised after builder review
-License: GPL-2.0
+License: GPL-3.0-or-later (see §6.8)
 Platform: Windows 10 2004+ / Windows 11 (Linux is a future, non-blocking goal)
 
 ## 1. Intent
@@ -71,11 +71,12 @@ Things that would make this a failure even if it technically works:
 - **Rust.** All first-party code. FFmpeg, the hardware encoder SDKs, and the
   D3D11/Windows APIs are C/C++ libraries called through FFI; they are not
   reimplemented.
-- **GPL-2.0**, with a name/logo policy separate from the code licence. This
-  also settles the FFmpeg build: `--enable-gpl --disable-version3` (x264
-  available, GPLv3-only components excluded to stay GPLv2-compatible),
-  libplacebo included for tonemapping, statically linked into the single
-  binary, which GPL-2.0 makes straightforward.
+- **GPL-3.0-or-later**, with a name/logo policy separate from the code
+  licence. This settles the FFmpeg build: the standard GPL shared build
+  (`--enable-gpl --enable-version3`, x264/x265 and libplacebo included) links
+  as-is. GPL-2.0 was the original intent, but every prebuilt GPL FFmpeg
+  distribution in wide use enables version3, and hand-building one to avoid it
+  is not a reasonable cost for a single developer.
 - **No process injection.** Capturing a game's swapchain by hooking is out.
 - **Hardware video encoding** for HDR masters (NVENC, AMF, QuickSync, and AV1
   where available). x264 is permitted as an 8-bit SDR fallback only, because
@@ -160,11 +161,17 @@ The mode is a setting. Switching it changes the stem layout of new clips only.
 
 ### 6.8 Licence
 
-GPL-2.0. MIT/Apache would have required an LGPL-only FFmpeg build (no x264,
-dynamic linking), which is more compliance work than the author wants, in
+GPL-3.0-or-later. MIT/Apache would have required an LGPL-only FFmpeg build (no
+x264, dynamic linking), which is more compliance work than the author wants, in
 exchange for adoption by parties the project does not need. GPL keeps the work
-open, matches the ecosystem, and lets one self-contained binary ship. The name
-and logo are explicitly *not* GPL-licensed; forks are asked to rename.
+open, matches the ecosystem, and lets one self-contained binary ship.
+
+Version 3 rather than 2 because the prebuilt GPL FFmpeg distributions in wide
+use — BtbN and Gyan alike — enable version3 components. Linking one into a
+GPL-2.0-only project would be inconsistent, and building FFmpeg from source to
+avoid it is a poor trade for a solo project. The practical difference for users
+is nil; copyleft is copyleft. The name and logo are explicitly *not*
+GPL-licensed; forks are asked to rename.
 
 ## 7. Architecture
 
