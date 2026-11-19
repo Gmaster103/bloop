@@ -1,0 +1,8 @@
+//! bloop core types and pipeline.
+
+#[test]
+fn ffmpeg_has_required_encoders() {
+    let codecs = ffmpeg_next::codec::encoder::find_by_name("hevc_nvenc");
+    assert!(codecs.is_some(), "hevc_nvenc missing from libavcodec");
+    assert!(ffmpeg_next::codec::encoder::find_by_name("h264_amf").is_some());
+}

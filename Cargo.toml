@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/bloop-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+# bloop-core depends on ffmpeg-next, but only its encoder-availability test refers to it so
+# far; the pipeline that consumes FFmpeg lands in later tasks. Without this the manifest lint
+# reports the dependency as unused.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
