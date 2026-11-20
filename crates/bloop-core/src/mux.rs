@@ -218,7 +218,7 @@ impl Drop for SegmentWriter {
 }
 
 /// The four colour fields FFmpeg stores on a codec parameter set.
-type RawColor = (
+pub(crate) type RawColor = (
     ffi::AVColorPrimaries,
     ffi::AVColorTransferCharacteristic,
     ffi::AVColorSpace,
@@ -226,7 +226,7 @@ type RawColor = (
 );
 
 /// The colour fields our validated [`ColorInfo`] must produce.
-fn raw_color(color: &ColorInfo) -> RawColor {
+pub(crate) fn raw_color(color: &ColorInfo) -> RawColor {
     let primaries = match color.primaries {
         ColorPrimaries::Bt709 => ffi::AVColorPrimaries::AVCOL_PRI_BT709,
         ColorPrimaries::Bt2020 => ffi::AVColorPrimaries::AVCOL_PRI_BT2020,

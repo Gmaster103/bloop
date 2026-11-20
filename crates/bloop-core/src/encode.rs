@@ -1,0 +1,288 @@
+//! Video encoders: capability probe plus the thin interface the pipeline drives.
+//!
+//! The probe is deliberately pessimistic. It opens each candidate encoder with
+//! the pixel format and profile the session would really use and keeps the first
+//! one that opens, so an HDR session can never end up in an 8-bit path: if no
+//! candidate accepts a 10-bit format, [`probe_encoder`] returns `None` and the
+//! caller must refuse to record rather than silently wash the colour out.
+//!
+//! Frames arrive as opaque GPU texture pointers. `bloop-core` never links the
+//! Windows APIs, so the platform crate hands over the texture address and the
+//! encoder implementation casts it to the driver type it needs.
+
+use std::error::Error as StdError;
+use std::ffi::c_void;
+use std::fmt;
+
+use ffmpeg::format::Pixel;
+use ffmpeg_next as ffmpeg;
+
+use crate::color::ColorInfo;
+use crate::mux::{raw_color, MuxError};
+
+/// Resolution the probe opens its candidates at. Any modern encoder that can do
+/// 1080p 10-bit can do the same at the session's size.
+const PROBE_WIDTH: u32 = 1920;
+/// See [`PROBE_WIDTH`].
+const PROBE_HEIGHT: u32 = 1080;
+/// Bitrate the probe configures, enough that a rate controller has real work.
+const PROBE_BITRATE: usize = 20_000_000;
+/// One second between keyframes, matching the ring buffer's contract.
+const PROBE_GOP: u32 = 30;
+
+/// Which encoder a session will use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderKind {
+    /// NVIDIA HEVC, hardware.
+    HevcNvenc,
+    /// AMD HEVC, hardware.
+    HevcAmf,
+    /// Intel HEVC, hardware.
+    HevcQsv,
+    /// NVIDIA AV1, hardware.
+    Av1Nvenc,
+    /// NVIDIA H.264, hardware, 8-bit only.
+    H264Nvenc,
+    /// AMD H.264, hardware, 8-bit only.
+    H264Amf,
+    /// Software H.264, the last resort for SDR sessions.
+    H264X264Sdr,
+}
+
+impl EncoderKind {
+    /// The lavc encoder name.
+    pub fn codec_name(self) -> &'static str {
+        match self {
+            EncoderKind::HevcNvenc => "hevc_nvenc",
+            EncoderKind::HevcAmf => "hevc_amf",
+            EncoderKind::HevcQsv => "hevc_qsv",
+            EncoderKind::Av1Nvenc => "av1_nvenc",
+            EncoderKind::H264Nvenc => "h264_nvenc",
+            EncoderKind::H264Amf => "h264_amf",
+            EncoderKind::H264X264Sdr => "libx264",
+        }
+    }
+
+    /// The container codec id this encoder produces.
+    pub fn codec_id(self) -> ffmpeg::codec::Id {
+        match self {
+            EncoderKind::HevcNvenc | EncoderKind::HevcAmf | EncoderKind::HevcQsv => {
+                ffmpeg::codec::Id::HEVC
+            }
+            EncoderKind::Av1Nvenc => ffmpeg::codec::Id::AV1,
+            EncoderKind::H264Nvenc | EncoderKind::H264Amf | EncoderKind::H264X264Sdr => {
+                ffmpeg::codec::Id::H264
+            }
+        }
+    }
+
+    /// Whether this encoder is the 8-bit software fallback.
+    pub fn is_software(self) -> bool {
+        matches!(self, EncoderKind::H264X264Sdr)
+    }
+}
+
+/// Everything an encoder needs to know before the first frame arrives.
+pub struct EncoderConfig {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Colour space the frames are in and the bitstream must be tagged with.
+    pub color: ColorInfo,
+    /// Target bitrate in bits per second.
+    pub bitrate_bps: u64,
+    /// Seconds between keyframes; the ring buffer needs one every second.
+    pub keyframe_interval_s: u32,
+    /// Frame rate cap, when the display refreshes faster than we encode.
+    pub cap_fps: Option<u32>,
+}
+
+/// One frame on the GPU, described without naming any Windows type.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameHandle {
+    /// Opaque driver texture pointer, valid until the capture session reuses it.
+    pub raw: *mut c_void,
+    /// Texture width in pixels.
+    pub width: u32,
+    /// Texture height in pixels.
+    pub height: u32,
+}
+
+// SAFETY: the pointer is an opaque GPU resource handle; ownership and lifetime
+// are agreed between the capture session and the encoder, not by Rust's aliasing
+// rules on the pointee.
+unsafe impl Send for FrameHandle {}
+
+/// A frame and the moment it was presented.
+#[derive(Debug, Clone, Copy)]
+pub struct Frame {
+    /// Presentation timestamp in nanoseconds, from the frame clock.
+    pub pts_ns: i64,
+    /// The GPU texture to encode.
+    pub handle: FrameHandle,
+}
+
+/// What can go wrong while encoding.
+#[derive(Debug)]
+pub enum EncodeError {
+    /// No encoder on this machine can produce the session's colour space.
+    NoEncoder,
+    /// The frame does not match the encoder's configuration.
+    Frame { width: u32, height: u32 },
+    /// libavcodec rejected a frame or produced no output.
+    Ffmpeg(ffmpeg::Error),
+    /// The segment writer refused an encoded packet.
+    Mux(MuxError),
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EncodeError::NoEncoder => {
+                formatter.write_str("no encoder on this machine can produce this colour space")
+            }
+            EncodeError::Frame { width, height } => {
+                write!(
+                    formatter,
+                    "frame is {width}x{height}, which the encoder cannot take"
+                )
+            }
+            EncodeError::Ffmpeg(error) => write!(formatter, "encoder failed: {error}"),
+            EncodeError::Mux(error) => write!(formatter, "segment write failed: {error}"),
+        }
+    }
+}
+
+impl StdError for EncodeError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            EncodeError::Ffmpeg(error) => Some(error),
+            EncodeError::Mux(error) => Some(error),
+            EncodeError::NoEncoder | EncodeError::Frame { .. } => None,
+        }
+    }
+}
+
+/// A running encoder, driven one frame at a time.
+pub trait VideoEncoder {
+    /// Hand one frame to the encoder. It may not emit a packet yet.
+    fn submit(&mut self, frame: &Frame) -> Result<(), EncodeError>;
+
+    /// Deliver every packet the encoder has ready, in order.
+    fn drain_into(
+        &mut self,
+        sink: &mut dyn FnMut(&ffmpeg::Packet) -> Result<(), MuxError>,
+    ) -> Result<(), EncodeError>;
+
+    /// The codec parameters the muxer needs, with colour metadata included.
+    fn stream_params(&self) -> &ffmpeg::codec::Parameters;
+}
+
+/// The first encoder that can really produce `color`, in preference order.
+///
+/// `None` means this machine cannot record this colour space: the caller must
+/// report that instead of falling back to 8-bit.
+pub fn probe_encoder(color: &ColorInfo) -> Option<EncoderKind> {
+    // `ffmpeg::init()` is idempotent and makes the codec table available.
+    ffmpeg::init().ok()?;
+
+    candidates(color)
+        .iter()
+        .copied()
+        .find(|kind| can_open(*kind, color))
+}
+
+/// The candidate list for a colour space, cheapest-to-lose first.
+fn candidates(color: &ColorInfo) -> &'static [EncoderKind] {
+    // HDR never includes an 8-bit or software encoder.
+    const HDR: &[EncoderKind] = &[
+        EncoderKind::HevcNvenc,
+        EncoderKind::HevcAmf,
+        EncoderKind::HevcQsv,
+        EncoderKind::Av1Nvenc,
+    ];
+    // SDR prefers the same hardware encoders, then adds 8-bit and software ones.
+    const SDR: &[EncoderKind] = &[
+        EncoderKind::HevcNvenc,
+        EncoderKind::HevcAmf,
+        EncoderKind::HevcQsv,
+        EncoderKind::Av1Nvenc,
+        EncoderKind::H264Nvenc,
+        EncoderKind::H264Amf,
+        EncoderKind::H264X264Sdr,
+    ];
+
+    if color.is_hdr() {
+        HDR
+    } else {
+        SDR
+    }
+}
+
+/// Open `kind` exactly as the session would, then throw it away.
+fn can_open(kind: EncoderKind, color: &ColorInfo) -> bool {
+    let Some(codec) = ffmpeg::encoder::find_by_name(kind.codec_name()) else {
+        return false;
+    };
+
+    let Ok(mut video) = ffmpeg::codec::context::Context::new_with_codec(codec)
+        .encoder()
+        .video()
+    else {
+        return false;
+    };
+
+    video.set_width(PROBE_WIDTH);
+    video.set_height(PROBE_HEIGHT);
+    video.set_format(pixel_format(kind, color));
+    video.set_gop(PROBE_GOP);
+    video.set_bit_rate(PROBE_BITRATE);
+    video.set_time_base(ffmpeg::Rational(1, PROBE_GOP as i32));
+
+    // Profile and colour fields are not exposed by every ffmpeg-next builder, so
+    // they are written straight onto the context, before it is opened.
+    let (primaries, transfer, space, range) = raw_color(color);
+    // SAFETY: `video` owns a live AVCodecContext until `open_as` consumes it.
+    unsafe {
+        let raw = video.as_mut_ptr();
+        (*raw).profile = profile(kind, color);
+        (*raw).color_primaries = primaries;
+        (*raw).color_trc = transfer;
+        (*raw).colorspace = space;
+        (*raw).color_range = range;
+    }
+
+    video.open_as(codec).is_ok()
+}
+
+/// The pixel format the session would give this encoder.
+fn pixel_format(kind: EncoderKind, color: &ColorInfo) -> Pixel {
+    match (kind, color.is_hdr()) {
+        // 10-bit hardware paths take P010; 8-bit paths take NV12.
+        (EncoderKind::H264Nvenc | EncoderKind::H264Amf | EncoderKind::H264X264Sdr, _) => {
+            Pixel::NV12
+        }
+        (_, true) => Pixel::P010LE,
+        (_, false) => Pixel::NV12,
+    }
+}
+
+/// The profile this encoder must claim to reach the session's bit depth.
+fn profile(kind: EncoderKind, color: &ColorInfo) -> i32 {
+    use ffmpeg::ffi;
+
+    match kind {
+        EncoderKind::HevcNvenc | EncoderKind::HevcAmf | EncoderKind::HevcQsv => {
+            if color.is_hdr() {
+                ffi::AV_PROFILE_HEVC_MAIN_10
+            } else {
+                ffi::AV_PROFILE_HEVC_MAIN
+            }
+        }
+        EncoderKind::Av1Nvenc => ffi::AV_PROFILE_AV1_MAIN,
+        EncoderKind::H264Nvenc | EncoderKind::H264Amf | EncoderKind::H264X264Sdr => {
+            ffi::AV_PROFILE_H264_HIGH
+        }
+    }
+}
