@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bloop-core"]
+members = ["crates/bloop-core", "crates/bloop-platform"]
 
 [workspace.package]
 version = "0.1.0"
