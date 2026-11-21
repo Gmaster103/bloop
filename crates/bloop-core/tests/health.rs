@@ -27,7 +27,7 @@ fn identical_samples_become_frozen_after_the_window() {
     let sample = changing_sample(0);
 
     assert_eq!(monitor.observe(0, &sample), Health::Ok);
-    assert_eq!(monitor.observe(1 * SEC, &sample), Health::Ok);
+    assert_eq!(monitor.observe(SEC, &sample), Health::Ok);
     assert_eq!(monitor.observe(16 * SEC, &sample), Health::Frozen);
 }
 
@@ -60,7 +60,7 @@ fn an_opaque_black_frame_is_still_black() {
     // arrives as 00 00 00 FF rather than four zero bytes.
     let mut monitor = HealthMonitor::new(15 * SEC);
     let mut sample = [0u8; SAMPLE_LEN];
-    for pixel in sample.chunks_exact_mut(4) {
+    for pixel in sample.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
 
@@ -72,7 +72,7 @@ fn a_sample_of_the_wrong_size_does_not_change_the_verdict() {
     let mut monitor = HealthMonitor::new(15 * SEC);
     assert_eq!(monitor.observe(0, &[0u8; 16]), Health::Ok);
 
-    let _ = monitor.observe(1 * SEC, &changing_sample(0));
+    let _ = monitor.observe(SEC, &changing_sample(0));
     assert_eq!(
         monitor.observe(2 * SEC, &[0u8; 3]),
         Health::Ok,

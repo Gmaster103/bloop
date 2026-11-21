@@ -8,6 +8,7 @@ use std::ptr;
 
 use bloop_core::color::ColorInfo;
 use bloop_core::encode::{EncodeError, EncoderConfig, Frame, FrameHandle, VideoEncoder};
+use bloop_core::health::{Health, SAMPLE_LEN};
 use bloop_core::mux::{MuxConfig, MuxError};
 use bloop_core::pipeline::{
     FrameSource, FrameSourceError, Pipeline, PipelineConfig, PipelineError, PipelineParts,
@@ -22,6 +23,7 @@ const SEC: i64 = 1_000_000_000;
 struct FakeSource {
     frames: RefCell<VecDeque<(ColorInfo, i64)>>,
     last_color: RefCell<ColorInfo>,
+    sample: Option<Vec<u8>>,
 }
 
 impl FakeSource {
@@ -29,6 +31,14 @@ impl FakeSource {
         Self {
             last_color: RefCell::new(frames[0].0),
             frames: RefCell::new(frames.into()),
+            sample: None,
+        }
+    }
+
+    fn with_sample(frames: Vec<(ColorInfo, i64)>, sample: Vec<u8>) -> Self {
+        Self {
+            sample: Some(sample),
+            ..Self::new(frames)
         }
     }
 }
@@ -58,6 +68,10 @@ impl FrameSource for FakeSource {
                     height: 240,
                 },
             }))
+    }
+
+    fn health_sample(&self) -> Option<Vec<u8>> {
+        self.sample.clone()
     }
 }
 
@@ -296,4 +310,38 @@ fn replay_length_outside_the_supported_range_is_rejected() {
         );
         assert!(result.is_ok(), "{replay_s} s must be accepted");
     }
+}
+
+#[test]
+fn health_is_sampled_on_schedule_and_does_not_gate_frames() {
+    let sdr = ColorInfo::sdr_709();
+    let frames: Vec<(ColorInfo, i64)> = (0..=8).map(|step| (sdr, step * 100 * MS)).collect();
+
+    let mut black = Pipeline::start(
+        config(temp_dir("health-black"), 10 * SEC),
+        fake_parts(FakeSource::with_sample(
+            frames.clone(),
+            vec![0u8; SAMPLE_LEN],
+        )),
+    )
+    .expect("the black pipeline starts");
+    let mut healthy = Pipeline::start(
+        config(temp_dir("health-ok"), 10 * SEC),
+        fake_parts(FakeSource::with_sample(frames, vec![0x40u8; SAMPLE_LEN])),
+    )
+    .expect("the healthy pipeline starts");
+
+    for _ in 0..9 {
+        black.tick().expect("a tick succeeds");
+        healthy.tick().expect("a tick succeeds");
+    }
+
+    assert_eq!(black.health(), Health::AllBlack);
+    assert_eq!(healthy.health(), Health::Ok);
+    assert_eq!(
+        black.counters().delivered,
+        healthy.counters().delivered,
+        "health must observe frames, never gate them"
+    );
+    assert_eq!(black.counters().delivered, 9);
 }

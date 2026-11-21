@@ -23,8 +23,15 @@ use ffmpeg_next as ffmpeg;
 use crate::clock::{Counters, FrameClock, Verdict};
 use crate::color::ColorInfo;
 use crate::encode::{EncodeError, EncoderConfig, Frame, VideoEncoder};
+use crate::health::{Health, HealthMonitor};
 use crate::mux::{MuxConfig, MuxError, SegmentWriter};
 use crate::ring::{ClipPlan, RingIndex, Segment};
+
+/// How often capture health is judged, in nanoseconds.
+pub const HEALTH_INTERVAL_NS: i64 = 250_000_000;
+
+/// How long a sample must stay byte-identical before capture is called frozen.
+pub const FROZEN_AFTER_NS: i64 = 15_000_000_000;
 
 /// Shortest replay length the buffer accepts: below this the ring cannot hold a
 /// keyframe-aligned window that is worth saving.
@@ -48,6 +55,16 @@ pub trait FrameSource {
     fn display_color(&self) -> ColorInfo;
     /// The next captured frame, or `None` when none is ready yet.
     fn next_frame(&self) -> Result<Option<Frame>, FrameSourceError>;
+
+    /// A small sample of the newest frame, for health checks, or `None` when the
+    /// source cannot produce one.
+    ///
+    /// The sample is 64x36 pixels of four bytes each, in BGRA or RGBA order. The
+    /// real source downscales on the GPU so this stays cheap; the default is for
+    /// sources that have no frames to sample.
+    fn health_sample(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Why a frame source failed.
@@ -258,6 +275,10 @@ pub struct Pipeline {
     /// Timestamp of the newest packet written, for clip planning.
     newest_ns: i64,
     next_index: u64,
+    /// Black and frozen detection over the captured frames.
+    health: HealthMonitor,
+    /// When the next sample is due, or `None` before the first frame.
+    next_health_ns: Option<i64>,
 }
 
 impl Pipeline {
@@ -279,7 +300,14 @@ impl Pipeline {
             session: None,
             newest_ns: 0,
             next_index: 0,
+            health: HealthMonitor::new(FROZEN_AFTER_NS),
+            next_health_ns: None,
         })
+    }
+
+    /// The current health verdict. Sampling never gates or drops a frame.
+    pub fn health(&self) -> Health {
+        self.health.health()
     }
 
     /// The current state.
@@ -312,6 +340,10 @@ impl Pipeline {
             Err(error) => return self.fail(PipelineError::Source(error)),
         };
 
+        // Health is judged off to the side: whatever it says, the frame follows
+        // exactly the path it would have followed without a sample.
+        self.sample_health(frame.pts_ns);
+
         // A colour change rebuilds before the first frame of the new space is
         // encoded, so no segment ever mixes the two.
         let rebuild = match self.session.as_ref() {
@@ -336,6 +368,24 @@ impl Pipeline {
                 Ok(()) => Ok(TickOutcome::Delivered),
                 Err(error) => self.fail(error),
             },
+        }
+    }
+
+    /// Sample capture health when the schedule says it is due.
+    fn sample_health(&mut self, now_ns: i64) {
+        let due = match self.next_health_ns {
+            None => true,
+            Some(next) => now_ns >= next,
+        };
+        if !due {
+            return;
+        }
+        // Advance from the scheduled time, not from the frame that happened to
+        // arrive, so a slow frame does not push the schedule late forever.
+        let scheduled = self.next_health_ns.unwrap_or(now_ns);
+        self.next_health_ns = Some(scheduled + HEALTH_INTERVAL_NS);
+        if let Some(sample) = self.source.health_sample() {
+            let _ = self.health.observe(now_ns, &sample);
         }
     }
 

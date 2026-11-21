@@ -105,6 +105,8 @@ impl HealthMonitor {
 /// every byte would never call such a frame black.
 fn is_black(sample: &[u8]) -> bool {
     sample
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|pixel| pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0)
 }
