@@ -40,6 +40,10 @@ pub struct SegmentWriter {
     path: PathBuf,
     stream_index: usize,
     time_base: Rational,
+    /// The time base the muxer settled on for the output stream. Matroska
+    /// stores milliseconds whatever the caller asked for, so packets have to be
+    /// rescaled from `time_base` before they are written.
+    stream_time_base: Rational,
     keyframes_ns: Vec<i64>,
     poisoned: bool,
     finished: bool,
@@ -92,7 +96,7 @@ impl SegmentWriter {
         let mut output = ffmpeg::format::output_as(&path, "matroska").map_err(MuxError::Ffmpeg)?;
 
         // Any failure from here leaves a file that must not survive.
-        let setup = (|| -> Result<usize, MuxError> {
+        let setup = (|| -> Result<(usize, Rational), MuxError> {
             let mut params = cfg.params.clone();
             stamp_color(&mut params, color);
             let context = Context::from_parameters(params).map_err(MuxError::Ffmpeg)?;
@@ -104,11 +108,11 @@ impl SegmentWriter {
             };
 
             output.write_header().map_err(MuxError::Ffmpeg)?;
-            Ok(index)
+            Ok((index, stream_time_base(&output, index)))
         })();
 
-        let stream_index = match setup {
-            Ok(index) => index,
+        let (stream_index, stream_time_base) = match setup {
+            Ok(setup) => setup,
             Err(error) => {
                 drop(output);
                 let _ = std::fs::remove_file(&path);
@@ -121,6 +125,7 @@ impl SegmentWriter {
             path,
             stream_index,
             time_base: cfg.time_base,
+            stream_time_base,
             keyframes_ns: Vec::new(),
             poisoned: false,
             finished: false,
@@ -146,6 +151,12 @@ impl SegmentWriter {
             .output
             .as_mut()
             .expect("the output stays open until finalize");
+        // `av_interleaved_write_frame` takes the packet's timestamps in the
+        // stream's time base and does not rescale them, so a packet produced on
+        // the capture clock would otherwise be written a thousand times too long
+        // in a Matroska file.
+        let mut packet = packet.clone();
+        packet.rescale_ts(self.time_base, self.stream_time_base);
         let result = packet.write_interleaved(output);
         // libavformat records an I/O failure on the AVIO context, and some muxers
         // still report the packet write as a success. Flushing here makes the
@@ -299,6 +310,21 @@ fn stamp_color(params: &mut Parameters, color: RawColor) {
         (*raw).color_trc = transfer;
         (*raw).color_space = space;
         (*raw).color_range = range;
+    }
+}
+
+/// The time base the muxer settled on for `index` after the header was written.
+fn stream_time_base(output: &Output, index: usize) -> Rational {
+    // SAFETY: the header has been written, so the stream array is allocated and
+    // `index` came from `add_stream_with`.
+    let raw = unsafe {
+        let context = output.as_ptr() as *mut ffi::AVFormatContext;
+        *(*context).streams.add(index)
+    };
+    // SAFETY: `raw` points at a live AVStream owned by the output.
+    unsafe {
+        let time_base = (*raw).time_base;
+        Rational(time_base.num, time_base.den)
     }
 }
 

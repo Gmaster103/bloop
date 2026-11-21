@@ -87,15 +87,26 @@ impl RingIndex {
         evicted
     }
 
+    /// Plan the clip that ends at `newest_ns` and reaches back the ring's own
+    /// replay length.
+    pub fn plan_clip(&self, newest_ns: i64) -> Option<ClipPlan> {
+        self.plan_window(newest_ns, self.replay_ns)
+    }
+
     /// Plan the clip that ends at `newest_ns` and reaches back `replay_ns`.
+    ///
+    /// A caller may ask for a different window than the ring's capacity, which
+    /// is how a save request is honoured without keeping a second number in the
+    /// configuration. When the ring holds less history than asked for, the plan
+    /// is truncated and says so.
     ///
     /// `start_ns` snaps back to the newest keyframe at or before
     /// `newest_ns - replay_ns`. When the ring holds less history than that, the
     /// plan starts at the oldest keyframe available instead and is marked
     /// [`truncated`](ClipPlan::truncated).
-    pub fn plan_clip(&self, newest_ns: i64) -> Option<ClipPlan> {
+    pub fn plan_window(&self, newest_ns: i64, replay_ns: i64) -> Option<ClipPlan> {
         let tail = self.segments.last()?;
-        let target_ns = newest_ns - self.replay_ns;
+        let target_ns = newest_ns - replay_ns;
 
         // The head is the newest segment that starts at least `replay_ns` before
         // `newest_ns`: every newer segment reaches back less far, so the clip
@@ -103,7 +114,7 @@ impl RingIndex {
         let head_idx = self
             .segments
             .iter()
-            .rposition(|seg| newest_ns - seg.start_ns >= self.replay_ns);
+            .rposition(|seg| newest_ns - seg.start_ns >= replay_ns);
 
         // What a clip starts at when the requested start predates the ring: the
         // oldest segment's first keyframe, which is its own start.
