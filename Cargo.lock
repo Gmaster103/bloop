@@ -43,6 +43,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bloop-hotkeys"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "bloop-platform"
 version = "0.1.0"
 dependencies = [
