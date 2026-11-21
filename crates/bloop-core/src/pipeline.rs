@@ -1,0 +1,550 @@
+//! Pipeline: one capture session feeding one encoder into one ring of segments.
+//!
+//! The pipeline owns the state machine and the session lifecycle. Two events
+//! force a rebuild rather than a continue:
+//!
+//! - the display's colour space changed, so the next frames are in a different
+//!   colour space and must not share a segment with the old ones;
+//! - a suspend-sized gap appeared, so the buffer restarts and a save takes the
+//!   newer side of the gap instead of producing a clip with a hole in it.
+//!
+//! Everything that touches hardware sits behind the [`FrameSource`] and factory
+//! traits, so the state machine is tested without a GPU.
+
+use std::error::Error as StdError;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ffmpeg::Rational;
+use ffmpeg_next as ffmpeg;
+
+use crate::clock::{Counters, FrameClock, Verdict};
+use crate::color::ColorInfo;
+use crate::encode::{EncodeError, EncoderConfig, Frame, VideoEncoder};
+use crate::mux::{MuxConfig, MuxError, SegmentWriter};
+use crate::ring::{ClipPlan, RingIndex, Segment};
+
+/// Shortest replay length the buffer accepts: below this the ring cannot hold a
+/// keyframe-aligned window that is worth saving.
+pub const MIN_REPLAY_NS: i64 = 10 * 1_000_000_000;
+
+/// Longest replay length the buffer accepts, in nanoseconds.
+pub const MAX_REPLAY_NS: i64 = 600 * 1_000_000_000;
+
+/// How often a segment is sealed when the caller has no opinion, in
+/// nanoseconds. Small enough that eviction is gentle, large enough that a save
+/// hard-links most of the clip.
+pub const DEFAULT_SEGMENT_NS: i64 = 10 * 1_000_000_000;
+
+/// Encoded packets are timestamped in nanoseconds, so the muxer's time base is
+/// fixed here rather than guessed per encoder.
+const NS_TIME_BASE: Rational = Rational(1, 1_000_000_000);
+
+/// Where frames come from: a real capture session, or a fake in tests.
+pub trait FrameSource {
+    /// The colour space the source is presenting in right now.
+    fn display_color(&self) -> ColorInfo;
+    /// The next captured frame, or `None` when none is ready yet.
+    fn next_frame(&self) -> Result<Option<Frame>, FrameSourceError>;
+}
+
+/// Why a frame source failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSourceError {
+    /// Capture is not available right now (locked session, protected content).
+    Unavailable,
+    /// The device was lost and the session must be rebuilt.
+    DeviceLost,
+}
+
+impl StdError for FrameSourceError {}
+
+impl fmt::Display for FrameSourceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FrameSourceError::Unavailable => formatter.write_str("capture is unavailable"),
+            FrameSourceError::DeviceLost => formatter.write_str("the capture device was lost"),
+        }
+    }
+}
+
+/// What the pipeline is doing.
+#[derive(Debug, Clone)]
+pub enum State {
+    /// Created, nothing captured yet.
+    Idle,
+    /// Capturing into the ring buffer.
+    Buffering,
+    /// Buffering with the current run retained for a recording.
+    Recording,
+    /// Stopped on an error; the caller must decide what to report.
+    Failed(PipelineError),
+}
+
+/// What one [`Pipeline::tick`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickOutcome {
+    /// The frame was encoded.
+    Delivered,
+    /// The frame was dropped, by the rate cap or because none was ready.
+    Dropped,
+    /// The frame followed a suspend-sized gap; the buffer restarted.
+    Suspended,
+    /// The frame arrived in a new colour space; encoder and segment were rebuilt.
+    Rebuilt,
+}
+
+/// Why the pipeline stopped.
+#[derive(Debug)]
+pub enum PipelineError {
+    /// The requested replay length is outside [`MIN_REPLAY_NS`]..=[`MAX_REPLAY_NS`].
+    InvalidReplay,
+    /// No encoder can produce the session's colour space.
+    Encoder(EncodeError),
+    /// A segment could not be written.
+    Mux(MuxError),
+    /// The frame source failed.
+    Source(FrameSourceError),
+    /// The buffer directory could not be prepared.
+    Io(io::Error),
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PipelineError::InvalidReplay => formatter
+                .write_str("replay length is outside the supported ten seconds to ten minutes"),
+            PipelineError::Encoder(error) => write!(formatter, "encoder failed: {error}"),
+            PipelineError::Mux(error) => write!(formatter, "segment failed: {error}"),
+            PipelineError::Source(error) => write!(formatter, "capture failed: {error}"),
+            PipelineError::Io(error) => write!(formatter, "buffer directory failed: {error}"),
+        }
+    }
+}
+
+impl StdError for PipelineError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            PipelineError::Encoder(error) => Some(error),
+            PipelineError::Mux(error) => Some(error),
+            PipelineError::Source(error) => Some(error),
+            PipelineError::Io(error) => Some(error),
+            PipelineError::InvalidReplay => None,
+        }
+    }
+}
+
+impl Clone for PipelineError {
+    /// The state machine keeps the failure that stopped it, and the caller also
+    /// receives it, so failures have to be copyable. An I/O error is rebuilt
+    /// from its kind and message; nothing downstream depends on its identity.
+    fn clone(&self) -> Self {
+        match self {
+            PipelineError::InvalidReplay => PipelineError::InvalidReplay,
+            PipelineError::Encoder(error) => match error {
+                EncodeError::NoEncoder => PipelineError::Encoder(EncodeError::NoEncoder),
+                EncodeError::Frame { width, height } => {
+                    PipelineError::Encoder(EncodeError::Frame {
+                        width: *width,
+                        height: *height,
+                    })
+                }
+                EncodeError::Ffmpeg(error) => PipelineError::Encoder(EncodeError::Ffmpeg(*error)),
+                EncodeError::Mux(error) => {
+                    PipelineError::Encoder(EncodeError::Mux(clone_mux(error)))
+                }
+            },
+            PipelineError::Mux(error) => PipelineError::Mux(clone_mux(error)),
+            PipelineError::Source(error) => PipelineError::Source(*error),
+            PipelineError::Io(error) => {
+                PipelineError::Io(io::Error::new(error.kind(), error.to_string()))
+            }
+        }
+    }
+}
+
+/// Clone a mux error, rebuilding any I/O error from its kind and message.
+fn clone_mux(error: &MuxError) -> MuxError {
+    match error {
+        MuxError::ColourMismatch => MuxError::ColourMismatch,
+        MuxError::Ffmpeg(error) => MuxError::Ffmpeg(*error),
+        MuxError::Write(error) => MuxError::Write(io::Error::new(error.kind(), error.to_string())),
+    }
+}
+
+/// One open segment file: what the pipeline writes encoded packets into.
+pub trait SegmentFile {
+    /// Write one encoded packet.
+    fn write_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), MuxError>;
+    /// Keyframe timestamps written so far, in nanoseconds.
+    fn keyframes_ns(&self) -> &[i64];
+    /// Close the file and report its size in bytes.
+    fn finalize(self: Box<Self>) -> Result<u64, MuxError>;
+}
+
+impl SegmentFile for SegmentWriter {
+    fn write_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), MuxError> {
+        SegmentWriter::write_packet(self, packet)
+    }
+
+    fn keyframes_ns(&self) -> &[i64] {
+        SegmentWriter::keyframes_ns(self)
+    }
+
+    fn finalize(self: Box<Self>) -> Result<u64, MuxError> {
+        SegmentWriter::finalize(*self)
+    }
+}
+
+/// Builds the encoder for a session.
+pub type EncoderFactory = Box<dyn Fn(&EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError>>;
+
+/// Opens a segment file.
+pub type SegmentFactory = Box<dyn Fn(&Path, &MuxConfig) -> Result<Box<dyn SegmentFile>, MuxError>>;
+
+/// What the caller supplies: a frame source and the factories that touch
+/// hardware and disk.
+pub struct PipelineParts {
+    /// Where frames come from.
+    pub source: Box<dyn FrameSource>,
+    /// Builds the encoder for each colour space.
+    pub encoder_factory: EncoderFactory,
+    /// Opens each segment file.
+    pub segment_factory: SegmentFactory,
+}
+
+/// Everything the pipeline needs to know before the first frame.
+#[derive(Debug, Clone)]
+pub struct PipelineConfig {
+    /// Display to capture, as [`crate::pipeline`]'s caller identified it.
+    pub display_id: u32,
+    /// History the ring keeps, and the length of a saved clip.
+    pub replay_ns: i64,
+    /// Directory the segments live in.
+    pub buffer_dir: PathBuf,
+    /// Seconds between encoder keyframes.
+    pub keyframe_interval_s: u32,
+    /// Target bitrate in bits per second.
+    pub bitrate_bps: u64,
+    /// Frame rate cap, when the display refreshes faster than we encode.
+    pub cap_fps: Option<u32>,
+    /// How long one segment covers before it is sealed.
+    pub segment_ns: i64,
+}
+
+/// One encoding session: an encoder, the segment it is writing, and the colour
+/// space both were built for.
+struct Session {
+    encoder: Box<dyn VideoEncoder>,
+    writer: Box<dyn SegmentFile>,
+    writer_path: PathBuf,
+    color: ColorInfo,
+    /// Start of the segment currently being written.
+    start_ns: i64,
+}
+
+/// The capture pipeline.
+pub struct Pipeline {
+    state: State,
+    cfg: PipelineConfig,
+    source: Box<dyn FrameSource>,
+    encoder_factory: EncoderFactory,
+    segment_factory: SegmentFactory,
+    clock: FrameClock,
+    ring: RingIndex,
+    session: Option<Session>,
+    /// Timestamp of the newest packet written, for clip planning.
+    newest_ns: i64,
+    next_index: u64,
+}
+
+impl Pipeline {
+    /// Build a pipeline and validate its configuration.
+    pub fn start(cfg: PipelineConfig, parts: PipelineParts) -> Result<Self, PipelineError> {
+        if !(MIN_REPLAY_NS..=MAX_REPLAY_NS).contains(&cfg.replay_ns) {
+            return Err(PipelineError::InvalidReplay);
+        }
+        fs::create_dir_all(&cfg.buffer_dir).map_err(PipelineError::Io)?;
+
+        Ok(Self {
+            state: State::Idle,
+            clock: FrameClock::new(cfg.cap_fps),
+            ring: RingIndex::new(cfg.replay_ns),
+            cfg,
+            source: parts.source,
+            encoder_factory: parts.encoder_factory,
+            segment_factory: parts.segment_factory,
+            session: None,
+            newest_ns: 0,
+            next_index: 0,
+        })
+    }
+
+    /// The current state.
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// The counters accumulated since the pipeline started.
+    pub fn counters(&self) -> Counters {
+        self.clock.counters()
+    }
+
+    /// The sealed segments, oldest first.
+    pub fn ring(&self) -> &RingIndex {
+        &self.ring
+    }
+
+    /// The clip a save right now would produce.
+    pub fn plan_clip(&self) -> Option<ClipPlan> {
+        self.ring.plan_clip(self.newest_ns)
+    }
+
+    /// Pull one frame and do whatever it requires.
+    pub fn tick(&mut self) -> Result<TickOutcome, PipelineError> {
+        let color = self.source.display_color();
+
+        let frame = match self.source.next_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(TickOutcome::Dropped),
+            Err(error) => return self.fail(PipelineError::Source(error)),
+        };
+
+        // A colour change rebuilds before the first frame of the new space is
+        // encoded, so no segment ever mixes the two.
+        let rebuild = match self.session.as_ref() {
+            Some(session) => session.color != color,
+            None => false,
+        };
+
+        if rebuild {
+            return match self.rebuild(color, &frame) {
+                Ok(()) => Ok(TickOutcome::Rebuilt),
+                Err(error) => self.fail(error),
+            };
+        }
+
+        match self.clock.on_frame(frame.pts_ns) {
+            Verdict::DropForCap => Ok(TickOutcome::Dropped),
+            Verdict::SuspendDetected => match self.restart_after_suspend(color, frame) {
+                Ok(()) => Ok(TickOutcome::Suspended),
+                Err(error) => self.fail(error),
+            },
+            Verdict::Deliver => match self.deliver(color, &frame) {
+                Ok(()) => Ok(TickOutcome::Delivered),
+                Err(error) => self.fail(error),
+            },
+        }
+    }
+
+    /// Deliver one frame, opening a session if this is the first frame.
+    fn deliver(&mut self, color: ColorInfo, frame: &Frame) -> Result<(), PipelineError> {
+        if self.session.is_none() {
+            self.open_session(color, frame)?;
+        }
+
+        let mut packets = Vec::new();
+        {
+            let session = self.session.as_mut().expect("a session was opened");
+            session
+                .encoder
+                .submit(frame)
+                .map_err(PipelineError::Encoder)?;
+            session
+                .encoder
+                .drain_into(&mut |packet| {
+                    packets.push(packet.clone());
+                    Ok(())
+                })
+                .map_err(PipelineError::Encoder)?;
+        }
+
+        for packet in &packets {
+            self.write_packet(packet)?;
+        }
+
+        Ok(())
+    }
+
+    /// Write one packet, sealing the segment first when it is time to rotate.
+    fn write_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), PipelineError> {
+        let pts = packet.pts();
+        let rotate = packet.is_key()
+            && matches!((self.session.as_ref(), pts), (Some(session), Some(pts))
+                if pts - session.start_ns >= self.cfg.segment_ns);
+
+        if rotate {
+            let start_ns = pts.expect("rotation requires a timestamp");
+            self.seal_current()?;
+            self.open_writer(start_ns)?;
+        }
+
+        let session = self.session.as_mut().expect("a segment is open");
+        session
+            .writer
+            .write_packet(packet)
+            .map_err(PipelineError::Mux)?;
+
+        if let Some(pts) = pts {
+            self.newest_ns = self.newest_ns.max(pts);
+        }
+        Ok(())
+    }
+
+    /// Seal the current segment into the ring and delete what fell out of it.
+    fn seal_current(&mut self) -> Result<(), PipelineError> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+
+        let writer = std::mem::replace(&mut session.writer, Box::new(ClosedSegment));
+        let keyframes_ns = writer.keyframes_ns().to_vec();
+        let bytes = writer.finalize().map_err(PipelineError::Mux)?;
+
+        let segment = Segment {
+            index: self.next_index,
+            path: session.writer_path.clone(),
+            start_ns: session.start_ns,
+            end_ns: self.newest_ns,
+            keyframes_ns,
+            bytes,
+            color: session.color,
+        };
+        self.next_index += 1;
+
+        for evicted in self.ring.push(segment) {
+            let _ = fs::remove_file(&evicted.path);
+        }
+        Ok(())
+    }
+
+    /// Seal the current segment and throw it away: the buffer is restarting.
+    fn discard_current(&mut self) -> Result<(), PipelineError> {
+        let Some(session) = self.session.take() else {
+            return Ok(());
+        };
+        let path = session.writer_path.clone();
+        let writer = session.writer;
+        let _ = writer.finalize().map_err(PipelineError::Mux)?;
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    /// Drop the whole ring, deleting every segment: used when the buffer
+    /// restarts after a suspend.
+    fn discard_ring(&mut self) {
+        for segment in self.ring.segments() {
+            let _ = fs::remove_file(&segment.path);
+        }
+        self.ring = RingIndex::new(self.cfg.replay_ns);
+    }
+
+    /// Finish the segment in the old colour space and start a new session.
+    fn rebuild(&mut self, color: ColorInfo, frame: &Frame) -> Result<(), PipelineError> {
+        self.seal_current()?;
+        self.session = None;
+        self.open_session(color, frame)?;
+        self.deliver(color, frame)
+    }
+
+    /// Restart the buffer after a suspend-sized gap.
+    fn restart_after_suspend(
+        &mut self,
+        color: ColorInfo,
+        frame: Frame,
+    ) -> Result<(), PipelineError> {
+        self.discard_current()?;
+        self.discard_ring();
+        self.open_session(color, &frame)?;
+        self.deliver(color, &frame)
+    }
+
+    /// Create the encoder and the first segment for `color`.
+    fn open_session(&mut self, color: ColorInfo, frame: &Frame) -> Result<(), PipelineError> {
+        let config = EncoderConfig {
+            width: frame.handle.width,
+            height: frame.handle.height,
+            color,
+            bitrate_bps: self.cfg.bitrate_bps,
+            keyframe_interval_s: self.cfg.keyframe_interval_s,
+            cap_fps: self.cfg.cap_fps,
+        };
+        let encoder = (self.encoder_factory)(&config).map_err(PipelineError::Encoder)?;
+
+        let path = self.segment_path();
+        let mux = MuxConfig {
+            color,
+            params: encoder.stream_params().clone(),
+            time_base: NS_TIME_BASE,
+        };
+        let writer = (self.segment_factory)(&path, &mux).map_err(PipelineError::Mux)?;
+
+        self.session = Some(Session {
+            encoder,
+            writer,
+            writer_path: path,
+            color,
+            start_ns: frame.pts_ns,
+        });
+        if matches!(self.state, State::Idle) {
+            self.state = State::Buffering;
+        }
+        Ok(())
+    }
+
+    /// Open the next segment of the current session, starting at `start_ns`.
+    fn open_writer(&mut self, start_ns: i64) -> Result<(), PipelineError> {
+        let path = self.segment_path();
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+
+        let mux = MuxConfig {
+            color: session.color,
+            params: session.encoder.stream_params().clone(),
+            time_base: NS_TIME_BASE,
+        };
+        let writer = (self.segment_factory)(&path, &mux).map_err(PipelineError::Mux)?;
+
+        session.writer = writer;
+        session.writer_path = path;
+        session.start_ns = start_ns;
+        Ok(())
+    }
+
+    /// The path of the next segment file.
+    fn segment_path(&self) -> PathBuf {
+        self.cfg
+            .buffer_dir
+            .join(format!("seg-{:06}.mkv", self.next_index))
+    }
+
+    /// Move to the failed state and hand the error back.
+    fn fail<T>(&mut self, error: PipelineError) -> Result<T, PipelineError> {
+        self.state = State::Failed(error.clone());
+        Err(error)
+    }
+}
+
+/// Stands in for a segment that has already been finalized, so sealing can take
+/// the writer without leaving a dangling one behind.
+struct ClosedSegment;
+
+impl SegmentFile for ClosedSegment {
+    fn write_packet(&mut self, _packet: &ffmpeg::Packet) -> Result<(), MuxError> {
+        Err(MuxError::Write(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "the segment was already finalized",
+        )))
+    }
+
+    fn keyframes_ns(&self) -> &[i64] {
+        &[]
+    }
+
+    fn finalize(self: Box<Self>) -> Result<u64, MuxError> {
+        Ok(0)
+    }
+}

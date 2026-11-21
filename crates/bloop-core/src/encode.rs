@@ -103,6 +103,8 @@ pub struct EncoderConfig {
 pub struct FrameHandle {
     /// Opaque driver texture pointer, valid until the capture session reuses it.
     pub raw: *mut c_void,
+    /// Opaque device the texture belongs to: an encoder must not use another.
+    pub device: *mut c_void,
     /// Texture width in pixels.
     pub width: u32,
     /// Texture height in pixels.

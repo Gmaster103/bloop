@@ -4,6 +4,7 @@ pub mod clock;
 pub mod color;
 pub mod encode;
 pub mod mux;
+pub mod pipeline;
 pub mod ring;
 
 #[test]

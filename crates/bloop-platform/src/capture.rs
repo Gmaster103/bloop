@@ -68,6 +68,9 @@ impl std::fmt::Debug for CapturedFrame {
 pub struct CaptureSession {
     /// Kept alive for the lifetime of the session; WGC owns it past here.
     _item: GraphicsCaptureItem,
+    /// The device every captured texture belongs to. Encoders must use it too,
+    /// otherwise the texture is unusable to them.
+    device: ID3D11Device,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     display: DisplayInfo,
@@ -87,7 +90,7 @@ impl CaptureSession {
             None => return Err(PlatformError::NoSuchDisplay),
         };
 
-        let device = create_device()?;
+        let (d3d_device, device) = create_device()?;
         let item = capture_item(desc.Monitor)?;
 
         let size = SizeInt32 {
@@ -108,6 +111,7 @@ impl CaptureSession {
 
         Ok(Self {
             _item: item,
+            device: d3d_device,
             pool,
             session,
             display,
@@ -143,6 +147,7 @@ impl CaptureSession {
 
         let handle = FrameHandle {
             raw: texture.as_raw(),
+            device: self.device.as_raw(),
             width: self.display.width,
             height: self.display.height,
         };
@@ -165,7 +170,7 @@ impl Drop for CaptureSession {
 }
 
 /// A D3D11 device with BGRA support, so WGC can hand us its frames.
-fn create_device() -> Result<IDirect3DDevice, PlatformError> {
+fn create_device() -> Result<(ID3D11Device, IDirect3DDevice), PlatformError> {
     let mut device: Option<ID3D11Device> = None;
     let mut context = None;
 
@@ -187,15 +192,16 @@ fn create_device() -> Result<IDirect3DDevice, PlatformError> {
         .map_err(capture_error)?;
     }
 
-    let device = device.ok_or(PlatformError::CaptureUnavailable)?;
-    let dxgi_device: IDXGIDevice = device.cast().map_err(capture_error)?;
+    let d3d11_device = device.ok_or(PlatformError::CaptureUnavailable)?;
+    let dxgi_device: IDXGIDevice = d3d11_device.cast().map_err(capture_error)?;
 
     // SAFETY: `dxgi_device` is a live IDXGIDevice; the returned inspectable is
     // the WinRT projection of the same device.
     let inspectable: IInspectable =
         unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }.map_err(capture_error)?;
 
-    inspectable.cast().map_err(capture_error)
+    let rt_device: IDirect3DDevice = inspectable.cast().map_err(capture_error)?;
+    Ok((d3d11_device, rt_device))
 }
 
 /// Ask the compositor for a capture item covering one monitor.

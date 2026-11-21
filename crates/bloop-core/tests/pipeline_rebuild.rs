@@ -1,0 +1,299 @@
+//! The pipeline's promise is that a colour-space change or a suspend never
+//! produces a clip that lies about what it contains.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use bloop_core::color::ColorInfo;
+use bloop_core::encode::{EncodeError, EncoderConfig, Frame, FrameHandle, VideoEncoder};
+use bloop_core::mux::{MuxConfig, MuxError};
+use bloop_core::pipeline::{
+    FrameSource, FrameSourceError, Pipeline, PipelineConfig, PipelineError, PipelineParts,
+    SegmentFile, State, TickOutcome,
+};
+
+const MS: i64 = 1_000_000;
+const SEC: i64 = 1_000_000_000;
+
+/// A source that hands out pre-set frames and reports the colour space that goes
+/// with the next one.
+struct FakeSource {
+    frames: RefCell<VecDeque<(ColorInfo, i64)>>,
+    last_color: RefCell<ColorInfo>,
+}
+
+impl FakeSource {
+    fn new(frames: Vec<(ColorInfo, i64)>) -> Self {
+        Self {
+            last_color: RefCell::new(frames[0].0),
+            frames: RefCell::new(frames.into()),
+        }
+    }
+}
+
+impl FrameSource for FakeSource {
+    fn display_color(&self) -> ColorInfo {
+        match self.frames.borrow().front() {
+            Some((color, _)) => {
+                *self.last_color.borrow_mut() = *color;
+                *color
+            }
+            None => *self.last_color.borrow(),
+        }
+    }
+
+    fn next_frame(&self) -> Result<Option<Frame>, FrameSourceError> {
+        Ok(self
+            .frames
+            .borrow_mut()
+            .pop_front()
+            .map(|(_, pts_ns)| Frame {
+                pts_ns,
+                handle: FrameHandle {
+                    raw: ptr::null_mut(),
+                    device: ptr::null_mut(),
+                    width: 320,
+                    height: 240,
+                },
+            }))
+    }
+}
+
+/// An encoder that turns each frame into one packet, with a keyframe on every
+/// whole second of its own session, like the real one-second GOP.
+struct FakeEncoder {
+    session_start_ns: Option<i64>,
+    next_key_ns: i64,
+    pending: Vec<ffmpeg_next::Packet>,
+    params: ffmpeg_next::codec::Parameters,
+}
+
+impl Default for FakeEncoder {
+    fn default() -> Self {
+        Self {
+            session_start_ns: None,
+            next_key_ns: 0,
+            pending: Vec::new(),
+            params: ffmpeg_next::codec::Parameters::new(),
+        }
+    }
+}
+
+impl VideoEncoder for FakeEncoder {
+    fn submit(&mut self, frame: &Frame) -> Result<(), EncodeError> {
+        let start = *self.session_start_ns.get_or_insert(frame.pts_ns);
+        let key = frame.pts_ns == start || frame.pts_ns >= self.next_key_ns;
+        if key {
+            self.next_key_ns = frame.pts_ns + SEC;
+        }
+
+        let mut packet = ffmpeg_next::Packet::new(8);
+        packet.set_pts(Some(frame.pts_ns));
+        packet.set_dts(Some(frame.pts_ns));
+        let mut flags = packet.flags();
+        if key {
+            flags.insert(ffmpeg_next::packet::Flags::KEY);
+        }
+        packet.set_flags(flags);
+        self.pending.push(packet);
+        Ok(())
+    }
+
+    fn drain_into(
+        &mut self,
+        sink: &mut dyn FnMut(&ffmpeg_next::Packet) -> Result<(), MuxError>,
+    ) -> Result<(), EncodeError> {
+        for packet in self.pending.drain(..) {
+            sink(&packet).map_err(EncodeError::Mux)?;
+        }
+        Ok(())
+    }
+
+    fn stream_params(&self) -> &ffmpeg_next::codec::Parameters {
+        &self.params
+    }
+}
+
+/// A segment file that writes nothing but remembers its keyframes.
+struct FakeSegment {
+    keyframes_ns: Vec<i64>,
+}
+
+impl FakeSegment {
+    fn new(_path: &Path) -> Self {
+        Self {
+            keyframes_ns: Vec::new(),
+        }
+    }
+}
+
+impl SegmentFile for FakeSegment {
+    fn write_packet(&mut self, packet: &ffmpeg_next::Packet) -> Result<(), MuxError> {
+        if packet.is_key() {
+            self.keyframes_ns
+                .push(packet.pts().expect("a fake packet always has a pts"));
+        }
+        Ok(())
+    }
+
+    fn keyframes_ns(&self) -> &[i64] {
+        &self.keyframes_ns
+    }
+
+    fn finalize(self: Box<Self>) -> Result<u64, MuxError> {
+        Ok(1_000)
+    }
+}
+
+/// Parts wired to the fakes, for a pipeline that never touches a GPU or a file.
+fn fake_parts(source: FakeSource) -> PipelineParts {
+    PipelineParts {
+        source: Box::new(source),
+        encoder_factory: Box::new(|_cfg: &EncoderConfig| {
+            Ok(Box::new(FakeEncoder::default()) as Box<dyn VideoEncoder>)
+        }),
+        segment_factory: Box::new(|path: &Path, _cfg: &MuxConfig| {
+            Ok(Box::new(FakeSegment::new(path)) as Box<dyn SegmentFile>)
+        }),
+    }
+}
+
+fn config(dir: PathBuf, replay_ns: i64) -> PipelineConfig {
+    PipelineConfig {
+        display_id: 0,
+        replay_ns,
+        buffer_dir: dir,
+        keyframe_interval_s: 1,
+        bitrate_bps: 20_000_000,
+        cap_fps: None,
+        segment_ns: SEC,
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bloop-pipeline-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the buffer directory");
+    dir
+}
+
+#[test]
+fn colour_change_rebuilds_encoder_and_muxer() {
+    let sdr = ColorInfo::sdr_709();
+    let hdr = ColorInfo::hdr_pq_2020(1000.0);
+
+    let mut frames = Vec::new();
+    for step in 0..=15 {
+        frames.push((sdr, step * 100 * MS));
+    }
+    for step in 16..=29 {
+        frames.push((hdr, step * 100 * MS));
+    }
+
+    let mut pipeline = Pipeline::start(
+        config(temp_dir("colour"), 10 * SEC),
+        fake_parts(FakeSource::new(frames)),
+    )
+    .expect("the pipeline starts");
+
+    let mut rebuilds = 0;
+    for _ in 0..29 {
+        if pipeline.tick().expect("a tick succeeds") == TickOutcome::Rebuilt {
+            rebuilds += 1;
+            assert!(
+                matches!(pipeline.state(), State::Buffering),
+                "a colour change must leave the pipeline buffering, not failed"
+            );
+        }
+    }
+    assert_eq!(rebuilds, 1, "the colour changed exactly once");
+
+    let colors: Vec<ColorInfo> = pipeline
+        .ring()
+        .segments()
+        .iter()
+        .map(|segment| segment.color)
+        .collect();
+    assert!(colors.len() >= 2, "the switch must have sealed segments");
+    assert_eq!(colors[0], sdr, "the first segment was captured in SDR");
+    assert_eq!(
+        *colors.last().unwrap(),
+        hdr,
+        "the newest segment was captured in HDR"
+    );
+}
+
+#[test]
+fn a_long_gap_does_not_produce_a_clip_spanning_it() {
+    let sdr = ColorInfo::sdr_709();
+    let mut frames = vec![(sdr, 0), (sdr, 100 * MS), (sdr, 6_100 * MS)];
+    for step in 62..=80 {
+        frames.push((sdr, step * 100 * MS));
+    }
+
+    let mut pipeline = Pipeline::start(
+        config(temp_dir("gap"), 10 * SEC),
+        fake_parts(FakeSource::new(frames)),
+    )
+    .expect("the pipeline starts");
+
+    assert_eq!(
+        pipeline.tick().expect("first frame"),
+        TickOutcome::Delivered
+    );
+    assert_eq!(
+        pipeline.tick().expect("second frame"),
+        TickOutcome::Delivered
+    );
+    assert_eq!(
+        pipeline.tick().expect("the frame after the gap"),
+        TickOutcome::Suspended,
+        "a six-second gap must be reported as a suspend"
+    );
+
+    // The buffer restarts on wake: nothing from before the gap may survive.
+    for segment in pipeline.ring().segments() {
+        assert!(
+            segment.start_ns >= 6_100 * MS,
+            "segment {} spans the gap",
+            segment.index
+        );
+    }
+
+    while pipeline.tick().expect("post-gap frames") != TickOutcome::Dropped {
+        // Keep feeding until the source is empty.
+    }
+
+    let plan = pipeline
+        .plan_clip()
+        .expect("there is history after the gap");
+    assert!(
+        plan.start_ns >= 6_100 * MS,
+        "the clip starts at {} ns, before the gap ended",
+        plan.start_ns
+    );
+}
+
+#[test]
+fn replay_length_outside_the_supported_range_is_rejected() {
+    for replay_s in [5, 11 * 60] {
+        let result = Pipeline::start(
+            config(temp_dir("reject"), replay_s * SEC),
+            fake_parts(FakeSource::new(vec![(ColorInfo::sdr_709(), 0)])),
+        );
+        assert!(
+            matches!(result, Err(PipelineError::InvalidReplay)),
+            "{replay_s} s must be rejected"
+        );
+    }
+
+    for replay_s in [15, 10 * 60] {
+        let result = Pipeline::start(
+            config(temp_dir("accept"), replay_s * SEC),
+            fake_parts(FakeSource::new(vec![(ColorInfo::sdr_709(), 0)])),
+        );
+        assert!(result.is_ok(), "{replay_s} s must be accepted");
+    }
+}

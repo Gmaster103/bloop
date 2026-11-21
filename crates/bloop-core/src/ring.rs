@@ -8,8 +8,10 @@
 
 use std::path::PathBuf;
 
+use crate::color::ColorInfo;
+
 /// One sealed capture segment on disk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
     /// Index of the segment in the recording; it rises with the start time.
     pub index: u64,
@@ -23,10 +25,12 @@ pub struct Segment {
     pub keyframes_ns: Vec<i64>,
     /// Size of the sealed file in bytes.
     pub bytes: u64,
+    /// Colour space the segment was encoded in. A clip must not mix them.
+    pub color: ColorInfo,
 }
 
 /// The segments that make up one clip, from head to tail.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClipPlan {
     /// Keyframe the clip starts at: the newest one at or before the requested
     /// start.
@@ -178,6 +182,7 @@ mod tests {
             end_ns: end_s * SEC,
             keyframes_ns: (start_s..end_s).map(|s| s * SEC).collect(),
             bytes: 100_000_000,
+            color: crate::color::ColorInfo::sdr_709(),
         }
     }
 
