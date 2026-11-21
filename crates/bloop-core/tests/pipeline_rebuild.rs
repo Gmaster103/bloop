@@ -5,15 +5,17 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::rc::Rc;
 
 use bloop_core::color::ColorInfo;
 use bloop_core::encode::{EncodeError, EncoderConfig, Frame, FrameHandle, VideoEncoder};
 use bloop_core::health::{Health, SAMPLE_LEN};
 use bloop_core::mux::{MuxConfig, MuxError};
 use bloop_core::pipeline::{
-    FrameSource, FrameSourceError, Pipeline, PipelineConfig, PipelineError, PipelineParts,
+    FrameSource, FrameSourceError, Pipeline, PipelineConfig, PipelineError, PipelineParts, Saver,
     SegmentFile, State, TickOutcome,
 };
+use bloop_core::save::{SaveRequest, SavedClip};
 
 const MS: i64 = 1_000_000;
 const SEC: i64 = 1_000_000_000;
@@ -163,6 +165,27 @@ impl SegmentFile for FakeSegment {
 
 /// Parts wired to the fakes, for a pipeline that never touches a GPU or a file.
 fn fake_parts(source: FakeSource) -> PipelineParts {
+    fake_parts_with_saver(
+        source,
+        Box::new(|_ring, _newest, request| Ok(fake_saved_clip(request))),
+    )
+}
+
+/// A saved clip that reports the window it was asked for.
+fn fake_saved_clip(request: &SaveRequest) -> SavedClip {
+    SavedClip {
+        path: request
+            .dest_dir
+            .join(format!("{}.mkv", request.filename_stem)),
+        start_ns: 0,
+        duration_ns: request.replay_ns,
+        color: ColorInfo::sdr_709(),
+        truncated: false,
+        bytes: 0,
+    }
+}
+
+fn fake_parts_with_saver(source: FakeSource, saver: Saver) -> PipelineParts {
     PipelineParts {
         source: Box::new(source),
         encoder_factory: Box::new(|_cfg: &EncoderConfig| {
@@ -171,6 +194,7 @@ fn fake_parts(source: FakeSource) -> PipelineParts {
         segment_factory: Box::new(|path: &Path, _cfg: &MuxConfig| {
             Ok(Box::new(FakeSegment::new(path)) as Box<dyn SegmentFile>)
         }),
+        saver,
     }
 }
 
@@ -178,6 +202,7 @@ fn config(dir: PathBuf, replay_ns: i64) -> PipelineConfig {
     PipelineConfig {
         display_id: 0,
         replay_ns,
+        output_dir: dir.join("clips"),
         buffer_dir: dir,
         keyframe_interval_s: 1,
         bitrate_bps: 20_000_000,
@@ -344,4 +369,75 @@ fn health_is_sampled_on_schedule_and_does_not_gate_frames() {
         "health must observe frames, never gate them"
     );
     assert_eq!(black.counters().delivered, 9);
+}
+
+#[test]
+fn recording_retains_segments_and_finishes_one_clip() {
+    let sdr = ColorInfo::sdr_709();
+    let mut frames = Vec::new();
+    for step in 0..=20 {
+        frames.push((sdr, step * 100 * MS));
+    }
+    for step in 21..=39 {
+        frames.push((sdr, step * 100 * MS));
+    }
+
+    let calls: Rc<RefCell<Vec<(i64, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorder = Rc::clone(&calls);
+    let parts = fake_parts_with_saver(
+        FakeSource::new(frames),
+        Box::new(move |_ring, _newest, request| {
+            recorder
+                .borrow_mut()
+                .push((request.replay_ns, request.filename_stem.clone()));
+            Ok(fake_saved_clip(request))
+        }),
+    );
+    let mut pipeline =
+        Pipeline::start(config(temp_dir("recording"), 10 * SEC), parts).expect("starts");
+
+    // Two seconds of ordinary buffering, then the recording starts mid-ring.
+    for _ in 0..=20 {
+        pipeline.tick().expect("a tick succeeds");
+    }
+    pipeline.set_recording(true).expect("the recording starts");
+    assert!(matches!(pipeline.state(), State::Recording));
+    assert!(
+        pipeline
+            .ring()
+            .segments()
+            .iter()
+            .all(|segment| !segment.retained),
+        "history before the recording must stay evictable"
+    );
+
+    for _ in 21..=39 {
+        pipeline.tick().expect("a tick succeeds");
+    }
+
+    let clip = pipeline.finish_recording().expect("the recording saves");
+
+    assert_eq!(
+        calls.borrow().len(),
+        1,
+        "stopping a recording writes exactly one clip"
+    );
+    assert_eq!(calls.borrow()[0].0, 1_900 * MS);
+    assert_eq!(clip.duration_ns, 1_900 * MS);
+    assert!(matches!(pipeline.state(), State::Buffering));
+    assert_eq!(
+        pipeline
+            .ring()
+            .segments()
+            .iter()
+            .map(|segment| segment.index)
+            .collect::<Vec<_>>(),
+        [0, 1],
+        "the retained run is deleted, ordinary replay history survives"
+    );
+    assert!(pipeline
+        .ring()
+        .segments()
+        .iter()
+        .all(|segment| !segment.retained));
 }

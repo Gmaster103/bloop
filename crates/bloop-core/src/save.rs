@@ -111,6 +111,21 @@ impl From<io::Error> for SaveError {
     }
 }
 
+impl Clone for SaveError {
+    /// The pipeline keeps the failure that stopped a recording and also hands
+    /// it to the caller, so save errors have to be copyable. An I/O error is
+    /// rebuilt from its kind and message, like [`crate::pipeline::PipelineError`].
+    fn clone(&self) -> Self {
+        match self {
+            SaveError::NothingBuffered => SaveError::NothingBuffered,
+            SaveError::MixedColour => SaveError::MixedColour,
+            SaveError::NoKeyframe => SaveError::NoKeyframe,
+            SaveError::Io(error) => SaveError::Io(io::Error::new(error.kind(), error.to_string())),
+            SaveError::Remux(error) => SaveError::Remux(error.clone()),
+        }
+    }
+}
+
 /// Save the newest `req.replay_ns` of history into `req.dest_dir`.
 pub fn save_clip(
     ring: &RingIndex,

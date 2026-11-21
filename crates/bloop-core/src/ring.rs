@@ -27,6 +27,9 @@ pub struct Segment {
     pub bytes: u64,
     /// Colour space the segment was encoded in. A clip must not mix them.
     pub color: ColorInfo,
+    /// Whether a recording still needs this segment. A retained segment is
+    /// never evicted, so a long recording can grow past the replay window.
+    pub retained: bool,
 }
 
 /// The segments that make up one clip, from head to tail.
@@ -82,9 +85,42 @@ impl RingIndex {
         while self.segments.len() > 2
             && self.segments.last().unwrap().end_ns - self.segments[1].start_ns >= self.replay_ns
         {
+            // A recording owns the oldest segments still; deleting one would
+            // split the recording, so the ring grows past its window instead.
+            if self.segments[0].retained {
+                break;
+            }
             evicted.push(self.segments.remove(0));
         }
         evicted
+    }
+
+    /// Mark every segment that overlaps the range starting at `from_ns` as
+    /// retained by a recording.
+    ///
+    /// The segment containing `from_ns` is retained whole: a clip cannot start
+    /// inside a segment without starting at one of its keyframes anyway, and a
+    /// segment cannot be cut on disk.
+    pub fn retain_range(&mut self, from_ns: i64) {
+        for segment in &mut self.segments {
+            if segment.end_ns > from_ns {
+                segment.retained = true;
+            }
+        }
+    }
+
+    /// Forget retention and hand back the retained segments, oldest first, so
+    /// the caller can delete their files.
+    ///
+    /// Segments that were not retained stay in the ring: they are still useful
+    /// history for an ordinary replay save.
+    pub fn release_retained(&mut self) -> Vec<Segment> {
+        let (retained, kept): (Vec<Segment>, Vec<Segment>) = self
+            .segments
+            .drain(..)
+            .partition(|segment| segment.retained);
+        self.segments = kept;
+        retained
     }
 
     /// Plan the clip that ends at `newest_ns` and reaches back the ring's own
@@ -194,6 +230,7 @@ mod tests {
             keyframes_ns: (start_s..end_s).map(|s| s * SEC).collect(),
             bytes: 100_000_000,
             color: crate::color::ColorInfo::sdr_709(),
+            retained: false,
         }
     }
 
@@ -304,6 +341,64 @@ mod tests {
             [1, 2]
         );
         assert_eq!(ring.len_ns(), 20 * SEC);
+    }
+
+    #[test]
+    fn retain_range_marks_only_segments_that_overlap_the_range() {
+        let mut ring = RingIndex::new(45 * SEC);
+        for i in 0..3_u64 {
+            let _ = ring.push(segment(i, i as i64 * 10, i as i64 * 10 + 10));
+        }
+
+        // 25 s falls inside the third segment, which must be retained whole;
+        // a segment that merely ends at 25 s would not be.
+        ring.retain_range(25 * SEC);
+
+        assert_eq!(
+            ring.segments()
+                .iter()
+                .map(|segment| segment.retained)
+                .collect::<Vec<_>>(),
+            [false, false, true]
+        );
+    }
+
+    #[test]
+    fn eviction_skips_retained_segments() {
+        // Replay 20 s, but the oldest 10 s belongs to a recording.
+        let mut ring = RingIndex::new(20 * SEC);
+        assert!(ring.push(segment(0, 0, 10)).is_empty());
+        ring.retain_range(0);
+
+        for i in 1..=4_u64 {
+            let evicted = ring.push(segment(i, i as i64 * 10, i as i64 * 10 + 10));
+            assert!(
+                evicted.is_empty(),
+                "a retained recording must stop eviction, not lose its head"
+            );
+        }
+
+        assert_eq!(
+            ring.segments().iter().map(|s| s.index).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn release_retained_keeps_unretained_history() {
+        let mut ring = RingIndex::new(45 * SEC);
+        for i in 0..4_u64 {
+            let _ = ring.push(segment(i, i as i64 * 10, i as i64 * 10 + 10));
+        }
+        ring.retain_range(25 * SEC);
+
+        let released = ring.release_retained();
+
+        assert_eq!(released.iter().map(|s| s.index).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(
+            ring.segments().iter().map(|s| s.index).collect::<Vec<_>>(),
+            [0, 1]
+        );
     }
 
     #[test]

@@ -141,6 +141,7 @@ fn segments_from_source(src: &Path, dir: &Path, cuts: &[(i64, i64)]) -> Vec<Segm
                 keyframes_ns,
                 bytes,
                 color,
+                retained: false,
             }
         })
         .collect()

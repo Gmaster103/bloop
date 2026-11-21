@@ -26,6 +26,7 @@ use crate::encode::{EncodeError, EncoderConfig, Frame, VideoEncoder};
 use crate::health::{Health, HealthMonitor};
 use crate::mux::{MuxConfig, MuxError, SegmentWriter};
 use crate::ring::{ClipPlan, RingIndex, Segment};
+use crate::save::{SaveError, SaveRequest, SavedClip};
 
 /// How often capture health is judged, in nanoseconds.
 pub const HEALTH_INTERVAL_NS: i64 = 250_000_000;
@@ -124,8 +125,11 @@ pub enum PipelineError {
     Mux(MuxError),
     /// The frame source failed.
     Source(FrameSourceError),
-    /// The buffer directory could not be prepared.
+    /// The buffer directory could not be prepared, or a recording could not be
+    /// finished.
     Io(io::Error),
+    /// Stopping a recording could not produce its clip.
+    Save(SaveError),
 }
 
 impl fmt::Display for PipelineError {
@@ -137,6 +141,9 @@ impl fmt::Display for PipelineError {
             PipelineError::Mux(error) => write!(formatter, "segment failed: {error}"),
             PipelineError::Source(error) => write!(formatter, "capture failed: {error}"),
             PipelineError::Io(error) => write!(formatter, "buffer directory failed: {error}"),
+            PipelineError::Save(error) => {
+                write!(formatter, "recording could not be saved: {error}")
+            }
         }
     }
 }
@@ -148,6 +155,7 @@ impl StdError for PipelineError {
             PipelineError::Mux(error) => Some(error),
             PipelineError::Source(error) => Some(error),
             PipelineError::Io(error) => Some(error),
+            PipelineError::Save(error) => Some(error),
             PipelineError::InvalidReplay => None,
         }
     }
@@ -178,16 +186,22 @@ impl Clone for PipelineError {
             PipelineError::Io(error) => {
                 PipelineError::Io(io::Error::new(error.kind(), error.to_string()))
             }
+            PipelineError::Save(error) => PipelineError::Save(error.clone()),
         }
     }
 }
 
 /// Clone a mux error, rebuilding any I/O error from its kind and message.
 fn clone_mux(error: &MuxError) -> MuxError {
+    error.clone()
+}
+
+/// Translate a pipeline failure from sealing a segment into a save failure.
+fn save_error(error: PipelineError) -> SaveError {
     match error {
-        MuxError::ColourMismatch => MuxError::ColourMismatch,
-        MuxError::Ffmpeg(error) => MuxError::Ffmpeg(*error),
-        MuxError::Write(error) => MuxError::Write(io::Error::new(error.kind(), error.to_string())),
+        PipelineError::Mux(error) => SaveError::Remux(error),
+        PipelineError::Io(error) => SaveError::Io(error),
+        other => SaveError::Io(io::Error::other(other.to_string())),
     }
 }
 
@@ -221,6 +235,9 @@ pub type EncoderFactory = Box<dyn Fn(&EncoderConfig) -> Result<Box<dyn VideoEnco
 /// Opens a segment file.
 pub type SegmentFactory = Box<dyn Fn(&Path, &MuxConfig) -> Result<Box<dyn SegmentFile>, MuxError>>;
 
+/// Turns a window of the ring into one clip file.
+pub type Saver = Box<dyn Fn(&RingIndex, i64, &SaveRequest) -> Result<SavedClip, SaveError>>;
+
 /// What the caller supplies: a frame source and the factories that touch
 /// hardware and disk.
 pub struct PipelineParts {
@@ -230,6 +247,8 @@ pub struct PipelineParts {
     pub encoder_factory: EncoderFactory,
     /// Opens each segment file.
     pub segment_factory: SegmentFactory,
+    /// Writes a clip; [`crate::save::save_clip`] in production, a fake in tests.
+    pub saver: Saver,
 }
 
 /// Everything the pipeline needs to know before the first frame.
@@ -241,6 +260,8 @@ pub struct PipelineConfig {
     pub replay_ns: i64,
     /// Directory the segments live in.
     pub buffer_dir: PathBuf,
+    /// Directory a finished recording is written into.
+    pub output_dir: PathBuf,
     /// Seconds between encoder keyframes.
     pub keyframe_interval_s: u32,
     /// Target bitrate in bits per second.
@@ -269,6 +290,7 @@ pub struct Pipeline {
     source: Box<dyn FrameSource>,
     encoder_factory: EncoderFactory,
     segment_factory: SegmentFactory,
+    saver: Saver,
     clock: FrameClock,
     ring: RingIndex,
     session: Option<Session>,
@@ -279,6 +301,8 @@ pub struct Pipeline {
     health: HealthMonitor,
     /// When the next sample is due, or `None` before the first frame.
     next_health_ns: Option<i64>,
+    /// The capture time a recording started at, while one is retained.
+    recording_start_ns: Option<i64>,
 }
 
 impl Pipeline {
@@ -297,11 +321,13 @@ impl Pipeline {
             source: parts.source,
             encoder_factory: parts.encoder_factory,
             segment_factory: parts.segment_factory,
+            saver: parts.saver,
             session: None,
             newest_ns: 0,
             next_index: 0,
             health: HealthMonitor::new(FROZEN_AFTER_NS),
             next_health_ns: None,
+            recording_start_ns: None,
         })
     }
 
@@ -328,6 +354,83 @@ impl Pipeline {
     /// The clip a save right now would produce.
     pub fn plan_clip(&self) -> Option<ClipPlan> {
         self.ring.plan_clip(self.newest_ns)
+    }
+
+    /// Start or stop retaining the buffer as a recording.
+    ///
+    /// Starting marks the segment containing the newest frame, and every later
+    /// segment, permanent. Stopping finishes the run into one clip and reports
+    /// only whether it succeeded; call [`finish_recording`](Self::finish_recording)
+    /// instead when the clip's path is wanted. A failed save leaves the
+    /// recording intact, so nothing is lost.
+    pub fn set_recording(&mut self, on: bool) -> Result<(), PipelineError> {
+        if on {
+            if let State::Failed(error) = &self.state {
+                return Err(error.clone());
+            }
+            if self.recording_start_ns.is_none() {
+                self.recording_start_ns = Some(self.newest_ns);
+                self.ring.retain_range(self.newest_ns);
+                if matches!(self.state, State::Buffering) {
+                    self.state = State::Recording;
+                }
+            }
+            return Ok(());
+        }
+
+        if self.recording_start_ns.is_some() {
+            self.finish_recording()
+                .map(|_| ())
+                .map_err(PipelineError::Save)?;
+        }
+        Ok(())
+    }
+
+    /// Finish the retained run into one clip.
+    ///
+    /// The open segment is sealed first, so the clip includes the newest frame
+    /// (R32). On success the retained segments are deleted and the buffer
+    /// returns to its normal window; on failure the recording is left intact
+    /// and can be retried.
+    pub fn finish_recording(&mut self) -> Result<SavedClip, SaveError> {
+        let Some(start_ns) = self.recording_start_ns else {
+            return Err(SaveError::NothingBuffered);
+        };
+
+        self.seal_current().map_err(save_error)?;
+
+        let request = SaveRequest {
+            replay_ns: self.newest_ns - start_ns,
+            dest_dir: self.cfg.output_dir.clone(),
+            filename_stem: format!("recording-{start_ns}"),
+        };
+        let saved = {
+            let saver = &self.saver;
+            let ring = &self.ring;
+            saver(ring, self.newest_ns, &request)
+        };
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(error) => {
+                // Nothing was buffered at all: there is no recording to retry.
+                if matches!(error, SaveError::NothingBuffered) {
+                    self.recording_start_ns = None;
+                    if matches!(self.state, State::Recording) {
+                        self.state = State::Buffering;
+                    }
+                }
+                return Err(error);
+            }
+        };
+
+        for segment in self.ring.release_retained() {
+            let _ = fs::remove_file(segment.path);
+        }
+        self.recording_start_ns = None;
+        if matches!(self.state, State::Recording) {
+            self.state = State::Buffering;
+        }
+        Ok(saved)
     }
 
     /// Pull one frame and do whatever it requires.
@@ -461,6 +564,9 @@ impl Pipeline {
             keyframes_ns,
             bytes,
             color: session.color,
+            retained: self
+                .recording_start_ns
+                .is_some_and(|start_ns| self.newest_ns > start_ns),
         };
         self.next_index += 1;
 
@@ -539,7 +645,11 @@ impl Pipeline {
             start_ns: frame.pts_ns,
         });
         if matches!(self.state, State::Idle) {
-            self.state = State::Buffering;
+            self.state = if self.recording_start_ns.is_some() {
+                State::Recording
+            } else {
+                State::Buffering
+            };
         }
         Ok(())
     }

@@ -81,6 +81,21 @@ impl StdError for MuxError {
     }
 }
 
+impl Clone for MuxError {
+    /// The pipeline keeps the failure that stopped it and also hands it to the
+    /// caller, so mux errors have to be copyable. I/O errors are rebuilt from
+    /// their kind and message; nothing downstream depends on their identity.
+    fn clone(&self) -> Self {
+        match self {
+            MuxError::ColourMismatch => MuxError::ColourMismatch,
+            MuxError::Write(error) => {
+                MuxError::Write(io::Error::new(error.kind(), error.to_string()))
+            }
+            MuxError::Ffmpeg(error) => MuxError::Ffmpeg(*error),
+        }
+    }
+}
+
 impl SegmentWriter {
     /// Create `path` and write its header with the configured colour metadata.
     pub fn create(path: PathBuf, cfg: MuxConfig) -> Result<Self, MuxError> {
