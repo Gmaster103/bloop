@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod color;
 pub mod encode;
+pub mod health;
 pub mod mux;
 pub mod pipeline;
 pub mod ring;
