@@ -39,6 +39,15 @@ fn buffer(dir: &Path) -> PathBuf {
 
 /// Generate a clean 4-second 10-bit HDR source with one keyframe per second.
 fn generate_source(path: &Path) {
+    generate_source_of(path, "4");
+}
+
+/// Generate a clean `duration`-long 10-bit HDR source with one keyframe per second.
+///
+/// A source must be encoded as a complete stream: cutting it at an arbitrary
+/// point would leave the last few B-frames referencing a frame that was cut
+/// away, and the decoder would rightly complain.
+fn generate_source_of(path: &Path, duration: &str) {
     let output = Command::new(ffmpeg())
         .args([
             "-hide_banner",
@@ -48,7 +57,7 @@ fn generate_source(path: &Path) {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=320x240:rate=30:duration=4",
+            &format!("testsrc2=size=320x240:rate=30:duration={duration}"),
             "-pix_fmt",
             "yuv420p10le",
             "-c:v",
@@ -381,6 +390,41 @@ fn truncated_save_reports_truncated() {
     assert!(
         (duration - 4.0).abs() < 0.3,
         "clip duration is {duration} s, expected about 4"
+    );
+}
+
+#[test]
+fn save_one_second_after_start_produces_a_playable_clip() {
+    let dir = workdir("early");
+    let src = dir.join("src.mkv");
+    generate_source_of(&src, "1.2");
+    let segments = segments_from_source(&src, &buffer(&dir), &[(0, 5_000)]);
+
+    let mut ring = RingIndex::new(45_000 * MS);
+    for segment in &segments {
+        let _ = ring.push(segment.clone());
+    }
+
+    let saved = save_clip(
+        &ring,
+        1_200 * MS,
+        &request(&dir.join("clips"), 45_000 * MS, "early"),
+    )
+    .expect("a one-second buffer still saves");
+
+    assert!(
+        saved.truncated,
+        "the caller must know it got less than it asked for"
+    );
+    assert_eq!(saved.start_ns, 0);
+    let duration = duration_s(&saved.path);
+    assert!(
+        (0.9..=1.3).contains(&duration),
+        "clip duration is {duration} s, expected about 1.2"
+    );
+    assert!(
+        decodes_cleanly(&saved.path),
+        "a clip saved a second after launch must decode without errors"
     );
 }
 
