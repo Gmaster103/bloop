@@ -8,6 +8,13 @@
 
 use bloop_core::color::ColorInfo;
 use windows::core::Interface;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_COLOR_SPACE_TYPE,
@@ -36,6 +43,11 @@ pub struct DisplayInfo {
     pub refresh_hz: u32,
     /// The colour space the display is presenting in right now.
     pub color: ColorInfo,
+    /// The desktop's SDR white level on this display, in nits. Recorded as
+    /// metadata for export tonemapping and the UI; never used as a capture
+    /// gain, because the HDR composition already places SDR white at this
+    /// level. `None` on an SDR display, or when Windows does not report one.
+    pub sdr_white_nits: Option<f32>,
 }
 
 /// Every attached display whose colour space bloop can describe.
@@ -142,6 +154,9 @@ fn describe(id: u32, desc: &DXGI_OUTPUT_DESC1, color: ColorInfo) -> Option<Displ
         height,
         refresh_hz,
         color,
+        // Only an HDR display has a meaningful SDR white level; on an SDR
+        // display the concept does not exist and a number would be a lie.
+        sdr_white_nits: color.is_hdr().then(|| sdr_white_nits_of(desc)).flatten(),
     })
 }
 
@@ -182,6 +197,108 @@ fn color_of(space: DXGI_COLOR_SPACE_TYPE, max_luminance: f32) -> Option<ColorInf
         return Some(ColorInfo::sdr_709());
     }
     None
+}
+
+/// The scRGB reference white: DisplayConfig counts SDR white in units of
+/// 1/1000 of 80 nits.
+const SDR_WHITE_UNIT_NITS: f32 = 80.0;
+
+/// The user's SDR white level on this display, in nits.
+///
+/// DisplayConfig reports it in units of 1/1000 of 80 nits, which is also the
+/// scRGB reference white, so 1000 means "80 nits" and 2500 means "200 nits".
+/// `None` means the display does not report a level.
+pub fn sdr_white_nits_of(desc: &DXGI_OUTPUT_DESC1) -> Option<f32> {
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+
+    // SAFETY: both out-parameters are valid, and Windows fills them with the
+    // array sizes the query below needs.
+    let sized = unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+    };
+    if sized != ERROR_SUCCESS || path_count == 0 {
+        return None;
+    }
+
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+
+    // SAFETY: the arrays are exactly the sizes the previous call asked for, and
+    // Windows only writes inside them before reporting a smaller count.
+    let queried = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if queried != ERROR_SUCCESS {
+        return None;
+    }
+    paths.truncate(path_count as usize);
+
+    for path in &paths {
+        // DXGI names a display with its GDI device name (`\\.\DISPLAY1`), which
+        // belongs to the path's *source*, so match on that rather than on the
+        // target's friendly name.
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        source.header.adapterId = path.sourceInfo.adapterId;
+        source.header.id = path.sourceInfo.id;
+
+        // SAFETY: the request names its own type and size, and the pointer
+        // covers the whole struct rather than only its header.
+        let got_source = unsafe {
+            DisplayConfigGetDeviceInfo(
+                (&mut source as *mut DISPLAYCONFIG_SOURCE_DEVICE_NAME)
+                    .cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+            )
+        };
+        if got_source != ERROR_SUCCESS.0 as i32
+            || !same_name(&source.viewGdiDeviceName, &desc.DeviceName)
+        {
+            continue;
+        }
+
+        let mut level = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+        level.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        level.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+        level.header.adapterId = path.targetInfo.adapterId;
+        level.header.id = path.targetInfo.id;
+
+        // SAFETY: as above, for the white-level request.
+        let got_level = unsafe {
+            DisplayConfigGetDeviceInfo(
+                (&mut level as *mut DISPLAYCONFIG_SDR_WHITE_LEVEL)
+                    .cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+            )
+        };
+        if got_level != ERROR_SUCCESS.0 as i32 || level.SDRWhiteLevel == 0 {
+            continue;
+        }
+
+        return Some(level.SDRWhiteLevel as f32 / 1000.0 * SDR_WHITE_UNIT_NITS);
+    }
+
+    None
+}
+
+/// Whether two NUL-terminated device-name buffers name the same display.
+fn same_name(left: &[u16], right: &[u16]) -> bool {
+    fn trimmed(name: &[u16]) -> &[u16] {
+        let end = name
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(name.len());
+        &name[..end]
+    }
+
+    trimmed(left) == trimmed(right)
 }
 
 #[cfg(test)]
@@ -225,5 +342,26 @@ mod tests {
         let sdr = color_of(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 0.0)
             .expect("sRGB/BT.709 is supported");
         assert!(!sdr.is_hdr());
+    }
+
+    /// The SDR white level is metadata for export tonemapping and the UI; an
+    /// HDR display must report one, and an SDR display must not pretend to.
+    #[test]
+    fn hdr_displays_report_their_sdr_white_level() {
+        let displays = list_displays();
+        assert!(!displays.is_empty(), "no displays were reported");
+        for display in displays {
+            if display.color.is_hdr() {
+                let white = display
+                    .sdr_white_nits
+                    .expect("an HDR display has an SDR white level");
+                assert!(
+                    (80.0..=1000.0).contains(&white),
+                    "white level {white} is implausible"
+                );
+            } else {
+                assert_eq!(display.sdr_white_nits, None, "SDR has no HDR white level");
+            }
+        }
     }
 }
