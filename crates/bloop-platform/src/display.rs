@@ -289,6 +289,10 @@ pub fn sdr_white_nits_of(desc: &DXGI_OUTPUT_DESC1) -> Option<f32> {
 }
 
 /// Whether two NUL-terminated device-name buffers name the same display.
+///
+/// Device names are ASCII, so a case-insensitive comparison is a plain
+/// per-unit lowercase. Windows hands the same name to DXGI and DisplayConfig,
+/// but a case difference must never make the display unfindable.
 fn same_name(left: &[u16], right: &[u16]) -> bool {
     fn trimmed(name: &[u16]) -> &[u16] {
         let end = name
@@ -298,7 +302,21 @@ fn same_name(left: &[u16], right: &[u16]) -> bool {
         &name[..end]
     }
 
-    trimmed(left) == trimmed(right)
+    fn lowercase(unit: u16) -> u16 {
+        if (u16::from(b'A')..=u16::from(b'Z')).contains(&unit) {
+            unit + 32
+        } else {
+            unit
+        }
+    }
+
+    let left = trimmed(left);
+    let right = trimmed(right);
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| lowercase(*a) == lowercase(*b))
 }
 
 #[cfg(test)]
@@ -363,5 +381,21 @@ mod tests {
                 assert_eq!(display.sdr_white_nits, None, "SDR has no HDR white level");
             }
         }
+    }
+
+    /// GDI device names come back from two different Windows APIs, so the match
+    /// is on content, not on exact bytes: a case difference must not hide the
+    /// display, and the NUL terminator is not part of the name.
+    #[test]
+    fn device_name_matching_ignores_case_and_terminator() {
+        let wide = |text: &str| -> Vec<u16> {
+            let mut units: Vec<u16> = text.encode_utf16().collect();
+            units.push(0);
+            units
+        };
+        assert!(same_name(&wide(r"\\.\DISPLAY1"), &wide(r"\\.\display1")));
+        assert!(same_name(&wide(r"\\.\DISPLAY1"), &wide(r"\\.\DISPLAY1")));
+        assert!(!same_name(&wide(r"\\.\DISPLAY1"), &wide(r"\\.\DISPLAY2")));
+        assert!(!same_name(&wide(r"\\.\DISPLAY1"), &wide(r"\\.\DISPLAY10")));
     }
 }
