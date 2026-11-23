@@ -11,26 +11,18 @@
 use std::thread;
 use std::time::Duration;
 
-use bloop_core::encode::FrameHandle;
-use windows::core::{factory, IInspectable, Interface};
+use windows::core::{factory, Interface};
 use windows::Foundation::TimeSpan;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
-use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_SDK_VERSION,
-};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
+use crate::device::DeviceHandle;
 use crate::display::{output_desc, DisplayInfo};
 use crate::PlatformError;
 
@@ -42,15 +34,23 @@ const NS_PER_TICK: i64 = 100;
 
 /// A frame handed over by the capture session.
 ///
-/// The texture behind `handle` stays alive for as long as this value does, so
-/// the encoder must be done with it before the frame is dropped.
+/// The texture stays alive for as long as this value does, so the encoder must
+/// be done with it before the frame is dropped.
 pub struct CapturedFrame {
-    /// The GPU texture, described without naming a Windows type.
-    pub handle: FrameHandle,
     /// Presentation time in nanoseconds, from the frame's system-relative time.
     pub pts_ns: i64,
-    /// Holds the texture alive for as long as the handle is valid.
-    _owner: Option<ID3D11Texture2D>,
+    /// Capture width in pixels.
+    pub width: u32,
+    /// Capture height in pixels, which is the whole display, not the content.
+    pub height: u32,
+    texture: ID3D11Texture2D,
+}
+
+impl CapturedFrame {
+    /// The WGC texture, valid for as long as this frame is alive.
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
 }
 
 impl std::fmt::Debug for CapturedFrame {
@@ -58,8 +58,8 @@ impl std::fmt::Debug for CapturedFrame {
         formatter
             .debug_struct("CapturedFrame")
             .field("pts_ns", &self.pts_ns)
-            .field("width", &self.handle.width)
-            .field("height", &self.handle.height)
+            .field("width", &self.width)
+            .field("height", &self.height)
             .finish_non_exhaustive()
     }
 }
@@ -68,20 +68,24 @@ impl std::fmt::Debug for CapturedFrame {
 pub struct CaptureSession {
     /// Kept alive for the lifetime of the session; WGC owns it past here.
     _item: GraphicsCaptureItem,
-    /// The device every captured texture belongs to. Encoders must use it too,
-    /// otherwise the texture is unusable to them.
-    device: ID3D11Device,
+    /// The device every captured texture belongs to. The session holds a clone
+    /// so it can never outlive the device it hands frames out from.
+    _device: ID3D11Device,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     display: DisplayInfo,
 }
 
 impl CaptureSession {
-    /// Start capturing `display_id`, buffering `pool_frames` frames.
+    /// Start capturing `display_id` on `device`, buffering `pool_frames` frames.
     ///
     /// `pool_frames` of two or more keeps encoding from being the bottleneck at
     /// the price of a frame of latency; the caller decides.
-    pub fn start(display_id: u32, pool_frames: i32) -> Result<Self, PlatformError> {
+    pub fn start(
+        device: &DeviceHandle,
+        display_id: u32,
+        pool_frames: i32,
+    ) -> Result<Self, PlatformError> {
         let (desc, display) = match crate::display::find(display_id) {
             Some(found) => found,
             None if output_desc(display_id).is_some() => {
@@ -90,7 +94,6 @@ impl CaptureSession {
             None => return Err(PlatformError::NoSuchDisplay),
         };
 
-        let (d3d_device, device) = create_device()?;
         let item = capture_item(desc.Monitor)?;
 
         let size = SizeInt32 {
@@ -99,7 +102,7 @@ impl CaptureSession {
         };
 
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &device,
+            device.rt_device(),
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             pool_frames.max(2),
             size,
@@ -111,7 +114,7 @@ impl CaptureSession {
 
         Ok(Self {
             _item: item,
-            device: d3d_device,
+            _device: device.d3d_device().clone(),
             pool,
             session,
             display,
@@ -145,17 +148,11 @@ impl CaptureSession {
         // interface WGC hands out.
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(capture_error)?;
 
-        let handle = FrameHandle {
-            raw: texture.as_raw(),
-            device: self.device.as_raw(),
+        Ok(CapturedFrame {
+            pts_ns,
             width: self.display.width,
             height: self.display.height,
-        };
-
-        Ok(CapturedFrame {
-            handle,
-            pts_ns,
-            _owner: Some(texture),
+            texture,
         })
     }
 }
@@ -167,41 +164,6 @@ impl Drop for CaptureSession {
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
-}
-
-/// A D3D11 device with BGRA support, so WGC can hand us its frames.
-fn create_device() -> Result<(ID3D11Device, IDirect3DDevice), PlatformError> {
-    let mut device: Option<ID3D11Device> = None;
-    let mut context = None;
-
-    // SAFETY: every out-parameter is a valid pointer to an Option the call
-    // fills in, and the feature-level list is omitted on purpose so the driver
-    // picks.
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
-        .map_err(capture_error)?;
-    }
-
-    let d3d11_device = device.ok_or(PlatformError::CaptureUnavailable)?;
-    let dxgi_device: IDXGIDevice = d3d11_device.cast().map_err(capture_error)?;
-
-    // SAFETY: `dxgi_device` is a live IDXGIDevice; the returned inspectable is
-    // the WinRT projection of the same device.
-    let inspectable: IInspectable =
-        unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }.map_err(capture_error)?;
-
-    let rt_device: IDirect3DDevice = inspectable.cast().map_err(capture_error)?;
-    Ok((d3d11_device, rt_device))
 }
 
 /// Ask the compositor for a capture item covering one monitor.

@@ -6,6 +6,7 @@
 //! error instead of being recorded with a plausible-looking default.
 
 pub mod capture;
+pub mod device;
 pub mod display;
 pub mod hdr;
 
@@ -13,6 +14,7 @@ use std::error::Error as StdError;
 use std::fmt;
 
 pub use capture::{CaptureSession, CapturedFrame};
+pub use device::{share_texture, DeviceHandle, DeviceLease};
 pub use display::{color_of_display, list_displays, DisplayInfo};
 
 /// Why the platform layer could not do what was asked.

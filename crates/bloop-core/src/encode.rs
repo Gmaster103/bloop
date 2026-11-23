@@ -10,9 +10,11 @@
 //! Windows APIs, so the platform crate hands over the texture address and the
 //! encoder implementation casts it to the driver type it needs.
 
+use std::any::Any;
 use std::error::Error as StdError;
 use std::ffi::c_void;
 use std::fmt;
+use std::sync::Arc;
 
 use ffmpeg::format::Pixel;
 use ffmpeg_next as ffmpeg;
@@ -98,10 +100,47 @@ pub struct EncoderConfig {
     pub cap_fps: Option<u32>,
 }
 
+/// The GPU surface layout a frame carries into the encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuFormat {
+    /// 8-bit 4:2:0, what every SDR path takes.
+    Nv12,
+    /// 10-bit 4:2:0, the only honest input for an HDR master.
+    P010,
+}
+
+impl GpuFormat {
+    /// Whether this format carries ten bits per component.
+    pub fn is_10_bit(self) -> bool {
+        matches!(self, GpuFormat::P010)
+    }
+
+    /// The format a colour space must be encoded from.
+    pub fn for_color(color: &ColorInfo) -> Self {
+        if color.is_hdr() {
+            GpuFormat::P010
+        } else {
+            GpuFormat::Nv12
+        }
+    }
+
+    /// The FFmpeg pixel format with the same layout.
+    pub fn av_pixel_format(self) -> Pixel {
+        match self {
+            GpuFormat::Nv12 => Pixel::NV12,
+            GpuFormat::P010 => Pixel::P010LE,
+        }
+    }
+}
+
 /// One frame on the GPU, described without naming any Windows type.
-#[derive(Debug, Clone, Copy)]
+///
+/// The owner keeps the texture alive: a capture frame can be handed to an
+/// encoder whose work outlives the capture session's own borrow, and the
+/// texture must not be recycled underneath it.
+#[derive(Clone)]
 pub struct FrameHandle {
-    /// Opaque driver texture pointer, valid until the capture session reuses it.
+    /// Opaque driver texture pointer, valid while `owner` is held.
     pub raw: *mut c_void,
     /// Opaque device the texture belongs to: an encoder must not use another.
     pub device: *mut c_void,
@@ -109,6 +148,23 @@ pub struct FrameHandle {
     pub width: u32,
     /// Texture height in pixels.
     pub height: u32,
+    /// The surface layout the texture is in.
+    pub format: GpuFormat,
+    /// Keeps the texture alive; `None` for a borrowed texture.
+    pub owner: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl fmt::Debug for FrameHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FrameHandle")
+            .field("raw", &self.raw)
+            .field("device", &self.device)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
 }
 
 // SAFETY: the pointer is an opaque GPU resource handle; ownership and lifetime
@@ -117,7 +173,7 @@ pub struct FrameHandle {
 unsafe impl Send for FrameHandle {}
 
 /// A frame and the moment it was presented.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Frame {
     /// Presentation timestamp in nanoseconds, from the frame clock.
     pub pts_ns: i64,
@@ -286,5 +342,41 @@ fn profile(kind: EncoderKind, color: &ColorInfo) -> i32 {
         EncoderKind::H264Nvenc | EncoderKind::H264Amf | EncoderKind::H264X264Sdr => {
             ffi::AV_PROFILE_H264_HIGH
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr;
+
+    use super::*;
+
+    /// A frame handle says what it carries, so the encoder never has to guess
+    /// the bit depth from the colour metadata alone.
+    #[test]
+    fn a_frame_handle_reports_the_format_it_carries() {
+        let handle = FrameHandle {
+            raw: ptr::null_mut(),
+            device: ptr::null_mut(),
+            width: 2,
+            height: 2,
+            format: GpuFormat::P010,
+            owner: None,
+        };
+        assert_eq!(handle.format, GpuFormat::P010);
+        assert!(handle.format.is_10_bit());
+        assert_eq!(GpuFormat::for_color(&ColorInfo::sdr_709()), GpuFormat::Nv12);
+        assert_eq!(
+            GpuFormat::for_color(&ColorInfo::hdr_pq_2020(1000.0)),
+            GpuFormat::P010
+        );
+    }
+
+    /// The FFmpeg pixel format is what the encoder is configured with, so the
+    /// mapping has to match the probe's choice exactly.
+    #[test]
+    fn the_gpu_formats_map_to_their_ffmpeg_formats() {
+        assert_eq!(GpuFormat::Nv12.av_pixel_format(), Pixel::NV12);
+        assert_eq!(GpuFormat::P010.av_pixel_format(), Pixel::P010LE);
     }
 }

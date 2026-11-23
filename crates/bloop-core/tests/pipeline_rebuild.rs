@@ -8,7 +8,7 @@ use std::ptr;
 use std::rc::Rc;
 
 use bloop_core::color::ColorInfo;
-use bloop_core::encode::{EncodeError, EncoderConfig, Frame, FrameHandle, VideoEncoder};
+use bloop_core::encode::{EncodeError, EncoderConfig, Frame, FrameHandle, GpuFormat, VideoEncoder};
 use bloop_core::health::{Health, SAMPLE_LEN};
 use bloop_core::mux::{MuxConfig, MuxError};
 use bloop_core::pipeline::{
@@ -68,6 +68,8 @@ impl FrameSource for FakeSource {
                     device: ptr::null_mut(),
                     width: 320,
                     height: 240,
+                    format: GpuFormat::Nv12,
+                    owner: None,
                 },
             }))
     }
