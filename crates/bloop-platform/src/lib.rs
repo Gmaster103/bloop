@@ -7,6 +7,7 @@
 
 pub mod capture;
 pub mod display;
+pub mod hdr;
 
 use std::error::Error as StdError;
 use std::fmt;
