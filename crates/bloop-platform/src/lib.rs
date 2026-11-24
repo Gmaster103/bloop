@@ -16,6 +16,7 @@ use std::fmt;
 pub use capture::{CaptureSession, CapturedFrame};
 pub use device::{share_texture, DeviceHandle, DeviceLease};
 pub use display::{color_of_display, list_displays, DisplayInfo};
+pub use hdr::HdrTransform;
 
 /// Why the platform layer could not do what was asked.
 #[derive(Debug)]
@@ -26,6 +27,8 @@ pub enum PlatformError {
     CaptureUnavailable,
     /// The display's colour space is one we cannot describe honestly.
     ColourUnreadable,
+    /// A shader would not compile; the message is the compiler's own.
+    Shader(String),
     /// Windows returned an error we pass through unchanged.
     Win(windows::core::Error),
 }
@@ -39,6 +42,9 @@ impl fmt::Display for PlatformError {
             }
             PlatformError::ColourUnreadable => {
                 formatter.write_str("the display's colour space is not one this build can describe")
+            }
+            PlatformError::Shader(message) => {
+                write!(formatter, "shader did not compile: {message}")
             }
             PlatformError::Win(error) => write!(formatter, "windows error: {error}"),
         }
