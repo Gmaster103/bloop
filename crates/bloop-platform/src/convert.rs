@@ -1,0 +1,575 @@
+//! RGB in, NV12 or P010 out, plus the tiny health sample.
+//!
+//! NVENC takes 4:2:0, never RGB. On this class of hardware the video processor
+//! cannot produce HDR: it accepts exactly one output colour space, `YCbCr studio
+//! 709`, and answers every P2020 or PQ request with a plane copy. It also cannot
+//! read an FP16 surface at all. So the conversion is done here instead, by a
+//! compute shader writing the two planes of the encoder's surface directly. That
+//! keeps the whole path on the GPU and, unlike the video processor, makes the
+//! matrix and the range our own arithmetic rather than a driver's opinion.
+//!
+//! The one exception to "nothing touches system memory" is the 64x36 health
+//! sample, which exists precisely to be read back.
+
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Buffer, ID3D11ComputeShader, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11UnorderedAccessView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_UAV, D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_TEXTURE2D,
+    D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
+    D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
+};
+
+use bloop_core::encode::GpuFormat;
+
+use crate::device::DeviceHandle;
+use crate::hdr::compile;
+use crate::PlatformError;
+
+/// The health sample's size, from the design's §7.1.
+const HEALTH_WIDTH: u32 = 64;
+const HEALTH_HEIGHT: u32 = 36;
+
+/// One thread per 2x2 block: four luma texels and one chroma texel.
+const THREADS: u32 = 8;
+
+/// The colour layout of the surface handed to the converter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DxgiInput {
+    /// The SDR desktop: 8-bit BGRA, BT.709, sRGB transfer.
+    SrgbBgra,
+    /// The HDR transform's output: PQ codes in BT.2020 primaries.
+    PqRgb10,
+}
+
+impl DxgiInput {
+    /// The DXGI format the source texture is in.
+    fn format(self) -> DXGI_FORMAT {
+        match self {
+            DxgiInput::SrgbBgra => DXGI_FORMAT_B8G8R8A8_UNORM,
+            DxgiInput::PqRgb10 => DXGI_FORMAT_R10G10B10A2_UNORM,
+        }
+    }
+
+    /// Whether the luma weights are BT.2020's rather than BT.709's.
+    fn is_hdr(self) -> bool {
+        self == DxgiInput::PqRgb10
+    }
+}
+
+/// Studio-range constants for one output layout.
+struct Range {
+    /// Luma at 0.0, and the span to 1.0.
+    luma: (f32, f32),
+    /// Chroma at 0.0, and the span either side of it.
+    chroma: (f32, f32),
+    /// Code value to the fraction a UNORM plane stores.
+    word: f32,
+}
+
+/// The DXGI format the encoder takes for this layout.
+fn dxgi_format(format: GpuFormat) -> DXGI_FORMAT {
+    match format {
+        GpuFormat::Nv12 => DXGI_FORMAT_NV12,
+        GpuFormat::P010 => DXGI_FORMAT_P010,
+    }
+}
+
+/// The view a shader needs to write this layout's luma plane.
+fn luma_format(format: GpuFormat) -> DXGI_FORMAT {
+    match format {
+        GpuFormat::Nv12 => DXGI_FORMAT_R8_UNORM,
+        GpuFormat::P010 => DXGI_FORMAT_R16_UNORM,
+    }
+}
+
+/// The view a shader needs to write this layout's interleaved chroma plane.
+fn chroma_format(format: GpuFormat) -> DXGI_FORMAT {
+    match format {
+        GpuFormat::Nv12 => DXGI_FORMAT_R8G8_UNORM,
+        GpuFormat::P010 => DXGI_FORMAT_R16G16_UNORM,
+    }
+}
+
+/// The studio range the encoder's bitstream will claim.
+fn range(format: GpuFormat) -> Range {
+    match format {
+        // 8-bit studio: luma 16..235, chroma 128 +/- 112.
+        GpuFormat::Nv12 => Range {
+            luma: (16.0, 219.0),
+            chroma: (128.0, 224.0),
+            word: 1.0 / 255.0,
+        },
+        // 10-bit studio: luma 64..940, chroma 512 +/- 448. P010 keeps its ten
+        // bits in the top of each sixteen-bit word, so a code is `code << 6`
+        // of a full-scale word.
+        GpuFormat::P010 => Range {
+            luma: (64.0, 876.0),
+            chroma: (512.0, 896.0),
+            word: 64.0 / 65535.0,
+        },
+    }
+}
+
+/// What the shaders are told about one conversion.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Params {
+    width: u32,
+    height: u32,
+    /// 1 when the source is PQ codes in BT.2020, 0 when it is BT.709 codes.
+    hdr: u32,
+    pad: u32,
+    luma_offset: f32,
+    luma_scale: f32,
+    chroma_offset: f32,
+    chroma_scale: f32,
+    word_scale: f32,
+    pad2: [f32; 3],
+}
+
+/// Turns frames into the 4:2:0 layout the encoder takes.
+pub struct Converter {
+    device: DeviceHandle,
+    convert: ID3D11ComputeShader,
+    health_shader: ID3D11ComputeShader,
+    params: ID3D11Buffer,
+    input: DxgiInput,
+    format: GpuFormat,
+    width: u32,
+    height: u32,
+    health: ID3D11Texture2D,
+    health_view: ID3D11UnorderedAccessView,
+}
+
+impl Converter {
+    /// Build a converter from `input` to `format` at `width` x `height`.
+    ///
+    /// The GPU is asked once, up front, whether it will let a shader write the
+    /// planes; a GPU that will not is a refusal, never a black frame.
+    pub fn new(
+        device: &DeviceHandle,
+        input: DxgiInput,
+        format: GpuFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, PlatformError> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(PlatformError::ConversionUnavailable);
+        }
+
+        let d3d = device.d3d_device();
+        let convert_bytecode = compile(SHADER_HLSL, "Convert", "cs_5_0")?;
+        let health_bytecode = compile(SHADER_HLSL, "Health", "cs_5_0")?;
+
+        let mut convert: Option<ID3D11ComputeShader> = None;
+        let mut health_shader: Option<ID3D11ComputeShader> = None;
+        // SAFETY: both blobs are the compiler's output, alive here, and the
+        // out-parameters are valid.
+        unsafe {
+            d3d.CreateComputeShader(&convert_bytecode, None, Some(&mut convert))
+                .map_err(PlatformError::Win)?;
+            d3d.CreateComputeShader(&health_bytecode, None, Some(&mut health_shader))
+                .map_err(PlatformError::Win)?;
+        }
+
+        let range = range(format);
+        let params = Params {
+            width,
+            height,
+            hdr: u32::from(input.is_hdr()),
+            pad: 0,
+            luma_offset: range.luma.0,
+            luma_scale: range.luma.1,
+            chroma_offset: range.chroma.0,
+            chroma_scale: range.chroma.1,
+            word_scale: range.word,
+            pad2: [0.0; 3],
+        };
+        let buffer_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<Params>() as u32,
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let initial = D3D11_SUBRESOURCE_DATA {
+            pSysMem: (&params as *const Params).cast(),
+            SysMemPitch: 0,
+            SysMemSlicePitch: 0,
+        };
+        let mut constant: Option<ID3D11Buffer> = None;
+        // SAFETY: the description matches the initial data, which outlives the
+        // call.
+        unsafe {
+            d3d.CreateBuffer(&buffer_desc, Some(&initial), Some(&mut constant))
+                .map_err(PlatformError::Win)?;
+        }
+
+        // The capability check: a throwaway surface in the target layout, viewed
+        // as the two planes the shader will write.
+        let probe = create_output(device, format, width, height)?;
+        drop(plane_view(device, &probe, luma_format(format))?);
+        drop(plane_view(device, &probe, chroma_format(format))?);
+
+        let health = create_texture(
+            device,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            HEALTH_WIDTH,
+            HEALTH_HEIGHT,
+            D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+        )?;
+        let health_view = plane_view(device, &health, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+
+        Ok(Self {
+            device: device.clone(),
+            convert: convert.ok_or(PlatformError::ConversionUnavailable)?,
+            health_shader: health_shader.ok_or(PlatformError::ConversionUnavailable)?,
+            params: constant.ok_or(PlatformError::ConversionUnavailable)?,
+            input,
+            format,
+            width,
+            height,
+            health,
+            health_view,
+        })
+    }
+
+    /// Convert one frame, returning a fresh surface in the encoder's format.
+    ///
+    /// A fresh texture each time is not an optimisation to skip: NVENC reads the
+    /// surface asynchronously, so reusing one would tear a frame whose encode
+    /// has not caught up.
+    pub fn convert(&mut self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D, PlatformError> {
+        self.check(source)?;
+        let output = create_output(&self.device, self.format, self.width, self.height)?;
+        let luma = plane_view(&self.device, &output, luma_format(self.format))?;
+        let chroma = plane_view(&self.device, &output, chroma_format(self.format))?;
+        let view = source_view(&self.device, source)?;
+
+        let context = self.device.context();
+        let planes: [Option<ID3D11UnorderedAccessView>; 2] =
+            [Some(luma.clone()), Some(chroma.clone())];
+
+        // SAFETY: every object bound here is alive and owned by `self` or by the
+        // locals above, which outlive the dispatch; the pipeline is unbound
+        // afterwards so the caller can reuse its context and the surface.
+        unsafe {
+            context.CSSetShader(&self.convert, None);
+            context.CSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            context.CSSetShaderResources(0, Some(&[Some(view.clone())]));
+            context.CSSetUnorderedAccessViews(0, 2, Some(planes.as_ptr()), None);
+            context.Dispatch(
+                self.width.div_ceil(2).div_ceil(THREADS),
+                self.height.div_ceil(2).div_ceil(THREADS),
+                1,
+            );
+            context.CSSetUnorderedAccessViews(0, 2, Some([None, None].as_ptr()), None);
+            context.CSSetShaderResources(0, Some(&[None]));
+            context.CSSetConstantBuffers(0, Some(&[None]));
+            context.CSSetShader(None, None);
+        }
+
+        Ok(output)
+    }
+
+    /// A 64x36 BGRA view of a source frame, for the capture health check.
+    ///
+    /// The sample is taken from the captured surface, before the colour
+    /// conversion: health asks "black or changing", and the earliest point a
+    /// frozen capture can be seen is the capture itself. For an HDR source the
+    /// bytes are PQ codes, which is dark but never zero - enough for the check,
+    /// and cheaper than decoding.
+    pub fn sample_health(&mut self, source: &ID3D11Texture2D) -> Result<Vec<u8>, PlatformError> {
+        let view = source_view(&self.device, source)?;
+        let context = self.device.context();
+        let target: [Option<ID3D11UnorderedAccessView>; 1] = [Some(self.health_view.clone())];
+
+        // SAFETY: as in `convert`; the health surface is owned by `self` and is
+        // not read again until the next call.
+        unsafe {
+            context.CSSetShader(&self.health_shader, None);
+            context.CSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            context.CSSetShaderResources(0, Some(&[Some(view.clone())]));
+            context.CSSetUnorderedAccessViews(2, 1, Some(target.as_ptr()), None);
+            context.Dispatch(
+                HEALTH_WIDTH.div_ceil(THREADS),
+                HEALTH_HEIGHT.div_ceil(THREADS),
+                1,
+            );
+            context.CSSetUnorderedAccessViews(2, 1, Some([None].as_ptr()), None);
+            context.CSSetShaderResources(0, Some(&[None]));
+            context.CSSetConstantBuffers(0, Some(&[None]));
+            context.CSSetShader(None, None);
+        }
+
+        read_bgra(&self.device, &self.health, HEALTH_WIDTH, HEALTH_HEIGHT)
+    }
+
+    /// A source of the wrong layout would be recorded with the wrong colour and
+    /// no error at all, so it is refused here instead.
+    fn check(&self, source: &ID3D11Texture2D) -> Result<(), PlatformError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the source is a live texture and the call only fills the
+        // description.
+        unsafe { source.GetDesc(&mut desc) };
+
+        if desc.Format != self.input.format()
+            || desc.Width != self.width
+            || desc.Height != self.height
+        {
+            return Err(PlatformError::WrongSourceFormat);
+        }
+        Ok(())
+    }
+}
+
+/// The shaders. `Convert` writes one 2x2 block per thread; `Health` copies a
+/// nearest sample of the source into the 64x36 health surface.
+const SHADER_HLSL: &str = r#"
+cbuffer Params : register(b0)
+{
+    uint width;
+    uint height;
+    uint hdr;
+    uint pad;
+    float lumaOffset;
+    float lumaScale;
+    float chromaOffset;
+    float chromaScale;
+    float wordScale;
+    float3 pad2;
+};
+
+Texture2D<float4> Source : register(t0);
+RWTexture2D<float> Luma : register(u0);
+RWTexture2D<float2> Chroma : register(u1);
+RWTexture2D<float4> HealthTarget : register(u2);
+
+// The luma weights are also the matrix: with Y = dot(rgb, k), the chroma
+// denominators are 2(1 - Kb) and 2(1 - Kr), which is 1.8556 / 1.5748 for
+// BT.709 and 1.8814 / 1.4746 for BT.2020. Deriving them here keeps the two
+// in step instead of repeating magic numbers.
+float3 LumaWeights()
+{
+    return hdr != 0 ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722);
+}
+
+float EncodeLuma(float y, float3 k)
+{
+    return (lumaOffset + lumaScale * y) * wordScale;
+}
+
+float EncodeChroma(float c)
+{
+    return (chromaOffset + chromaScale * c) * wordScale;
+}
+
+float2 EncodeChromaPair(float3 rgb, float3 k)
+{
+    float y = dot(rgb, k);
+    return float2(
+        EncodeChroma((rgb.b - y) / (2.0 * (1.0 - k.b))),
+        EncodeChroma((rgb.r - y) / (2.0 * (1.0 - k.r))));
+}
+
+[numthreads(8, 8, 1)]
+void Convert(uint3 id : SV_DispatchThreadID)
+{
+    uint2 chroma = id.xy;
+    if (chroma.x * 2 >= width || chroma.y * 2 >= height)
+        return;
+
+    float3 k = LumaWeights();
+
+    // Luma is full resolution, so each of the four pixels keeps its own value.
+    float3 p00 = Source.Load(int3(chroma.x * 2, chroma.y * 2, 0)).rgb;
+    float3 p10 = Source.Load(int3(chroma.x * 2 + 1, chroma.y * 2, 0)).rgb;
+    float3 p01 = Source.Load(int3(chroma.x * 2, chroma.y * 2 + 1, 0)).rgb;
+    float3 p11 = Source.Load(int3(chroma.x * 2 + 1, chroma.y * 2 + 1, 0)).rgb;
+
+    Luma[int2(chroma.x * 2, chroma.y * 2)] = EncodeLuma(dot(p00, k), k);
+    Luma[int2(chroma.x * 2 + 1, chroma.y * 2)] = EncodeLuma(dot(p10, k), k);
+    Luma[int2(chroma.x * 2, chroma.y * 2 + 1)] = EncodeLuma(dot(p01, k), k);
+    Luma[int2(chroma.x * 2 + 1, chroma.y * 2 + 1)] = EncodeLuma(dot(p11, k), k);
+
+    // Chroma is half resolution: the four pixels share one sample. Averaging the
+    // RGB before the matrix is the same as averaging the chroma after it, the
+    // matrix being linear, and it costs one dot product instead of four.
+    float3 average = (p00 + p10 + p01 + p11) * 0.25;
+    Chroma[chroma] = EncodeChromaPair(average, k);
+}
+
+[numthreads(8, 8, 1)]
+void Health(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= 64 || id.y >= 36)
+        return;
+    uint2 at = uint2((id.x * width) / 64, (id.y * height) / 36);
+    HealthTarget[id.xy] = float4(Source.Load(int3(at, 0)).rgb, 1.0);
+}
+"#;
+
+/// A texture the shader can write, in the encoder's layout.
+fn create_output(
+    device: &DeviceHandle,
+    format: GpuFormat,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D, PlatformError> {
+    create_texture(
+        device,
+        dxgi_format(format),
+        width,
+        height,
+        (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+    )
+}
+
+/// A default-usage texture with the given bind flags.
+fn create_texture(
+    device: &DeviceHandle,
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+    bind: u32,
+) -> Result<ID3D11Texture2D, PlatformError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+
+    let mut texture: Option<ID3D11Texture2D> = None;
+    // SAFETY: the description is complete and the out-parameter is valid.
+    unsafe {
+        device
+            .d3d_device()
+            .CreateTexture2D(&desc, None, Some(&mut texture))
+            .map_err(PlatformError::Win)?;
+    }
+    texture.ok_or(PlatformError::ConversionUnavailable)
+}
+
+/// A shader-resource view of a whole source frame.
+fn source_view(
+    device: &DeviceHandle,
+    source: &ID3D11Texture2D,
+) -> Result<ID3D11ShaderResourceView, PlatformError> {
+    let mut view: Option<ID3D11ShaderResourceView> = None;
+    // SAFETY: the source is a live texture and the out-parameter is valid; the
+    // view is created per call because the texture changes every frame.
+    unsafe {
+        device
+            .d3d_device()
+            .CreateShaderResourceView(source, None, Some(&mut view))
+            .map_err(PlatformError::Win)?;
+    }
+    view.ok_or(PlatformError::ConversionUnavailable)
+}
+
+/// A shader-writable view of one plane of a 4:2:0 texture.
+///
+/// D3D11 will not make a render target of NV12 or P010, but it will cast the
+/// planes to `R8`/`R8G8` and `R16`/`R16G16` unordered-access views, which is how
+/// the shader reaches them.
+fn plane_view(
+    device: &DeviceHandle,
+    texture: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11UnorderedAccessView, PlatformError> {
+    let desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
+        },
+    };
+
+    let mut view: Option<ID3D11UnorderedAccessView> = None;
+    // SAFETY: the texture is live and the description names a format it can be
+    // cast to; the out-parameter is valid.
+    unsafe {
+        device
+            .d3d_device()
+            .CreateUnorderedAccessView(texture, Some(&desc), Some(&mut view))
+            .map_err(|_| PlatformError::ConversionUnavailable)?;
+    }
+    view.ok_or(PlatformError::ConversionUnavailable)
+}
+
+/// Copy a BGRA surface back as tightly packed rows.
+fn read_bgra(
+    device: &DeviceHandle,
+    texture: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, PlatformError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging: Option<ID3D11Texture2D> = None;
+    // SAFETY: the description is complete and the out-parameter is valid.
+    unsafe {
+        device
+            .d3d_device()
+            .CreateTexture2D(&desc, None, Some(&mut staging))
+            .map_err(PlatformError::Win)?;
+    }
+    let staging = staging.ok_or(PlatformError::ConversionUnavailable)?;
+
+    let context = device.context();
+    let mut mapped = Default::default();
+    // SAFETY: both textures have the same size and format, the staging texture
+    // allows reads, and the mapping is released below.
+    unsafe {
+        context.CopyResource(&staging, texture);
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(PlatformError::Win)?;
+    }
+
+    let row_bytes = (width * 4) as usize;
+    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+    // SAFETY: the mapping covers `RowPitch * Height` bytes and every row read
+    // starts inside it.
+    unsafe {
+        for row in 0..height {
+            let start = mapped
+                .pData
+                .cast::<u8>()
+                .add((row * mapped.RowPitch) as usize);
+            pixels.extend_from_slice(std::slice::from_raw_parts(start, row_bytes));
+        }
+        context.Unmap(&staging, 0);
+    }
+    Ok(pixels)
+}

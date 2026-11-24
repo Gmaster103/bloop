@@ -299,7 +299,7 @@ impl HdrTransform {
 }
 
 /// Compile one entry point, keeping the compiler's message on failure.
-fn compile(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, PlatformError> {
+pub(crate) fn compile(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, PlatformError> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
 

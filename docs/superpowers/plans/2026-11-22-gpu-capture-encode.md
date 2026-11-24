@@ -511,15 +511,18 @@ git commit -m "feat(platform): GPU scRGB to PQ/BT.2020 transform"
 
 ---
 
-### Task 5: Video processor to P010/NV12 and the health downsample
+### Task 5: Compute-shader conversion to P010/NV12 and the health downsample
+
+> **Revised during execution.** This task originally used `ID3D11VideoProcessor`. Measured on the development GPU (RTX 4090, driver 616.64), the video processor accepts exactly one output colour space — `YCBCR_STUDIO_G22_LEFT_P709` — and answers every P2020 or PQ request with a plane copy instead of a matrix; it also cannot take an FP16 surface as input at all. The conversion therefore happens in a compute shader that writes the two planes of the encoder's surface directly. The ruling and the measurements are in `.superpowers/sdd/2026-11-22-gpu-capture-encode/progress.md`.
 
 **Files:**
 - Create: `crates/bloop-platform/src/convert.rs`
-- Modify: `crates/bloop-platform/src/lib.rs` (export `Converter`, `DxgiInput`, `PlatformError::ConversionUnavailable`)
+- Modify: `crates/bloop-platform/src/lib.rs` (export `Converter`, `DxgiInput`, `PlatformError::{ConversionUnavailable, WrongSourceFormat}`)
+- Modify: `crates/bloop-platform/src/hdr.rs` (`compile` becomes `pub(crate)`, shared with this module)
 - Test: `crates/bloop-platform/tests/converter.rs`
 
 **Interfaces:**
-- Consumes: `DeviceHandle`, `bloop_core::encode::GpuFormat`, `bloop_platform::hdr::pq_encode`.
+- Consumes: `DeviceHandle`, `bloop_core::encode::GpuFormat`, `bloop_platform::hdr::{compile, pq_encode}`.
 - Produces:
   - `pub struct Converter`
   - `impl Converter { pub fn new(device: &DeviceHandle, input: DxgiInput, format: GpuFormat, width: u32, height: u32) -> Result<Self, PlatformError>; pub fn convert(&mut self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D, PlatformError>; pub fn sample_health(&mut self, source: &ID3D11Texture2D) -> Result<Vec<u8>, PlatformError>; }`
@@ -543,21 +546,19 @@ fn white_p010_is_limited_range_white() {
 
 #[test]
 fn pure_red_p010_lands_on_the_2020_red_coordinate() {
-    // Source red at PQ(1000 nits), G = B = 0. Compute the expected codes with
-    // the same helpers the encoder path uses (BT.2100 non-constant luminance,
-    // on the PQ-encoded signals):
-    //   r = pq_encode(1000.0)                      // 0.751827
-    //   y = 0.2627 * r                             // 0.197505
-    //   y_code  = 64 + 876 * y                     // ~237
-    //   cb_code = 512 + 896 * (0.0 - y) / 1.8556   // ~417
-    //   cr_code = 512 + 896 * (r - y) / 1.5748     // ~827
-    // Assert each within 16 codes: drivers round and may dither slightly.
+    // Source red at PQ(1000 nits), G = B = 0. BT.2100 non-constant luminance,
+    // applied to the PQ-encoded signals:
+    //   r = pq_encode(1000.0)                              // 0.751827
+    //   y = 0.2627 * r                                     // 0.197505
+    //   y_code  = 64 + 876 * y                             // ~237
+    //   cb_code = 512 + 896 * (0.0 - y) / (2 * (1 - Kb))   // ~418
+    //   cr_code = 512 + 896 * (r - y) / (2 * (1 - Kr))     // ~849
+    // Assert each within 8 codes.
 }
 
 #[test]
 fn health_sample_of_a_black_surface_is_all_zero() {
-    // Convert a black SDR source to NV12, then sample it: every RGB byte is 0
-    // (alpha may be 255).
+    // Sample a black SDR source: every RGB byte is 0 (alpha may be 255).
 }
 
 #[test]
@@ -565,6 +566,8 @@ fn health_sample_of_a_white_surface_is_not_zero() {
     // The same with a white source: the sample has non-zero bytes.
 }
 ```
+
+The chroma denominators are `2(1 - Kb)` and `2(1 - Kr)`, which is 1.8556 / 1.5748 for BT.709 and **1.8814 / 1.4746** for BT.2020. An earlier draft of this plan used the BT.709 pair for BT.2020; FFmpeg settles it — scaling full-range `gbrp10le` red with `out_color_matrix=bt2020nc` gives `Y=295 U=387 V=961`, which is the derived pair, and `Cr` would be 722 with the BT.709 denominator.
 
 Staging readback for P010: `D3D11_USAGE_STAGING`, `CPU_ACCESS_READ`, `CopyResource`, `Map`; Y is the first `RowPitch * height` bytes (16-bit little-endian, 10 bits in the high bits, so compare `word >> 6`), chroma follows at `RowPitch * height` with interleaved Cb/Cr.
 
@@ -575,47 +578,47 @@ Expected: FAIL — module missing.
 
 - [ ] **Step 3: Implement**
 
-`Converter::new` casts the device to `ID3D11VideoDevice` and `ID3D11VideoDevice1`, and the immediate context to `ID3D11VideoContext` and `ID3D11VideoContext1`. It checks the pair with `ID3D11VideoDevice1::CheckVideoProcessorFormatConversion(input_format, input_space, output_format, output_space)`; `false` or a missing `*1` interface returns `PlatformError::ConversionUnavailable`, never a black frame. Then it creates a `D3D11_VIDEO_PROCESSOR_CONTENT_DESC` for the dimensions (`D3D11_VIDEO_USAGE_PLAYBACK_NORMAL`, progressive, 60/1 rates), the enumerator, the processor, and configures it:
+`Converter::new` compiles two compute entry points from one HLSL source with `hdr::compile(…, "cs_5_0")`, and builds an immutable constant buffer holding the frame size, the luma weights selector, and the studio-range constants for the target layout:
 
-| input | format | `VideoProcessorSetStreamColorSpace1` |
-|---|---|---|
-| `SrgbBgra` | `DXGI_FORMAT_B8G8R8A8_UNORM` | `RGB_FULL_G22_NONE_P709` |
-| `PqRgb10` | `DXGI_FORMAT_R10G10B10A2_UNORM` | `RGB_FULL_G2084_NONE_P2020` |
+| output | luma | chroma | code to UNORM |
+|---|---|---|---|
+| `GpuFormat::Nv12` | 16 + 219·Y | 128 + 224·C | `code / 255` |
+| `GpuFormat::P010` | 64 + 876·Y | 512 + 896·C | `code · 64 / 65535` |
 
-| output | format | `VideoProcessorSetOutputColorSpace1` |
-|---|---|---|
-| `GpuFormat::P010` | `DXGI_FORMAT_P010` | `YCBCR_STUDIO_G2084_TOPLEFT_P2020` |
-| `GpuFormat::Nv12` | `DXGI_FORMAT_NV12` | `YCBCR_STUDIO_G22_LEFT_P709` |
+P010 keeps its ten bits in the top of each sixteen-bit word, so `code · 64` is exactly `code << 6` of a full-scale word and the low six bits stay zero.
 
-Set the stream source rect to `(0, 0, width, height)`, the frame format to `D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE`, and the destination rect is implicit in the output view.
+It then proves the GPU will do the conversion before returning: a throwaway surface in the target layout, viewed as the two planes the shader writes. D3D11 refuses a render target on NV12 and P010, but it does allow **unordered-access views cast to the planes** — `R8_UNORM` and `R8G8_UNORM` on NV12, `R16_UNORM` and `R16G16_UNORM` on P010 — and those views address the real planes. A GPU that refuses either view returns `PlatformError::ConversionUnavailable`, never a black frame.
 
-`convert` allocates a fresh output texture in the target format with `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE` (the processor's output view needs render-target; NVENC and the health sampler read it) and an output view, creates an input view for the source, and blits. The fresh texture is essential: NVENC reads the texture asynchronously, so one reused output texture would tear.
+`convert` allocates a fresh output texture with `D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE` and a fresh source view, then dispatches one thread per 2×2 block:
 
-`D3D11_VIDEO_PROCESSOR_STREAM.pInputSurface` is a `ManuallyDrop<Option<ID3D11VideoProcessorInputView>>` and the struct is a `CopyType`, so `windows-rs` will never drop it. Hold the stream in a local, call `VideoProcessorBlt` with `core::slice::from_ref(&stream)`, then drop the field exactly once:
+- the four luma texels are written at full resolution, each from its own pixel;
+- the single chroma texel is written from the average of the four pixels, which is the same as averaging the chroma afterwards because the matrix is linear.
 
-```rust
-let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-    Enable: TRUE,
-    pInputSurface: ManuallyDrop::new(Some(input_view)),
-    ..Default::default()
-};
-let result = unsafe { context1.VideoProcessorBlt(&processor, &output_view, 0, &[stream]) };
-// SAFETY: the call borrowed the stream; the view has not been consumed.
-unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
+The fresh texture is essential: NVENC reads the surface asynchronously, so one reused output texture would tear.
+
+The shader derives the chroma denominators from the luma weights it already needs, so the matrix and the scaling cannot drift apart:
+
+```hlsl
+float3 k = hdr != 0 ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722);
+float2 chroma = float2((rgb.b - y) / (2.0 * (1.0 - k.b)), (rgb.r - y) / (2.0 * (1.0 - k.r)));
 ```
 
-`sample_health` owns a **second** 64×36 video processor: a processor's output size is fixed at creation, so the main processor cannot also output the sample. Its input is the encoded surface (`YCBCR_STUDIO_G2084_TOPLEFT_P2020` for P010, `YCBCR_STUDIO_G22_LEFT_P709` for NV12) and its output is a 64×36 BGRA texture with `RGB_FULL_G22_NONE_P709`. It blits into a `B8G8R8A8_UNORM` texture created with `D3D11_BIND_RENDER_TARGET` (a processor output view does not need shader-resource), copies to a 64×36 staging texture, maps, copies the rows into a `Vec<u8>` (dropping stride padding), and unmaps. For an HDR source this is a tone-mapped view, which is fine: health asks "black or changing", not "colour-accurate".
+Unbinding needs care: `CSSetUnorderedAccessViews` with a **null array and a non-zero count is an access violation**, not an unbind. Pass an array of `None`s of the same length instead.
+
+`sample_health` dispatches a second entry point over 64×36, writing a nearest sample of the **captured** surface into a BGRA UAV bound at slot 2 (the entry points share one HLSL source, so the register numbers are global). It then copies that surface to a 64×36 staging texture, maps it, copies the rows into a `Vec<u8>` (dropping stride padding), and unmaps. Sampling before the conversion is deliberate: health asks "black or changing", and the earliest place a frozen capture shows up is the capture itself. For an HDR source the bytes are PQ codes — dark, but never zero, which is all the check needs.
+
+`convert` and `sample_health` both check the source's format and size against what the converter was built for and return `PlatformError::WrongSourceFormat` otherwise: a mismatched surface would otherwise be recorded with the wrong colour and no error at all.
 
 - [ ] **Step 4: Run and verify pass**
 
 Run: `cargo test -p bloop-platform --test converter -- --nocapture`
-Expected: 5 tests pass. If the HDR conversion pair is unsupported on this machine, the test must fail and the task stops for a decision; do not weaken the test.
+Expected: 5 tests pass.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add crates/bloop-platform
-git commit -m "feat(platform): GPU conversion to P010/NV12 and health downsample"
+git commit -m "feat(platform): compute-shader conversion to P010/NV12 and health downsample"
 ```
 
 ---

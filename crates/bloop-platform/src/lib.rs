@@ -6,6 +6,7 @@
 //! error instead of being recorded with a plausible-looking default.
 
 pub mod capture;
+pub mod convert;
 pub mod device;
 pub mod display;
 pub mod hdr;
@@ -14,6 +15,7 @@ use std::error::Error as StdError;
 use std::fmt;
 
 pub use capture::{CaptureSession, CapturedFrame};
+pub use convert::{Converter, DxgiInput};
 pub use device::{share_texture, DeviceHandle, DeviceLease};
 pub use display::{color_of_display, list_displays, DisplayInfo};
 pub use hdr::HdrTransform;
@@ -29,6 +31,10 @@ pub enum PlatformError {
     ColourUnreadable,
     /// A shader would not compile; the message is the compiler's own.
     Shader(String),
+    /// The GPU cannot perform the conversion this session needs.
+    ConversionUnavailable,
+    /// A frame reached the converter in a layout it does not convert.
+    WrongSourceFormat,
     /// Windows returned an error we pass through unchanged.
     Win(windows::core::Error),
 }
@@ -45,6 +51,12 @@ impl fmt::Display for PlatformError {
             }
             PlatformError::Shader(message) => {
                 write!(formatter, "shader did not compile: {message}")
+            }
+            PlatformError::ConversionUnavailable => {
+                formatter.write_str("this GPU cannot convert to the encoder's format")
+            }
+            PlatformError::WrongSourceFormat => {
+                formatter.write_str("a frame reached the converter in the wrong layout")
             }
             PlatformError::Win(error) => write!(formatter, "windows error: {error}"),
         }
