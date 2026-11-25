@@ -177,6 +177,22 @@ impl Clone for PipelineError {
                     })
                 }
                 EncodeError::Ffmpeg(error) => PipelineError::Encoder(EncodeError::Ffmpeg(*error)),
+                EncodeError::UnsupportedEncoder(kind) => {
+                    PipelineError::Encoder(EncodeError::UnsupportedEncoder(*kind))
+                }
+                EncodeError::HdrUnsupported(kind) => {
+                    PipelineError::Encoder(EncodeError::HdrUnsupported(*kind))
+                }
+                EncodeError::FrameFormat { expected, got } => {
+                    PipelineError::Encoder(EncodeError::FrameFormat {
+                        expected: *expected,
+                        got: *got,
+                    })
+                }
+                EncodeError::DeviceMismatch => PipelineError::Encoder(EncodeError::DeviceMismatch),
+                EncodeError::SurfacesExhausted => {
+                    PipelineError::Encoder(EncodeError::SurfacesExhausted)
+                }
                 EncodeError::Mux(error) => {
                     PipelineError::Encoder(EncodeError::Mux(clone_mux(error)))
                 }

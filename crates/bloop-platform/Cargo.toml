@@ -10,6 +10,9 @@ workspace = true
 [dependencies]
 bloop-core = { path = "../bloop-core" }
 
+[dev-dependencies]
+ffmpeg-next = "8.1"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
   "Foundation",

@@ -627,20 +627,23 @@ git commit -m "feat(platform): compute-shader conversion to P010/NV12 and health
 
 **Files:**
 - Create: `crates/bloop-core/src/encode/d3d11.rs`
-- Modify: `crates/bloop-core/src/encode.rs` (`pub mod d3d11; pub use d3d11::D3d11Encoder;`, `VideoEncoder::request_keyframe`, `EncoderKind::{supports_hdr, is_nvenc}`, new `EncodeError` variants)
+- Create: `crates/bloop-platform/src/surface.rs` (`D3d11SurfacePool`)
+- Modify: `crates/bloop-core/src/encode.rs` (`pub mod d3d11; pub use d3d11::D3d11Encoder;`, `SurfacePool`, `VideoEncoder::{request_keyframe, flush}`, `EncoderKind::{supports_hdr, is_nvenc}`, new `EncodeError` variants)
 - Modify: `crates/bloop-platform/Cargo.toml` (dev-dependency on `ffmpeg-next`)
 - Test: `crates/bloop-platform/tests/d3d11_encode.rs`
 
 **Interfaces:**
-- Consumes: `DeviceHandle::lease`, `share_texture`, `FrameHandle { raw, width, height, format, owner, .. }`, `EncoderConfig`, `probe_encoder`.
+- Consumes: `DeviceHandle::{lease, pointer, d3d_device, context}`, `share_texture`, `FrameHandle { raw, width, height, format, owner, .. }`, `EncoderConfig`, `probe_encoder`.
 - Produces:
   - `pub struct D3d11Encoder`
-  - `impl D3d11Encoder { pub fn new(device: DeviceLease, kind: EncoderKind, cfg: &EncoderConfig) -> Result<Self, EncodeError>; }`
+  - `impl D3d11Encoder { pub fn new(device: DeviceLease, pool: Box<dyn SurfacePool>, kind: EncoderKind, cfg: &EncoderConfig) -> Result<Self, EncodeError>; }`
   - `impl VideoEncoder for D3d11Encoder`
+  - `pub trait SurfacePool { fn stage(&mut self, &FrameHandle) -> Result<Option<FrameHandle>, EncodeError>; fn release(&mut self, &FrameHandle); }`
+  - `pub struct D3d11SurfacePool` with `new(&DeviceHandle, width, height, GpuFormat) -> Result<Self, PlatformError>`
   - `EncoderKind::supports_hdr(self) -> bool` (10-bit-capable kinds)
   - `EncoderKind::is_nvenc(self) -> bool` (`HevcNvenc`, `H264Nvenc`, `Av1Nvenc`)
-  - `VideoEncoder::request_keyframe(&mut self)` (default no-op)
-  - `EncodeError::{UnsupportedEncoder(EncoderKind), HdrUnsupported(EncoderKind), FrameFormat, DeviceMismatch}`
+  - `VideoEncoder::{request_keyframe, flush}` (defaults: no-op, `Ok(())`)
+  - `EncodeError::{UnsupportedEncoder(EncoderKind), HdrUnsupported(EncoderKind), FrameFormat, DeviceMismatch, SurfacesExhausted}`
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -732,7 +735,9 @@ fn an_hdr_config_is_refused_by_an_eight_bit_encoder() {
 }
 ```
 
-`p010_texture` uploads a solid P010 texture with `D3D11_BIND_RENDER_TARGET` (NVENC's requirement) and takes the 10-bit Y and UV codes.
+`p010_texture` uploads a solid P010 texture with `D3D11_BIND_RENDER_TARGET` (NVENC's requirement) and takes the 10-bit Y and UV codes. A fresh texture per frame is deliberate: it is the case that fails without the surface pool.
+
+The test flushes before asserting the packet count, and asserts on keyframes before and after the requested frame rather than the total: the first frame of a stream is always an IDR, so a stream with one forced keyframe legitimately has two.
 
 Use the same 1/30-second pts formula as the real clock (`pts = i * 1_000_000_000 / 30`) so frame 30 lands exactly on 1e9.
 
@@ -750,13 +755,16 @@ Use `ffmpeg::ffi` directly and keep every unsafe block to one documented COM/FFm
 3. `av_hwframe_ctx_alloc(device_ref)`; set `AVHWFramesContext.format = AV_PIX_FMT_D3D11`, `.sw_format = P010LE` (HDR) or `NV12` (SDR), `.width/.height`, `.initial_pool_size = 1` (a zero pool makes `d3d11va_frames_init` depend on `realloc(NULL, 0)` being non-NULL; one unused texture is cheap and safe); `av_hwframe_ctx_init`. The pool is unused: the platform supplies every texture.
 4. `avcodec_find_encoder_by_name(kind.codec_name())`, `avcodec_alloc_context3`; set `width/height` (even), `time_base = {1, 1_000_000_000}`, `framerate = {cap_fps.unwrap_or(60), 1}`, `pix_fmt = AV_PIX_FMT_D3D11`, `hw_frames_ctx = av_buffer_ref(frames)`, `bit_rate`, `gop_size = cap_fps.unwrap_or(60) * keyframe_interval_s`, `max_b_frames = 0`, `profile` via the existing `profile()` helper, colour fields via `raw_color()`, and `flags |= AV_CODEC_FLAG_GLOBAL_HEADER`. Set `forced-idr=1` and `preset=p5` with `av_dict_set` (and free the dict) so an explicit I frame becomes a closed-GOP IDR and NVENC does not warn about a deprecated preset. Open with `avcodec_open2`.
 5. `stream_params`: `ffmpeg::codec::Parameters::new()`, `avcodec_parameters_from_context(params.as_mut_ptr(), ctx)`, then **override** `(*params.as_mut_ptr()).format` to `AV_PIX_FMT_P010LE`/`AV_PIX_FMT_NV12`; FFmpeg copies the hardware format (`AV_PIX_FMT_D3D11`) and the muxer wants the software format. (`SegmentWriter` does not check the format, so this is only about a truthful `codecpar`.)
-6. `submit`: reject a frame whose `format` differs (`EncodeError::FrameFormat`), whose size differs (`EncodeError::Frame`), or whose `device` is not this encoder's device (`EncodeError::DeviceMismatch`, compare against the raw pointer saved before `disarm`). Allocate an `AVFrame`; set `format = AV_PIX_FMT_D3D11`, `width`, `height`, `pts`, `hw_frames_ctx = av_buffer_ref(frames)`, `data[0] = raw`, `data[1] = 0`.
-   **Always** attach `buf[0] = av_buffer_create(NULL, 0, free_owner, boxed, 0)`: NVENC ignores any frame without it. `owner` is `Some` for every real capture frame; when it is `None`, box a null pointer and make `free_owner` a no-op. If `request_keyframe` was called, set `pict_type = AV_PICTURE_TYPE_I` for this frame. Send with `avcodec_send_frame`; free the AVFrame either way. The AVBuffer is the only owner of the texture. `EAGAIN` from `send_frame` is reported as an error: the pipeline drains after every submit, so it means an invariant broke, and silently dropping a frame is worse.
-7. `drain_into`: loop `avcodec_receive_packet` into a zeroed `AVPacket`; on success move it into `ffmpeg::Packet::empty()` with `av_packet_move_ref`, `set_stream(0)`, `set_time_base(Rational(1, 1_000_000_000))`, call the sink, then drop the packet. `Error::from(ret)` matching `Eof` or `Other { errno: EAGAIN }` ends the loop.
+6. `submit`: reject a frame whose `format` differs (`EncodeError::FrameFormat`), whose size differs (`EncodeError::Frame`), or whose `device` is not this encoder's device (`EncodeError::DeviceMismatch`, compare against the raw pointer saved before `disarm`). Ask the `SurfacePool` to copy the frame into a free surface (`stage`); when it has none, receive the ready packets first — they release surfaces — and ask again, and fail with `SurfacesExhausted` if that did not free any. Re-validate the staged handle with the same three checks, because a pool that hands back the wrong surface would make the encoder read another layout.
+   Allocate an `AVFrame`; set `format = AV_PIX_FMT_D3D11`, `width`, `height`, `pts`, `hw_frames_ctx = av_buffer_ref(frames)`, `data[0] = staged.raw`, `data[1] = 0`.
+   **Always** attach `buf[0] = av_buffer_create(NULL, 0, free_owner, boxed, 0)`: NVENC ignores any frame without it. `owner` is the staged surface's owner, which is `Some` because the pool holds the texture. If `request_keyframe` was called, set `pict_type = AV_PICTURE_TYPE_I` for this frame. Send with `avcodec_send_frame`; free the AVFrame either way.
+   `EAGAIN` from `send_frame` is handled the way FFmpeg's own send loop does it: receive the ready packets into `pending`, then retry the same frame. Only a second `EAGAIN` with nothing receivable is an error. A frame that was sent stays in `inflight` until it leaves as a packet; a frame that failed is released back to the pool immediately.
+7. `drain_into`: deliver `pending` first — those packets were taken while making room for a later frame and belong to earlier ones — then loop `avcodec_receive_packet` into a zeroed `AVPacket`; on success `release_encoded()` (the front of `inflight`, since `max_b_frames = 0` keeps packets in submission order), move it into `ffmpeg::Packet::empty()` with `av_packet_move_ref`, `set_stream(0)`, `set_time_base(Rational(1, 1_000_000_000))`, call the sink, then drop the packet. `Error::from(ret)` matching `Eof` or `Other { errno: EAGAIN }` ends the loop. After a successful drain following `flush`, `release_all()` frees whatever is still in flight: those surfaces can never become packets.
 8. `request_keyframe` sets a flag that `submit` consumes and clears.
-9. `Drop` frees the codec context, then unrefs the frames buffer and the device buffer.
+9. `flush` sends a null frame (retrying through `pending` on `EAGAIN`) and sets `flushed`.
+10. `Drop` frees the codec context, then unrefs the frames buffer and the device buffer.
 
-Note for later: because every frame is a fresh texture, NVENC unregisters and re-registers an input resource per frame. That is fine for M0; surface pooling is the follow-on that removes it.
+The surface pool exists because NVENC identifies a D3D11 texture by its pointer and keeps at most four registrations: a new texture per frame fails on frame two or three with `EncodePicture failed: invalid param (8)`. Measured on the RTX 4090 — a fixed pool of 4, 6 or 8 textures encodes indefinitely, replacing them every 2 frames also works, but a fresh texture every frame fails at frame 1 (P010) or 3 (NV12). `D3d11SurfacePool` therefore creates six `RENDER_TARGET` textures up front and stages each frame with `CopyResource`, which never leaves the GPU.
 
 Extend `PipelineError::clone` for the new `EncodeError` variants.
 

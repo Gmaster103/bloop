@@ -10,6 +10,7 @@ pub mod convert;
 pub mod device;
 pub mod display;
 pub mod hdr;
+pub mod surface;
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -19,6 +20,7 @@ pub use convert::{Converter, DxgiInput};
 pub use device::{share_texture, DeviceHandle, DeviceLease};
 pub use display::{color_of_display, list_displays, DisplayInfo};
 pub use hdr::HdrTransform;
+pub use surface::D3d11SurfacePool;
 
 /// Why the platform layer could not do what was asked.
 #[derive(Debug)]

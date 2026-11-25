@@ -54,6 +54,7 @@ name = "bloop-platform"
 version = "0.1.0"
 dependencies = [
  "bloop-core",
+ "ffmpeg-next",
  "windows",
 ]
 

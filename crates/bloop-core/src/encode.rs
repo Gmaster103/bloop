@@ -22,6 +22,10 @@ use ffmpeg_next as ffmpeg;
 use crate::color::ColorInfo;
 use crate::mux::{raw_color, MuxError};
 
+pub mod d3d11;
+
+pub use d3d11::D3d11Encoder;
+
 /// Resolution the probe opens its candidates at. Any modern encoder that can do
 /// 1080p 10-bit can do the same at the session's size.
 const PROBE_WIDTH: u32 = 1920;
@@ -81,6 +85,28 @@ impl EncoderKind {
     /// Whether this encoder is the 8-bit software fallback.
     pub fn is_software(self) -> bool {
         matches!(self, EncoderKind::H264X264Sdr)
+    }
+
+    /// Whether this encoder can carry ten bits per component.
+    ///
+    /// H.264 has no 10-bit hardware path worth relying on, and the 8-bit kinds are
+    /// exactly what an HDR session must never fall back to.
+    pub fn supports_hdr(self) -> bool {
+        matches!(
+            self,
+            EncoderKind::HevcNvenc
+                | EncoderKind::HevcAmf
+                | EncoderKind::HevcQsv
+                | EncoderKind::Av1Nvenc
+        )
+    }
+
+    /// Whether this is one of the NVIDIA encoders the D3D11 path drives.
+    pub fn is_nvenc(self) -> bool {
+        matches!(
+            self,
+            EncoderKind::HevcNvenc | EncoderKind::H264Nvenc | EncoderKind::Av1Nvenc
+        )
     }
 }
 
@@ -186,8 +212,23 @@ pub struct Frame {
 pub enum EncodeError {
     /// No encoder on this machine can produce the session's colour space.
     NoEncoder,
+    /// This encoder implementation does not drive that hardware vendor.
+    UnsupportedEncoder(EncoderKind),
+    /// The colour space needs more bits than this encoder produces.
+    HdrUnsupported(EncoderKind),
     /// The frame does not match the encoder's configuration.
     Frame { width: u32, height: u32 },
+    /// The frame carries a different surface layout than the encoder takes.
+    FrameFormat {
+        /// The layout the encoder was built for.
+        expected: GpuFormat,
+        /// The layout the frame actually carries.
+        got: GpuFormat,
+    },
+    /// The frame's texture belongs to a different D3D11 device.
+    DeviceMismatch,
+    /// Every surface in the encoder's pool is still held by an unencoded frame.
+    SurfacesExhausted,
     /// libavcodec rejected a frame or produced no output.
     Ffmpeg(ffmpeg::Error),
     /// The segment writer refused an encoded packet.
@@ -200,11 +241,29 @@ impl fmt::Display for EncodeError {
             EncodeError::NoEncoder => {
                 formatter.write_str("no encoder on this machine can produce this colour space")
             }
+            EncodeError::UnsupportedEncoder(kind) => write!(
+                formatter,
+                "the D3D11 encoder path does not drive {:?}",
+                kind
+            ),
+            EncodeError::HdrUnsupported(kind) => {
+                write!(formatter, "{:?} cannot carry HDR", kind)
+            }
             EncodeError::Frame { width, height } => {
                 write!(
                     formatter,
                     "frame is {width}x{height}, which the encoder cannot take"
                 )
+            }
+            EncodeError::FrameFormat { expected, got } => write!(
+                formatter,
+                "frame is {got:?}, but the encoder takes {expected:?}"
+            ),
+            EncodeError::DeviceMismatch => {
+                formatter.write_str("the frame's texture belongs to another D3D11 device")
+            }
+            EncodeError::SurfacesExhausted => {
+                formatter.write_str("every encoder surface is still in use")
             }
             EncodeError::Ffmpeg(error) => write!(formatter, "encoder failed: {error}"),
             EncodeError::Mux(error) => write!(formatter, "segment write failed: {error}"),
@@ -217,12 +276,87 @@ impl StdError for EncodeError {
         match self {
             EncodeError::Ffmpeg(error) => Some(error),
             EncodeError::Mux(error) => Some(error),
-            EncodeError::NoEncoder | EncodeError::Frame { .. } => None,
+            EncodeError::NoEncoder
+            | EncodeError::UnsupportedEncoder(_)
+            | EncodeError::HdrUnsupported(_)
+            | EncodeError::Frame { .. }
+            | EncodeError::FrameFormat { .. }
+            | EncodeError::DeviceMismatch
+            | EncodeError::SurfacesExhausted => None,
         }
     }
 }
 
+/// One owned GPU device reference, waiting for an owner that will release it.
+///
+/// FFmpeg's hardware device context takes ownership of the raw pointer and
+/// releases it itself; everywhere else, dropping the lease releases it. The
+/// pointer is opaque here because `bloop-core` never names a Windows type.
+pub struct DeviceLease {
+    raw: *mut c_void,
+    release: unsafe extern "C" fn(*mut c_void),
+}
+
+impl DeviceLease {
+    /// Wrap a pointer that owns exactly one reference.
+    ///
+    /// # Safety
+    /// `raw` must own exactly one reference and `release` must free exactly one.
+    pub unsafe fn from_raw(raw: *mut c_void, release: unsafe extern "C" fn(*mut c_void)) -> Self {
+        Self { raw, release }
+    }
+
+    /// The pointer; the lease still owns it.
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.raw
+    }
+
+    /// Give up ownership to a caller that will release it (FFmpeg's hardware
+    /// device context does). Forgetting the lease without this leaks a
+    /// reference.
+    pub fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for DeviceLease {
+    fn drop(&mut self) {
+        // SAFETY: the lease holds exactly one owned reference.
+        unsafe { (self.release)(self.raw) }
+    }
+}
+
 /// A running encoder, driven one frame at a time.
+/// A small set of long-lived GPU surfaces an encoder encodes from.
+///
+/// NVENC identifies a D3D11 texture by its pointer, registers it the first time
+/// it sees it, and keeps only as many registrations alive as it has input
+/// surfaces — four. Feeding it a brand-new texture every frame therefore fails
+/// within two or three frames with `EncodePicture failed: invalid param`, even
+/// though each texture on its own is valid. The encoder copies every frame into
+/// a surface from this pool and encodes that instead, which keeps the set of
+/// registered textures fixed for the whole session. The copy stays on the GPU.
+///
+/// The platform crate owns the pool because only it can create and copy D3D11
+/// textures; this crate only needs to know when a surface is free again.
+pub trait SurfacePool: Send {
+    /// Copy `source` into a free surface and return it.
+    ///
+    /// Returns `Ok(None)` when every surface is still held by a frame that has
+    /// not been encoded yet; the encoder then collects the ready packets, which
+    /// release surfaces, and asks again.
+    ///
+    /// The returned handle must report the same device, size and layout as
+    /// `source`: the encoder rejects anything else rather than encode garbage.
+    fn stage(&mut self, source: &FrameHandle) -> Result<Option<FrameHandle>, EncodeError>;
+
+    /// Give a surface from [`SurfacePool::stage`] back to the pool.
+    ///
+    /// The encoder calls this once the frame that used the surface has become a
+    /// packet, which is the point where NVENC stops reading it.
+    fn release(&mut self, surface: &FrameHandle);
+}
+
 pub trait VideoEncoder {
     /// Hand one frame to the encoder. It may not emit a packet yet.
     fn submit(&mut self, frame: &Frame) -> Result<(), EncodeError>;
@@ -235,6 +369,22 @@ pub trait VideoEncoder {
 
     /// The codec parameters the muxer needs, with colour metadata included.
     fn stream_params(&self) -> &ffmpeg::codec::Parameters;
+
+    /// Make the next submitted frame an IDR.
+    ///
+    /// The ring buffer cuts clips at keyframes, so a save can ask for one. The
+    /// default does nothing: an encoder that cannot force a keyframe is honest
+    /// rather than pretending.
+    fn request_keyframe(&mut self) {}
+
+    /// Finish the frames still inside the encoder.
+    ///
+    /// Most encoders buffer a few frames, so without a flush the tail of a
+    /// recording never becomes packets. The caller still has to call
+    /// [`VideoEncoder::drain_into`] afterwards to collect them.
+    fn flush(&mut self) -> Result<(), EncodeError> {
+        Ok(())
+    }
 }
 
 /// The first encoder that can really produce `color`, in preference order.

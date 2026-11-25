@@ -133,43 +133,9 @@ unsafe extern "C" fn release_device(ptr: *mut c_void) {
     drop(ID3D11Device::from_raw(ptr));
 }
 
-/// One owned device reference, waiting for an owner that will release it.
-///
-/// FFmpeg's hardware device context takes ownership of the raw pointer and
-/// releases it itself; everywhere else, dropping the lease releases it.
-pub struct DeviceLease {
-    raw: *mut c_void,
-    release: unsafe extern "C" fn(*mut c_void),
-}
-
-impl DeviceLease {
-    /// Wrap a pointer that owns exactly one reference.
-    ///
-    /// # Safety
-    /// `raw` must own exactly one reference and `release` must free exactly one.
-    pub unsafe fn from_raw(raw: *mut c_void, release: unsafe extern "C" fn(*mut c_void)) -> Self {
-        Self { raw, release }
-    }
-
-    /// The pointer; the lease still owns it.
-    pub fn as_ptr(&self) -> *mut c_void {
-        self.raw
-    }
-
-    /// Give up ownership to a caller that will release it (FFmpeg's hardware
-    /// device context does). Forgetting the lease without this leaks a
-    /// reference.
-    pub fn disarm(self) {
-        std::mem::forget(self);
-    }
-}
-
-impl Drop for DeviceLease {
-    fn drop(&mut self) {
-        // SAFETY: the lease holds exactly one owned reference.
-        unsafe { (self.release)(self.raw) }
-    }
-}
+/// The lease type is defined in `bloop-core`, where the encoder consumes it;
+/// this re-export keeps the platform's public surface unchanged.
+pub use bloop_core::encode::DeviceLease;
 
 /// A captured texture kept alive across threads.
 ///
