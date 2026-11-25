@@ -11,6 +11,10 @@
 //! The one exception to "nothing touches system memory" is the 64x36 health
 //! sample, which exists precisely to be read back.
 
+use std::any::Any;
+use std::ops::Deref;
+use std::sync::Arc;
+
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11ComputeShader, ID3D11ShaderResourceView, ID3D11Texture2D,
     ID3D11UnorderedAccessView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
@@ -27,7 +31,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 
 use bloop_core::encode::GpuFormat;
 
-use crate::device::DeviceHandle;
+use crate::device::{share_texture, DeviceHandle};
 use crate::hdr::compile;
 use crate::PlatformError;
 
@@ -133,6 +137,38 @@ struct Params {
     pad2: [f32; 3],
 }
 
+/// A converted 4:2:0 GPU surface produced by [`Converter::convert`].
+///
+/// Holds an ownership token tied to a pooled output slot so the converter will
+/// not overwrite this texture while either this handle or a [`FrameHandle`](bloop_core::encode::FrameHandle)
+/// owner keeps it alive.
+pub struct ConvertedSurface {
+    texture: ID3D11Texture2D,
+    owner: Arc<dyn Any + Send + Sync>,
+}
+
+impl ConvertedSurface {
+    /// Extract the pool ownership token for [`FrameHandle::owner`](bloop_core::encode::FrameHandle::owner).
+    pub fn into_owner(self) -> Arc<dyn Any + Send + Sync> {
+        self.owner
+    }
+}
+
+impl Deref for ConvertedSurface {
+    type Target = ID3D11Texture2D;
+
+    fn deref(&self) -> &Self::Target {
+        &self.texture
+    }
+}
+
+struct OutputSlot {
+    texture: ID3D11Texture2D,
+    luma: ID3D11UnorderedAccessView,
+    chroma: ID3D11UnorderedAccessView,
+    owner: Arc<dyn Any + Send + Sync>,
+}
+
 /// Turns frames into the 4:2:0 layout the encoder takes.
 pub struct Converter {
     device: DeviceHandle,
@@ -143,8 +179,10 @@ pub struct Converter {
     format: GpuFormat,
     width: u32,
     height: u32,
+    output_pool: Vec<OutputSlot>,
     health: ID3D11Texture2D,
     health_view: ID3D11UnorderedAccessView,
+    health_staging: ID3D11Texture2D,
 }
 
 impl Converter {
@@ -212,11 +250,9 @@ impl Converter {
                 .map_err(PlatformError::Win)?;
         }
 
-        // The capability check: a throwaway surface in the target layout, viewed
-        // as the two planes the shader will write.
-        let probe = create_output(device, format, width, height)?;
-        drop(plane_view(device, &probe, luma_format(format))?);
-        drop(plane_view(device, &probe, chroma_format(format))?);
+        // The capability check doubles as the first pooled output slot: a
+        // surface in the target layout with writable luma and chroma plane UAVs.
+        let first_slot = create_output_slot(device, format, width, height)?;
 
         let health = create_texture(
             device,
@@ -226,6 +262,7 @@ impl Converter {
             D3D11_BIND_UNORDERED_ACCESS.0 as u32,
         )?;
         let health_view = plane_view(device, &health, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        let health_staging = create_staging_bgra(device, HEALTH_WIDTH, HEALTH_HEIGHT)?;
 
         Ok(Self {
             device: device.clone(),
@@ -236,29 +273,30 @@ impl Converter {
             format,
             width,
             height,
+            output_pool: vec![first_slot],
             health,
             health_view,
+            health_staging,
         })
     }
 
-    /// Convert one frame, returning a fresh surface in the encoder's format.
+    /// Convert one frame into a pooled surface in the encoder's format.
     ///
-    /// A fresh texture each time is not an optimisation to skip: NVENC reads the
-    /// surface asynchronously, so reusing one would tear a frame whose encode
-    /// has not caught up.
-    pub fn convert(&mut self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D, PlatformError> {
+    /// Slots whose `ConvertedSurface` / `FrameHandle` owner has been dropped are
+    /// recycled with zero texture or view allocations; any slot still held by a
+    /// caller is left untouched and another slot is used or created.
+    pub fn convert(&mut self, source: &ID3D11Texture2D) -> Result<ConvertedSurface, PlatformError> {
         self.check(source)?;
-        let output = create_output(&self.device, self.format, self.width, self.height)?;
-        let luma = plane_view(&self.device, &output, luma_format(self.format))?;
-        let chroma = plane_view(&self.device, &output, chroma_format(self.format))?;
         let view = source_view(&self.device, source)?;
+        let slot_index = self.acquire_slot()?;
+        let slot = &self.output_pool[slot_index];
 
         let context = self.device.context();
         let planes: [Option<ID3D11UnorderedAccessView>; 2] =
-            [Some(luma.clone()), Some(chroma.clone())];
+            [Some(slot.luma.clone()), Some(slot.chroma.clone())];
 
         // SAFETY: every object bound here is alive and owned by `self` or by the
-        // locals above, which outlive the dispatch; the pipeline is unbound
+        // local `view`, which outlive the dispatch; the pipeline is unbound
         // afterwards so the caller can reuse its context and the surface.
         unsafe {
             context.CSSetShader(&self.convert, None);
@@ -276,7 +314,24 @@ impl Converter {
             context.CSSetShader(None, None);
         }
 
-        Ok(output)
+        Ok(ConvertedSurface {
+            texture: slot.texture.clone(),
+            owner: Arc::clone(&slot.owner),
+        })
+    }
+
+    /// Find an idle slot in `output_pool` or create a new one.
+    fn acquire_slot(&mut self) -> Result<usize, PlatformError> {
+        if let Some(index) = self
+            .output_pool
+            .iter()
+            .position(|slot| Arc::strong_count(&slot.owner) == 1)
+        {
+            return Ok(index);
+        }
+        let slot = create_output_slot(&self.device, self.format, self.width, self.height)?;
+        self.output_pool.push(slot);
+        Ok(self.output_pool.len() - 1)
     }
 
     /// A 64x36 BGRA view of a source frame, for the capture health check.
@@ -309,7 +364,13 @@ impl Converter {
             context.CSSetShader(None, None);
         }
 
-        read_bgra(&self.device, &self.health, HEALTH_WIDTH, HEALTH_HEIGHT)
+        read_bgra(
+            &self.device,
+            &self.health,
+            &self.health_staging,
+            HEALTH_WIDTH,
+            HEALTH_HEIGHT,
+        )
     }
 
     /// A source of the wrong layout would be recorded with the wrong colour and
@@ -416,20 +477,61 @@ void Health(uint3 id : SV_DispatchThreadID)
 }
 "#;
 
-/// A texture the shader can write, in the encoder's layout.
-fn create_output(
+/// One pooled output texture paired with its luma/chroma UAVs and pin token.
+fn create_output_slot(
     device: &DeviceHandle,
     format: GpuFormat,
     width: u32,
     height: u32,
-) -> Result<ID3D11Texture2D, PlatformError> {
-    create_texture(
+) -> Result<OutputSlot, PlatformError> {
+    let texture = create_texture(
         device,
         dxgi_format(format),
         width,
         height,
         (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-    )
+    )?;
+    let luma = plane_view(device, &texture, luma_format(format))?;
+    let chroma = plane_view(device, &texture, chroma_format(format))?;
+    let owner = share_texture(texture.clone());
+    Ok(OutputSlot {
+        texture,
+        luma,
+        chroma,
+        owner,
+    })
+}
+
+/// A reusable CPU-readable BGRA staging texture for health readback.
+fn create_staging_bgra(
+    device: &DeviceHandle,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D, PlatformError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging: Option<ID3D11Texture2D> = None;
+    // SAFETY: the description is complete and the out-parameter is valid.
+    unsafe {
+        device
+            .d3d_device()
+            .CreateTexture2D(&desc, None, Some(&mut staging))
+            .map_err(PlatformError::Win)?;
+    }
+    staging.ok_or(PlatformError::ConversionUnavailable)
 }
 
 /// A default-usage texture with the given bind flags.
@@ -514,46 +616,22 @@ fn plane_view(
     view.ok_or(PlatformError::ConversionUnavailable)
 }
 
-/// Copy a BGRA surface back as tightly packed rows.
+/// Copy a BGRA surface back through a reusable staging texture as tightly packed rows.
 fn read_bgra(
     device: &DeviceHandle,
     texture: &ID3D11Texture2D,
+    staging: &ID3D11Texture2D,
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, PlatformError> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_STAGING,
-        BindFlags: 0,
-        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-        MiscFlags: 0,
-    };
-    let mut staging: Option<ID3D11Texture2D> = None;
-    // SAFETY: the description is complete and the out-parameter is valid.
-    unsafe {
-        device
-            .d3d_device()
-            .CreateTexture2D(&desc, None, Some(&mut staging))
-            .map_err(PlatformError::Win)?;
-    }
-    let staging = staging.ok_or(PlatformError::ConversionUnavailable)?;
-
     let context = device.context();
     let mut mapped = Default::default();
     // SAFETY: both textures have the same size and format, the staging texture
     // allows reads, and the mapping is released below.
     unsafe {
-        context.CopyResource(&staging, texture);
+        context.CopyResource(staging, texture);
         context
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .map_err(PlatformError::Win)?;
     }
 
@@ -569,7 +647,7 @@ fn read_bgra(
                 .add((row * mapped.RowPitch) as usize);
             pixels.extend_from_slice(std::slice::from_raw_parts(start, row_bytes));
         }
-        context.Unmap(&staging, 0);
+        context.Unmap(staging, 0);
     }
     Ok(pixels)
 }

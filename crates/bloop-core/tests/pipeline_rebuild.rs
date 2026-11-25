@@ -23,17 +23,28 @@ const SEC: i64 = 1_000_000_000;
 /// A source that hands out pre-set frames and reports the colour space that goes
 /// with the next one.
 struct FakeSource {
-    frames: RefCell<VecDeque<(ColorInfo, i64)>>,
+    frames: RefCell<VecDeque<(ColorInfo, i64, u32, u32)>>,
     last_color: RefCell<ColorInfo>,
     sample: Option<Vec<u8>>,
+    pre_dropped: Cell<u64>,
 }
 
 impl FakeSource {
     fn new(frames: Vec<(ColorInfo, i64)>) -> Self {
+        Self::with_sizes(
+            frames
+                .into_iter()
+                .map(|(color, pts)| (color, pts, 320, 240))
+                .collect(),
+        )
+    }
+
+    fn with_sizes(frames: Vec<(ColorInfo, i64, u32, u32)>) -> Self {
         Self {
             last_color: RefCell::new(frames[0].0),
             frames: RefCell::new(frames.into()),
             sample: None,
+            pre_dropped: Cell::new(0),
         }
     }
 
@@ -43,12 +54,19 @@ impl FakeSource {
             ..Self::new(frames)
         }
     }
+
+    fn with_pre_dropped(frames: Vec<(ColorInfo, i64)>, pre_dropped: u64) -> Self {
+        Self {
+            pre_dropped: Cell::new(pre_dropped),
+            ..Self::new(frames)
+        }
+    }
 }
 
 impl FrameSource for FakeSource {
     fn display_color(&self) -> ColorInfo {
         match self.frames.borrow().front() {
-            Some((color, _)) => {
+            Some((color, _, _, _)) => {
                 *self.last_color.borrow_mut() = *color;
                 *color
             }
@@ -61,13 +79,13 @@ impl FrameSource for FakeSource {
             .frames
             .borrow_mut()
             .pop_front()
-            .map(|(_, pts_ns)| Frame {
+            .map(|(_, pts_ns, width, height)| Frame {
                 pts_ns,
                 handle: FrameHandle {
                     raw: ptr::null_mut(),
                     device: ptr::null_mut(),
-                    width: 320,
-                    height: 240,
+                    width,
+                    height,
                     format: GpuFormat::Nv12,
                     owner: None,
                 },
@@ -77,6 +95,10 @@ impl FrameSource for FakeSource {
     fn health_sample(&self) -> Option<Vec<u8>> {
         self.sample.clone()
     }
+
+    fn take_dropped_before_delivery(&self) -> u64 {
+        self.pre_dropped.replace(0)
+    }
 }
 
 /// An encoder that turns each frame into one packet, with a keyframe on every
@@ -84,6 +106,7 @@ impl FrameSource for FakeSource {
 struct FakeEncoder {
     session_start_ns: Option<i64>,
     next_key_ns: i64,
+    periodic_gap_ns: i64,
     pending: Vec<ffmpeg_next::Packet>,
     params: ffmpeg_next::codec::Parameters,
     keyframe_requests: Rc<Cell<u32>>,
@@ -97,6 +120,7 @@ impl Default for FakeEncoder {
         Self {
             session_start_ns: None,
             next_key_ns: 0,
+            periodic_gap_ns: SEC,
             pending: Vec::new(),
             params: ffmpeg_next::codec::Parameters::new(),
             keyframe_requests: Rc::new(Cell::new(0)),
@@ -116,7 +140,7 @@ impl VideoEncoder for FakeEncoder {
             frame.pts_ns == start || frame.pts_ns >= self.next_key_ns
         };
         if key {
-            self.next_key_ns = frame.pts_ns + SEC;
+            self.next_key_ns = frame.pts_ns.saturating_add(self.periodic_gap_ns);
         }
 
         let mut packet = ffmpeg_next::Packet::new(8);
@@ -151,7 +175,7 @@ impl VideoEncoder for FakeEncoder {
     }
 }
 
-/// A segment file that writes nothing but remembers its keyframes.
+/// A segment file that writes nothing (or touches a real file) and remembers keyframes.
 struct FakeSegment {
     keyframes_ns: Vec<i64>,
 }
@@ -161,6 +185,11 @@ impl FakeSegment {
         Self {
             keyframes_ns: Vec::new(),
         }
+    }
+
+    fn with_file(path: &Path) -> Self {
+        let _ = std::fs::write(path, b"fake");
+        Self::new(path)
     }
 }
 
@@ -601,4 +630,159 @@ fn a_save_asks_the_encoder_for_a_keyframe() {
     let newest = pipeline.ring().segments().last().expect("newest segment");
     assert_eq!(newest.start_ns, 2_400 * MS);
     assert_eq!(newest.keyframes_ns, [2_400 * MS]);
+}
+
+#[test]
+fn size_change_rebuilds_encoder_and_muxer() {
+    let sdr = ColorInfo::sdr_709();
+    let mut frames = Vec::new();
+    for step in 0..=15 {
+        frames.push((sdr, step * 100 * MS, 320, 240));
+    }
+    for step in 16..=20 {
+        frames.push((sdr, step * 100 * MS, 640, 360));
+    }
+
+    let sizes: Rc<RefCell<Vec<(u32, u32)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut parts = fake_parts(FakeSource::with_sizes(frames));
+    parts.encoder_factory = Box::new({
+        let sizes = Rc::clone(&sizes);
+        move |cfg: &EncoderConfig| {
+            sizes.borrow_mut().push((cfg.width, cfg.height));
+            Ok(Box::new(FakeEncoder::default()) as Box<dyn VideoEncoder>)
+        }
+    });
+
+    let mut pipeline =
+        Pipeline::start(config(temp_dir("resize"), 10 * SEC), parts).expect("the pipeline starts");
+
+    let mut rebuilds = 0;
+    for _ in 0..=20 {
+        if pipeline.tick().expect("a tick succeeds") == TickOutcome::Rebuilt {
+            rebuilds += 1;
+            assert!(matches!(pipeline.state(), State::Buffering));
+        }
+    }
+
+    assert_eq!(rebuilds, 1, "the size changed exactly once");
+    assert_eq!(*sizes.borrow(), vec![(320, 240), (640, 360)]);
+}
+
+#[test]
+fn pre_gate_drops_are_counted_in_pipeline_counters() {
+    let sdr = ColorInfo::sdr_709();
+    let mut pipeline = Pipeline::start(
+        config(temp_dir("pre-drop"), 10 * SEC),
+        fake_parts(FakeSource::with_pre_dropped(vec![(sdr, 0)], 4)),
+    )
+    .expect("the pipeline starts");
+
+    assert_eq!(
+        pipeline.tick().expect("first frame"),
+        TickOutcome::Delivered
+    );
+    let counters = pipeline.counters();
+    assert_eq!(counters.captured, 5);
+    assert_eq!(counters.delivered, 1);
+    assert_eq!(counters.dropped_cap, 4);
+}
+
+#[test]
+fn prepare_save_pins_evicted_segments_until_snapshot_drops() {
+    let sdr = ColorInfo::sdr_709();
+    let dir = temp_dir("pin-save");
+    let frames: Vec<(ColorInfo, i64)> = (0..=25).map(|s| (sdr, s * SEC)).collect();
+    let mut parts = fake_parts(FakeSource::new(frames));
+    parts.segment_factory = Box::new(|path: &Path, _cfg: &MuxConfig| {
+        Ok(Box::new(FakeSegment::with_file(path)) as Box<dyn SegmentFile>)
+    });
+
+    let mut pipeline = Pipeline::start(config(dir.clone(), 10 * SEC), parts).expect("starts");
+
+    // Buffer 0..=10 s (segments 0..=9), then snapshot a 10 s replay save.
+    for _ in 0..=10 {
+        pipeline.tick().expect("pre-save frame");
+    }
+    let oldest_path = pipeline.ring().segments()[0].path.clone();
+    assert!(oldest_path.exists());
+
+    let snapshot = pipeline
+        .prepare_save(SaveRequest {
+            replay_ns: 10 * SEC,
+            dest_dir: dir.join("clips"),
+            filename_stem: "bg".to_string(),
+        })
+        .expect("prepare_save succeeds");
+
+    // Advance enough to evict `oldest_path` from the ring while `snapshot` is alive.
+    for _ in 11..=25 {
+        pipeline.tick().expect("post-save frame");
+    }
+    assert!(
+        pipeline
+            .ring()
+            .segments()
+            .iter()
+            .all(|seg| seg.path != oldest_path),
+        "segment must have been evicted from the ring"
+    );
+    assert!(
+        oldest_path.exists(),
+        "pinned segment file must survive on disk while SaveSnapshot is alive"
+    );
+
+    drop(snapshot);
+    drop(pipeline);
+    assert!(
+        !oldest_path.exists(),
+        "deferred segment deletion must clean up once snapshot and pipeline drop"
+    );
+}
+
+#[test]
+fn vfr_slow_frames_still_trigger_timed_keyframes() {
+    let sdr = ColorInfo::sdr_709();
+    let dir = temp_dir("vfr-keyframe");
+    // Frames arrive at 5 Hz; a frame-count GOP of 30 frames would wait 6 s for
+    // the second keyframe unless the pipeline enforces `keyframe_interval_s` on PTS.
+    let frames: Vec<(ColorInfo, i64)> = (0..=12).map(|step| (sdr, step * 200 * MS)).collect();
+    let keyframe_requests = Rc::new(Cell::new(0));
+    let mut parts = fake_parts(FakeSource::new(frames));
+    parts.encoder_factory = Box::new({
+        let keyframe_requests = Rc::clone(&keyframe_requests);
+        move |_cfg: &EncoderConfig| {
+            Ok(Box::new(FakeEncoder {
+                periodic_gap_ns: 6 * SEC,
+                keyframe_requests: Rc::clone(&keyframe_requests),
+                ..FakeEncoder::default()
+            }) as Box<dyn VideoEncoder>)
+        }
+    });
+
+    let mut pipeline = Pipeline::start(config(dir.clone(), 10 * SEC), parts).expect("starts");
+    for _ in 0..=12 {
+        pipeline.tick().expect("frame delivers");
+    }
+
+    assert!(
+        keyframe_requests.get() >= 1,
+        "slow VFR capture must still force a keyframe near each 1 s boundary"
+    );
+    pipeline
+        .save_now(&SaveRequest {
+            replay_ns: 10 * SEC,
+            dest_dir: dir.join("clips"),
+            filename_stem: "vfr".to_string(),
+        })
+        .expect("save succeeds");
+    let all_keys: Vec<i64> = pipeline
+        .ring()
+        .segments()
+        .iter()
+        .flat_map(|seg| seg.keyframes_ns.iter().copied())
+        .collect();
+    assert!(
+        all_keys.iter().any(|pts| *pts > 0 && *pts <= 1_300 * MS),
+        "expected a keyframe near 1 s across ring segments, got {all_keys:?}"
+    );
 }

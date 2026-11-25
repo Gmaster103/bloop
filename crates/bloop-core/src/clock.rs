@@ -108,6 +108,13 @@ impl FrameClock {
         self.last_pts = None;
         self.last_delivered_pts = None;
     }
+
+    /// Fold frames dropped by a source's pre-conversion rate gate into the
+    /// session totals so `captured == delivered + dropped_cap + dropped_stall`.
+    pub fn record_external_cap_drops(&mut self, count: u64) {
+        self.counters.captured += count;
+        self.counters.dropped_cap += count;
+    }
 }
 
 #[cfg(test)]
@@ -194,5 +201,21 @@ mod tests {
         let counters = clock.counters();
         assert_eq!(counters.captured, 1_000);
         assert_eq!(counters.delivered, 1_000);
+    }
+
+    #[test]
+    fn external_cap_drops_conserve_frames() {
+        let mut clock = FrameClock::new(Some(60));
+        assert_eq!(clock.on_frame(0), Verdict::Deliver);
+        clock.record_external_cap_drops(3);
+
+        let counters = clock.counters();
+        assert_eq!(counters.captured, 4);
+        assert_eq!(counters.delivered, 1);
+        assert_eq!(counters.dropped_cap, 3);
+        assert_eq!(
+            counters.captured,
+            counters.delivered + counters.dropped_cap + counters.dropped_stall
+        );
     }
 }

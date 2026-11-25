@@ -15,8 +15,8 @@ use bloop_core::pipeline::{FrameSource, FrameSourceError};
 
 use crate::capture::{CaptureSession, CapturedFrame};
 use crate::convert::{Converter, DxgiInput};
-use crate::device::{share_texture, DeviceHandle};
-use crate::display::color_of_display;
+use crate::device::DeviceHandle;
+use crate::display::find;
 use crate::hdr::HdrTransform;
 use crate::PlatformError;
 
@@ -36,11 +36,13 @@ pub struct CaptureSource {
 struct State {
     session: CaptureSession,
     color: ColorInfo,
+    display_size: (u32, u32),
     last_color_check: Instant,
     transform: Option<HdrTransform>,
     converter: Option<Converter>,
     size: Option<(u32, u32)>,
     last_pts_ns: Option<i64>,
+    pre_dropped: u64,
     /// Previous captured frame kept alive so WGC does not recycle its texture
     /// before the GPU finishes reading it, and sampled by `health_sample`.
     held: Option<CapturedFrame>,
@@ -50,9 +52,11 @@ impl CaptureSource {
     /// Start capturing `display_id`, optionally dropping frames faster than
     /// `cap_fps` before running GPU conversion.
     pub fn start(display_id: u32, cap_fps: Option<u32>) -> Result<Self, PlatformError> {
-        let device = DeviceHandle::get()?;
+        let device = DeviceHandle::for_display(display_id)?;
         let session = CaptureSession::start(&device, display_id, 2)?;
-        let color = session.display().color;
+        let display = session.display();
+        let color = display.color;
+        let display_size = (display.width, display.height);
 
         Ok(Self {
             device,
@@ -61,11 +65,13 @@ impl CaptureSource {
             state: RefCell::new(State {
                 session,
                 color,
+                display_size,
                 last_color_check: Instant::now(),
                 transform: None,
                 converter: None,
                 size: None,
                 last_pts_ns: None,
+                pre_dropped: 0,
                 held: None,
             }),
         })
@@ -91,18 +97,10 @@ impl FrameSource for CaptureSource {
         let mut state = self.state.borrow_mut();
         if state.last_color_check.elapsed() >= COLOR_POLL_INTERVAL {
             state.last_color_check = Instant::now();
-            if let Ok(new_color) = color_of_display(self.display_id) {
-                if new_color != state.color {
-                    if let Ok(new_session) = CaptureSession::start(&self.device, self.display_id, 2)
-                    {
-                        state.session = new_session;
-                        state.color = new_color;
-                        state.transform = None;
-                        state.converter = None;
-                        state.size = None;
-                        state.last_pts_ns = None;
-                        state.held = None;
-                    }
+            if let Some((_, info)) = find(self.display_id) {
+                let new_size = (info.width, info.height);
+                if info.color != state.color || new_size != state.display_size {
+                    let _ = restart_session(&self.device, self.display_id, &mut state);
                 }
             }
         }
@@ -117,40 +115,31 @@ impl FrameSource for CaptureSource {
             .map(|fps| 1_000_000_000 / i64::from(fps));
 
         loop {
-            let Some(captured) = state.session.try_next_frame().map_err(source_error)? else {
-                return Ok(None);
+            let captured = match state.session.try_next_frame() {
+                Ok(Some(captured)) => captured,
+                Ok(None) => return Ok(None),
+                Err(PlatformError::ContentSize) => {
+                    // A display mode increase before the 1 Hz poll makes the new
+                    // frame's ContentSize exceed the old WGC pool; rebuild the
+                    // session once and wait for the next frame.
+                    restart_session(&self.device, self.display_id, &mut state)
+                        .map_err(source_error)?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(source_error(error)),
             };
 
             let color = state.color;
             let frame_size = (captured.width, captured.height);
 
-            if let Some(expected_size) = state.size {
-                if frame_size != expected_size {
-                    return Err(FrameSourceError::FormatChanged);
-                }
-            } else {
-                if color.is_hdr() {
-                    let peak_nits = color.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
-                    state.transform = Some(
-                        HdrTransform::new(&self.device, frame_size.0, frame_size.1, peak_nits)
-                            .map_err(source_error)?,
-                    );
-                }
-                state.converter = Some(
-                    Converter::new(
-                        &self.device,
-                        converter_input(&color),
-                        GpuFormat::for_color(&color),
-                        frame_size.0,
-                        frame_size.1,
-                    )
-                    .map_err(source_error)?,
-                );
-                state.size = Some(frame_size);
+            if state.size != Some(frame_size) {
+                rebuild_processors(&self.device, &mut state, color, frame_size)
+                    .map_err(source_error)?;
             }
 
             if let (Some(min_spacing), Some(last_pts)) = (min_spacing_ns, state.last_pts_ns) {
                 if captured.pts_ns - last_pts < min_spacing {
+                    state.pre_dropped += 1;
                     continue;
                 }
             }
@@ -187,7 +176,7 @@ impl FrameSource for CaptureSource {
                     width: frame_size.0,
                     height: frame_size.1,
                     format,
-                    owner: Some(share_texture(converted)),
+                    owner: Some(converted.into_owner()),
                 },
             }));
         }
@@ -204,6 +193,58 @@ impl FrameSource for CaptureSource {
         let held = held.as_ref()?;
         converter.sample_health(held.texture()).ok()
     }
+
+    fn take_dropped_before_delivery(&self) -> u64 {
+        std::mem::take(&mut self.state.borrow_mut().pre_dropped)
+    }
+}
+
+/// Restart the WGC capture session after a display mode or colour change.
+fn restart_session(
+    device: &DeviceHandle,
+    display_id: u32,
+    state: &mut State,
+) -> Result<(), PlatformError> {
+    let new_session = CaptureSession::start(device, display_id, 2)?;
+    let display = new_session.display();
+    state.color = display.color;
+    state.display_size = (display.width, display.height);
+    state.session = new_session;
+    state.transform = None;
+    state.converter = None;
+    state.size = None;
+    state.last_pts_ns = None;
+    state.held = None;
+    Ok(())
+}
+
+/// Build or rebuild the GPU shader stages for `color` and `frame_size`.
+fn rebuild_processors(
+    device: &DeviceHandle,
+    state: &mut State,
+    color: ColorInfo,
+    frame_size: (u32, u32),
+) -> Result<(), PlatformError> {
+    state.transform = if color.is_hdr() {
+        let peak_nits = color.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
+        Some(HdrTransform::new(
+            device,
+            frame_size.0,
+            frame_size.1,
+            peak_nits,
+        )?)
+    } else {
+        None
+    };
+    state.converter = Some(Converter::new(
+        device,
+        converter_input(&color),
+        GpuFormat::for_color(&color),
+        frame_size.0,
+        frame_size.1,
+    )?);
+    state.size = Some(frame_size);
+    Ok(())
 }
 
 /// Accept `ContentSize` only when it is positive and fits inside `pool`.

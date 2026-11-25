@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_TYPE,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIOutput6, DXGI_ERROR_NOT_FOUND, DXGI_OUTPUT_DESC1,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIOutput6, DXGI_ERROR_NOT_FOUND,
+    DXGI_OUTPUT_DESC1,
 };
 use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
 
@@ -87,6 +88,29 @@ pub(crate) fn find(id: u32) -> Option<(DXGI_OUTPUT_DESC1, DisplayInfo)> {
     let color = color_of(desc.ColorSpace, desc.MaxLuminance)?;
     let info = describe(id, &desc, color)?;
     Some((desc, info))
+}
+
+/// The DXGI adapter driving display `id`, verified to own that output.
+pub(crate) fn adapter_for(id: u32) -> Result<IDXGIAdapter, PlatformError> {
+    let adapter_index = id >> ADAPTER_SHIFT;
+    let output_index = id & ((1 << ADAPTER_SHIFT) - 1);
+
+    // SAFETY: the factory, adapter, and output are live COM objects queried
+    // within this call; missing entries map cleanly to `NoSuchDisplay`.
+    unsafe {
+        let factory = CreateDXGIFactory1::<windows::Win32::Graphics::Dxgi::IDXGIFactory1>()
+            .map_err(PlatformError::Win)?;
+        let adapter = factory
+            .EnumAdapters1(adapter_index)
+            .map_err(|_| PlatformError::NoSuchDisplay)?;
+        let output = adapter
+            .EnumOutputs(output_index)
+            .map_err(|_| PlatformError::NoSuchDisplay)?;
+        output
+            .cast::<IDXGIOutput6>()
+            .map_err(|_| PlatformError::NoSuchDisplay)?;
+        adapter.cast::<IDXGIAdapter>().map_err(PlatformError::Win)
+    }
 }
 
 /// Every adapter/output pair DXGI reports, with its bloop id.

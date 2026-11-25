@@ -17,7 +17,7 @@ use std::error::Error as StdError;
 use std::fmt;
 
 pub use capture::{CaptureSession, CapturedFrame};
-pub use convert::{Converter, DxgiInput};
+pub use convert::{ConvertedSurface, Converter, DxgiInput};
 pub use device::{share_texture, DeviceHandle, DeviceLease};
 pub use display::{color_of_display, list_displays, DisplayInfo};
 pub use hdr::HdrTransform;

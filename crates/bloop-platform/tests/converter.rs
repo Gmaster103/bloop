@@ -7,6 +7,7 @@
 //! V=961`, which is `2(1-Kb)` and `2(1-Kr)` applied to `0.2627 / 0.6780 /
 //! 0.0593` and not the BT.709 denominators.
 
+use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
     D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
@@ -135,6 +136,48 @@ fn health_sample_of_a_white_surface_is_not_zero() {
         sample.iter().step_by(4).any(|value| *value > 128),
         "white must not sample as black"
     );
+
+    // Repeated sampling reuses the staging texture and returns the same bytes.
+    let second = converter
+        .sample_health(&source)
+        .expect("second health sample");
+    assert_eq!(second, sample);
+}
+
+/// Output surfaces are pooled once released, while any surface whose handle or
+/// owner is still held remains untouched.
+#[test]
+fn converter_reuses_released_surface_and_preserves_in_flight_ones() {
+    let device = DeviceHandle::get().expect("a device");
+    let mut converter =
+        Converter::new(&device, DxgiInput::SrgbBgra, GpuFormat::Nv12, WIDTH, HEIGHT)
+            .expect("an SDR converter");
+    let source = bgra_texture(&device, [0, 0, 0, 255]);
+
+    let first = converter.convert(&source).expect("first conversion");
+    let first_ptr = first.as_raw();
+    drop(first);
+
+    let second = converter.convert(&source).expect("second conversion");
+    assert_eq!(
+        second.as_raw(),
+        first_ptr,
+        "a released surface must be recycled instead of allocating per frame"
+    );
+
+    // Holding either the surface or its extracted owner keeps the slot busy.
+    let owner = second.into_owner();
+    let third = converter.convert(&source).expect("third conversion");
+    assert_ne!(
+        third.as_raw(),
+        first_ptr,
+        "an in-flight surface must never be overwritten while its owner is alive"
+    );
+
+    drop(owner);
+    drop(third);
+    let fourth = converter.convert(&source).expect("fourth conversion");
+    assert_eq!(fourth.as_raw(), first_ptr);
 }
 
 // --- helpers --------------------------------------------------------------

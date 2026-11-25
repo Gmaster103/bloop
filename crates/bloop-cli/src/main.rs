@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bloop_core::encode::{
@@ -11,8 +12,8 @@ use bloop_core::encode::{
 use bloop_core::health::Health;
 use bloop_core::mux::SegmentWriter;
 use bloop_core::pipeline::{
-    FrameSource, Pipeline, PipelineConfig, PipelineParts, SegmentFile, State, TickOutcome,
-    DEFAULT_SEGMENT_NS,
+    FrameSource, Pipeline, PipelineConfig, PipelineParts, SaveSnapshot, SegmentFile, State,
+    TickOutcome, DEFAULT_SEGMENT_NS,
 };
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
 use bloop_hotkeys::{parse_bind, Action, ActionReceiver, HotkeyListener};
@@ -148,9 +149,29 @@ fn run(args: Args) -> Result<(), ExitCode> {
     })?;
 
     let hotkeys = start_hotkeys();
+    let (save_tx, save_rx) = mpsc::channel::<(SaveSnapshot, Instant)>();
+    let save_worker = std::thread::spawn(move || -> Result<(), ()> {
+        let mut ok = true;
+        while let Ok((snapshot, queued_at)) = save_rx.recv() {
+            match save_clip(&snapshot.ring, snapshot.newest_ns, &snapshot.request) {
+                Ok(saved) => print_saved(&saved, queued_at.elapsed()),
+                Err(error) => {
+                    eprintln!("save failed: {error}");
+                    ok = false;
+                }
+            }
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(())
+        }
+    });
+
     let started = Instant::now();
     let mut last_status = started;
     let mut simulated_save_done = false;
+    let mut loop_result: Result<(), ExitCode> = Ok(());
 
     loop {
         if let Some(seconds) = args.seconds {
@@ -164,27 +185,45 @@ fn run(args: Args) -> Result<(), ExitCode> {
             Ok(_) => {}
             Err(error) => {
                 eprintln!("pipeline failed: {error}");
-                return Err(ExitCode::from(1));
+                loop_result = Err(ExitCode::from(1));
+                break;
             }
         }
 
         if let Some((_, receiver)) = &hotkeys {
             while let Ok(action) = receiver.try_recv() {
-                handle_action(action, &mut pipeline, replay_ns, &args.out, started)?;
+                if let Err(code) = handle_action(
+                    action,
+                    &mut pipeline,
+                    replay_ns,
+                    &args.out,
+                    started,
+                    &save_tx,
+                ) {
+                    loop_result = Err(code);
+                    break;
+                }
             }
+        }
+        if loop_result.is_err() {
+            break;
         }
 
         if !simulated_save_done {
             if let Some(after_s) = args.simulate_save_after_s {
                 if started.elapsed() >= Duration::from_secs(after_s) {
                     simulated_save_done = true;
-                    handle_action(
+                    if let Err(code) = handle_action(
                         Action::SaveClip,
                         &mut pipeline,
                         replay_ns,
                         &args.out,
                         started,
-                    )?;
+                        &save_tx,
+                    ) {
+                        loop_result = Err(code);
+                        break;
+                    }
                 }
             }
         }
@@ -193,6 +232,14 @@ fn run(args: Args) -> Result<(), ExitCode> {
             last_status = Instant::now();
             print_status(&pipeline);
         }
+    }
+
+    drop(save_tx);
+    let worker_ok = save_worker.join().is_ok_and(|res| res.is_ok());
+    drop(pipeline);
+    loop_result?;
+    if !worker_ok {
+        return Err(ExitCode::from(1));
     }
 
     Ok(())
@@ -228,12 +275,14 @@ fn handle_action(
     replay_ns: i64,
     out: &Path,
     started: Instant,
+    save_tx: &mpsc::Sender<(SaveSnapshot, Instant)>,
 ) -> Result<(), ExitCode> {
     match action {
         Action::SaveClip => {
+            let queued_at = Instant::now();
             let millis = started.elapsed().as_millis();
-            let saved = pipeline
-                .save_now(&SaveRequest {
+            let snapshot = pipeline
+                .prepare_save(SaveRequest {
                     replay_ns,
                     dest_dir: out.to_path_buf(),
                     filename_stem: format!("clip-{millis}"),
@@ -242,15 +291,19 @@ fn handle_action(
                     eprintln!("save failed: {error}");
                     ExitCode::from(1)
                 })?;
-            print_saved(&saved);
+            save_tx.send((snapshot, queued_at)).map_err(|_| {
+                eprintln!("save failed: save worker exited unexpectedly");
+                ExitCode::from(1)
+            })?;
         }
         Action::ToggleRecording => {
             if matches!(pipeline.state(), State::Recording) {
+                let save_started = Instant::now();
                 let saved = pipeline.finish_recording().map_err(|error| {
                     eprintln!("recording finish failed: {error}");
                     ExitCode::from(1)
                 })?;
-                print_saved(&saved);
+                print_saved(&saved, save_started.elapsed());
             } else {
                 pipeline.set_recording(true).map_err(|error| {
                     eprintln!("recording start failed: {error}");
@@ -278,14 +331,15 @@ fn print_status(pipeline: &Pipeline) {
 }
 
 /// Print one line describing a saved clip.
-fn print_saved(saved: &SavedClip) {
+fn print_saved(saved: &SavedClip, elapsed: Duration) {
     let color = if saved.color.is_hdr() { "hdr" } else { "sdr" };
     println!(
-        "saved={} duration_ns={} color={} truncated={}",
+        "saved={} duration_ns={} color={} truncated={} save_ms={}",
         saved.path.display(),
         saved.duration_ns,
         color,
-        saved.truncated
+        saved.truncated,
+        elapsed.as_millis()
     );
 }
 
@@ -411,8 +465,8 @@ OPTIONS:
 
 NOTES:
     Default hotkeys: F13 saves the replay window; F14 toggles recording.
-    In status output, `captured` counts frames passed on by the capture source
-    after its pre-conversion rate gate, not every raw WGC compositor delivery."
+    In status output, `captured` includes raw WGC deliveries dropped by the
+    pre-conversion rate gate under `dropped_cap`."
     );
 }
 

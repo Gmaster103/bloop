@@ -12,13 +12,13 @@ use std::sync::Arc;
 use windows::core::{IInspectable, Interface};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::{HMODULE, TRUE};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 
 use crate::PlatformError;
@@ -38,22 +38,43 @@ pub struct DeviceHandle {
 }
 
 impl DeviceHandle {
-    /// Create the hardware device, with the features capture and encoding need.
+    /// Create the hardware device on the default adapter, with the features
+    /// capture and encoding need.
     ///
     /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` is what makes the video processor and
     /// the encoder's NV12/P010 input views available; without it the device is
-    /// only good for drawing. The adapter is the default hardware one for now;
-    /// picking the adapter that drives the captured display is follow-on work.
+    /// only good for drawing.
     pub fn get() -> Result<Self, PlatformError> {
+        Self::create_on_adapter(None)
+    }
+
+    /// Create the hardware device on the DXGI adapter driving `display_id`.
+    ///
+    /// Keeps capture, conversion, and encoding on the same GPU that owns the
+    /// captured output, avoiding cross-adapter copies on multi-GPU systems.
+    pub fn for_display(display_id: u32) -> Result<Self, PlatformError> {
+        let adapter = crate::display::adapter_for(display_id)?;
+        Self::create_on_adapter(Some(&adapter))
+    }
+
+    /// Shared D3D11 + WinRT device constructor for an optional explicit adapter.
+    fn create_on_adapter(adapter: Option<&IDXGIAdapter>) -> Result<Self, PlatformError> {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
+        // D3D11 requires `D3D_DRIVER_TYPE_UNKNOWN` whenever an explicit DXGI
+        // adapter is passed, and `D3D_DRIVER_TYPE_HARDWARE` when `adapter` is None.
+        let driver_type = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
 
         // SAFETY: every out-parameter points at a local Option the call fills
         // in, and the feature-level list is omitted so the driver picks.
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter,
+                driver_type,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 None,

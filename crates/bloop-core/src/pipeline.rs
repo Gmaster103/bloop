@@ -11,11 +11,13 @@
 //! Everything that touches hardware sits behind the [`FrameSource`] and factory
 //! traits, so the state machine is tested without a GPU.
 
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use ffmpeg::Rational;
 use ffmpeg_next as ffmpeg;
@@ -46,6 +48,10 @@ pub const MAX_REPLAY_NS: i64 = 600 * 1_000_000_000;
 /// hard-links most of the clip.
 pub const DEFAULT_SEGMENT_NS: i64 = 10 * 1_000_000_000;
 
+/// Extra slack beyond `keyframe_interval_s` before forcing a timed IDR, so
+/// steady-rate periodic GOPs are not double-triggered at exact boundaries.
+const KEYFRAME_GRACE_NS: i64 = 50_000_000;
+
 /// Encoded packets are timestamped in nanoseconds, so the muxer's time base is
 /// fixed here rather than guessed per encoder.
 const NS_TIME_BASE: Rational = Rational(1, 1_000_000_000);
@@ -65,6 +71,12 @@ pub trait FrameSource {
     /// sources that have no frames to sample.
     fn health_sample(&self) -> Option<Vec<u8>> {
         None
+    }
+
+    /// Return and clear the number of frames dropped by a pre-conversion rate
+    /// gate inside the source since the previous poll.
+    fn take_dropped_before_delivery(&self) -> u64 {
+        0
     }
 }
 
@@ -293,17 +305,54 @@ pub struct PipelineConfig {
 }
 
 /// One encoding session: an encoder, the segment it is writing, and the colour
-/// space both were built for.
+/// space and dimensions both were built for.
 struct Session {
     encoder: Box<dyn VideoEncoder>,
     writer: Box<dyn SegmentFile>,
     writer_path: PathBuf,
     color: ColorInfo,
+    width: u32,
+    height: u32,
     /// Start of the segment currently being written.
     start_ns: i64,
+    /// Presentation timestamp of the latest keyframe seen in this session.
+    last_keyframe_ns: i64,
+    /// Whether a forced keyframe has already been requested and is awaiting its packet.
+    keyframe_requested: bool,
     /// Whether the current writer has been finalized and the pipeline is waiting
     /// for the next keyframe to open a replacement segment.
     sealed: bool,
+}
+
+/// A self-contained snapshot of the ring buffer ready to be saved off the
+/// capture thread without stalling frame delivery.
+///
+/// Dropping the snapshot unpins its segment files so deferred deletions can
+/// clean them up on the next ring eviction or pipeline drop.
+pub struct SaveSnapshot {
+    /// Cloned ring index containing the segments needed for `request`.
+    pub ring: RingIndex,
+    /// Newest captured timestamp at the moment the snapshot was taken.
+    pub newest_ns: i64,
+    /// Target path, replay length, and filename stem.
+    pub request: SaveRequest,
+    pinned: Arc<Mutex<HashMap<PathBuf, usize>>>,
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for SaveSnapshot {
+    fn drop(&mut self) {
+        if let Ok(mut pinned) = self.pinned.lock() {
+            for path in &self.paths {
+                if let Some(count) = pinned.get_mut(path) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        pinned.remove(path);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The capture pipeline.
@@ -326,6 +375,10 @@ pub struct Pipeline {
     next_health_ns: Option<i64>,
     /// The capture time a recording started at, while one is retained.
     recording_start_ns: Option<i64>,
+    /// Segment files pinned by active background [`SaveSnapshot`] jobs.
+    pinned: Arc<Mutex<HashMap<PathBuf, usize>>>,
+    /// Evicted/released segment files waiting for their readers to finish.
+    deferred_deletes: Vec<PathBuf>,
 }
 
 impl Pipeline {
@@ -351,6 +404,8 @@ impl Pipeline {
             health: HealthMonitor::new(FROZEN_AFTER_NS),
             next_health_ns: None,
             recording_start_ns: None,
+            pinned: Arc::new(Mutex::new(HashMap::new())),
+            deferred_deletes: Vec::new(),
         })
     }
 
@@ -422,6 +477,38 @@ impl Pipeline {
         saver(ring, self.newest_ns, request)
     }
 
+    /// Seal the current segment and capture a [`SaveSnapshot`] that can be
+    /// remuxed on a worker thread without blocking capture.
+    pub fn prepare_save(&mut self, request: SaveRequest) -> Result<SaveSnapshot, SaveError> {
+        self.seal_current(true).map_err(save_error)?;
+        let plan = self
+            .ring
+            .plan_window(self.newest_ns, request.replay_ns)
+            .ok_or(SaveError::NothingBuffered)?;
+
+        let mut paths = vec![plan.head.path];
+        for segment in plan.interior {
+            paths.push(segment.path);
+        }
+        if plan.tail.index != plan.head.index {
+            paths.push(plan.tail.path);
+        }
+
+        if let Ok(mut pinned) = self.pinned.lock() {
+            for path in &paths {
+                *pinned.entry(path.clone()).or_insert(0) += 1;
+            }
+        }
+
+        Ok(SaveSnapshot {
+            ring: self.ring.clone(),
+            newest_ns: self.newest_ns,
+            request,
+            pinned: Arc::clone(&self.pinned),
+            paths,
+        })
+    }
+
     /// Finish the retained run into one clip.
     ///
     /// The open segment is sealed first, so the clip includes the newest frame
@@ -460,7 +547,7 @@ impl Pipeline {
         };
 
         for segment in self.ring.release_retained() {
-            let _ = fs::remove_file(segment.path);
+            self.remove_segment_file(segment.path);
         }
         self.recording_start_ns = None;
         if matches!(self.state, State::Recording) {
@@ -473,7 +560,13 @@ impl Pipeline {
     pub fn tick(&mut self) -> Result<TickOutcome, PipelineError> {
         let color = self.source.display_color();
 
-        let frame = match self.source.next_frame() {
+        let next = self.source.next_frame();
+        let pre_dropped = self.source.take_dropped_before_delivery();
+        if pre_dropped > 0 {
+            self.clock.record_external_cap_drops(pre_dropped);
+        }
+
+        let frame = match next {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(TickOutcome::Dropped),
             Err(error) => return self.fail(PipelineError::Source(error)),
@@ -483,10 +576,14 @@ impl Pipeline {
         // exactly the path it would have followed without a sample.
         self.sample_health(frame.pts_ns);
 
-        // A colour change rebuilds before the first frame of the new space is
-        // encoded, so no segment ever mixes the two.
+        // A colour or dimension change rebuilds before the first frame of the
+        // new format is encoded, so no segment ever mixes them.
         let rebuild = match self.session.as_ref() {
-            Some(session) => session.color != color,
+            Some(session) => {
+                session.color != color
+                    || session.width != frame.handle.width
+                    || session.height != frame.handle.height
+            }
             None => false,
         };
 
@@ -534,9 +631,17 @@ impl Pipeline {
             self.open_session(color, frame)?;
         }
 
+        let key_interval_ns = i64::from(self.cfg.keyframe_interval_s) * 1_000_000_000;
         let mut packets = Vec::new();
         {
             let session = self.session.as_mut().expect("a session was opened");
+            if key_interval_ns > 0
+                && !session.keyframe_requested
+                && frame.pts_ns - session.last_keyframe_ns >= key_interval_ns + KEYFRAME_GRACE_NS
+            {
+                session.encoder.request_keyframe();
+                session.keyframe_requested = true;
+            }
             session
                 .encoder
                 .submit(frame)
@@ -587,6 +692,10 @@ impl Pipeline {
             .map_err(PipelineError::Mux)?;
 
         if let Some(pts) = pts {
+            if packet.is_key() {
+                session.last_keyframe_ns = session.last_keyframe_ns.max(pts);
+                session.keyframe_requested = false;
+            }
             self.newest_ns = self.newest_ns.max(pts);
         }
         Ok(())
@@ -607,6 +716,7 @@ impl Pipeline {
         let bytes = writer.finalize().map_err(PipelineError::Mux)?;
         if request_key {
             session.encoder.request_keyframe();
+            session.keyframe_requested = true;
         }
 
         let segment = Segment {
@@ -624,8 +734,9 @@ impl Pipeline {
         self.next_index += 1;
 
         for evicted in self.ring.push(segment) {
-            let _ = fs::remove_file(&evicted.path);
+            self.remove_segment_file(evicted.path);
         }
+        self.flush_deferred_deletes();
         Ok(())
     }
 
@@ -637,17 +748,57 @@ impl Pipeline {
         let path = session.writer_path.clone();
         let writer = session.writer;
         let _ = writer.finalize().map_err(PipelineError::Mux)?;
-        let _ = fs::remove_file(path);
+        self.remove_segment_file(path);
         Ok(())
     }
 
     /// Drop the whole ring, deleting every segment: used when the buffer
     /// restarts after a suspend.
     fn discard_ring(&mut self) {
-        for segment in self.ring.segments() {
-            let _ = fs::remove_file(&segment.path);
-        }
+        let paths: Vec<PathBuf> = self
+            .ring
+            .segments()
+            .iter()
+            .map(|segment| segment.path.clone())
+            .collect();
         self.ring = RingIndex::new(self.cfg.replay_ns);
+        for path in paths {
+            self.remove_segment_file(path);
+        }
+        self.flush_deferred_deletes();
+    }
+
+    /// Delete `path` now, or defer until any background [`SaveSnapshot`] holding
+    /// it finishes and drops.
+    fn remove_segment_file(&mut self, path: PathBuf) {
+        let is_pinned = self
+            .pinned
+            .lock()
+            .is_ok_and(|pinned| pinned.contains_key(&path));
+        if is_pinned {
+            self.deferred_deletes.push(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Delete any previously deferred segment files that are no longer pinned.
+    fn flush_deferred_deletes(&mut self) {
+        if self.deferred_deletes.is_empty() {
+            return;
+        }
+        let Ok(pinned) = self.pinned.lock() else {
+            return;
+        };
+        let mut still_pinned = Vec::new();
+        for path in self.deferred_deletes.drain(..) {
+            if pinned.contains_key(&path) {
+                still_pinned.push(path);
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+        self.deferred_deletes = still_pinned;
     }
 
     /// Finish the segment in the old colour space and start a new session.
@@ -695,7 +846,11 @@ impl Pipeline {
             writer,
             writer_path: path,
             color,
+            width: frame.handle.width,
+            height: frame.handle.height,
             start_ns: frame.pts_ns,
+            last_keyframe_ns: frame.pts_ns,
+            keyframe_requested: false,
             sealed: false,
         });
         if matches!(self.state, State::Idle) {
@@ -740,6 +895,12 @@ impl Pipeline {
     fn fail<T>(&mut self, error: PipelineError) -> Result<T, PipelineError> {
         self.state = State::Failed(error.clone());
         Err(error)
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.flush_deferred_deletes();
     }
 }
 
