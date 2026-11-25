@@ -1,0 +1,306 @@
+//! Live display capture source: WGC frames converted on the GPU into the
+//! encoder's 4:2:0 format without leaving video memory.
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use windows::core::Interface;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+
+use bloop_core::color::ColorInfo;
+use bloop_core::encode::{Frame, FrameHandle, GpuFormat};
+use bloop_core::pipeline::{FrameSource, FrameSourceError};
+
+use crate::capture::{CaptureSession, CapturedFrame};
+use crate::convert::{Converter, DxgiInput};
+use crate::device::{share_texture, DeviceHandle};
+use crate::display::color_of_display;
+use crate::hdr::HdrTransform;
+use crate::PlatformError;
+
+/// Default peak luminance when an HDR display does not specify one.
+const DEFAULT_PEAK_NITS: f32 = 1000.0;
+/// Minimum interval between display colour-space polls.
+const COLOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A [`FrameSource`] backed by Windows Graphics Capture and GPU shaders.
+pub struct CaptureSource {
+    device: DeviceHandle,
+    display_id: u32,
+    cap_fps: Option<u32>,
+    state: RefCell<State>,
+}
+
+struct State {
+    session: CaptureSession,
+    color: ColorInfo,
+    last_color_check: Instant,
+    transform: Option<HdrTransform>,
+    converter: Option<Converter>,
+    size: Option<(u32, u32)>,
+    last_pts_ns: Option<i64>,
+    /// Previous captured frame kept alive so WGC does not recycle its texture
+    /// before the GPU finishes reading it, and sampled by `health_sample`.
+    held: Option<CapturedFrame>,
+}
+
+impl CaptureSource {
+    /// Start capturing `display_id`, optionally dropping frames faster than
+    /// `cap_fps` before running GPU conversion.
+    pub fn start(display_id: u32, cap_fps: Option<u32>) -> Result<Self, PlatformError> {
+        let device = DeviceHandle::get()?;
+        let session = CaptureSession::start(&device, display_id, 2)?;
+        let color = session.display().color;
+
+        Ok(Self {
+            device,
+            display_id,
+            cap_fps,
+            state: RefCell::new(State {
+                session,
+                color,
+                last_color_check: Instant::now(),
+                transform: None,
+                converter: None,
+                size: None,
+                last_pts_ns: None,
+                held: None,
+            }),
+        })
+    }
+
+    /// The D3D11 device shared by capture, conversion and encoding.
+    pub fn device(&self) -> DeviceHandle {
+        self.device.clone()
+    }
+
+    /// Width and height of the frames this source produces.
+    pub fn display_size(&self) -> (u32, u32) {
+        let state = self.state.borrow();
+        state.size.unwrap_or_else(|| {
+            let display = state.session.display();
+            (display.width, display.height)
+        })
+    }
+}
+
+impl FrameSource for CaptureSource {
+    fn display_color(&self) -> ColorInfo {
+        let mut state = self.state.borrow_mut();
+        if state.last_color_check.elapsed() >= COLOR_POLL_INTERVAL {
+            state.last_color_check = Instant::now();
+            if let Ok(new_color) = color_of_display(self.display_id) {
+                if new_color != state.color {
+                    if let Ok(new_session) = CaptureSession::start(&self.device, self.display_id, 2)
+                    {
+                        state.session = new_session;
+                        state.color = new_color;
+                        state.transform = None;
+                        state.converter = None;
+                        state.size = None;
+                        state.last_pts_ns = None;
+                        state.held = None;
+                    }
+                }
+            }
+        }
+        state.color
+    }
+
+    fn next_frame(&self) -> Result<Option<Frame>, FrameSourceError> {
+        let mut state = self.state.borrow_mut();
+        let min_spacing_ns = self
+            .cap_fps
+            .filter(|fps| *fps > 0)
+            .map(|fps| 1_000_000_000 / i64::from(fps));
+
+        loop {
+            let Some(captured) = state.session.try_next_frame().map_err(source_error)? else {
+                return Ok(None);
+            };
+
+            let color = state.color;
+            let frame_size = (captured.width, captured.height);
+
+            if let Some(expected_size) = state.size {
+                if frame_size != expected_size {
+                    return Err(FrameSourceError::FormatChanged);
+                }
+            } else {
+                if color.is_hdr() {
+                    let peak_nits = color.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
+                    state.transform = Some(
+                        HdrTransform::new(&self.device, frame_size.0, frame_size.1, peak_nits)
+                            .map_err(source_error)?,
+                    );
+                }
+                state.converter = Some(
+                    Converter::new(
+                        &self.device,
+                        converter_input(&color),
+                        GpuFormat::for_color(&color),
+                        frame_size.0,
+                        frame_size.1,
+                    )
+                    .map_err(source_error)?,
+                );
+                state.size = Some(frame_size);
+            }
+
+            if let (Some(min_spacing), Some(last_pts)) = (min_spacing_ns, state.last_pts_ns) {
+                if captured.pts_ns - last_pts < min_spacing {
+                    continue;
+                }
+            }
+
+            let format = GpuFormat::for_color(&color);
+            let State {
+                ref mut transform,
+                ref mut converter,
+                ..
+            } = *state;
+            let converter = converter
+                .as_mut()
+                .expect("converter is initialized before conversion");
+            let converted = if let Some(transform) = transform.as_mut() {
+                transform.run(captured.texture()).map_err(source_error)?;
+                converter
+                    .convert(transform.output())
+                    .map_err(source_error)?
+            } else {
+                converter
+                    .convert(captured.texture())
+                    .map_err(source_error)?
+            };
+
+            let pts_ns = captured.pts_ns;
+            state.last_pts_ns = Some(pts_ns);
+            state.held = Some(captured);
+
+            return Ok(Some(Frame {
+                pts_ns,
+                handle: FrameHandle {
+                    raw: converted.as_raw(),
+                    device: self.device.pointer(),
+                    width: frame_size.0,
+                    height: frame_size.1,
+                    format,
+                    owner: Some(share_texture(converted)),
+                },
+            }));
+        }
+    }
+
+    fn health_sample(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.borrow_mut();
+        let State {
+            ref mut converter,
+            ref held,
+            ..
+        } = *state;
+        let converter = converter.as_mut()?;
+        let held = held.as_ref()?;
+        converter.sample_health(held.texture()).ok()
+    }
+}
+
+/// Accept `ContentSize` only when it is positive and fits inside `pool`.
+///
+/// Pixels outside `ContentSize` are undefined and must never leak into frames or
+/// health samples, and a smaller content region is cropped rather than
+/// stretched.
+pub(crate) fn content_size(pool: (u32, u32), content: Option<SizeInt32>) -> Option<(u32, u32)> {
+    let content = content?;
+    if content.Width <= 0 || content.Height <= 0 {
+        return None;
+    }
+    let width = content.Width as u32;
+    let height = content.Height as u32;
+    if width > pool.0 || height > pool.1 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// The WGC frame-pool format that preserves the display's colour range.
+pub(crate) fn pool_format(color: &ColorInfo) -> DirectXPixelFormat {
+    if color.is_hdr() {
+        DirectXPixelFormat::R16G16B16A16Float
+    } else {
+        DirectXPixelFormat::B8G8R8A8UIntNormalized
+    }
+}
+
+/// The converter input layout matching a display's colour space.
+pub(crate) fn converter_input(color: &ColorInfo) -> DxgiInput {
+    if color.is_hdr() {
+        DxgiInput::PqRgb10
+    } else {
+        DxgiInput::SrgbBgra
+    }
+}
+
+/// Map platform errors across the `FrameSource` boundary.
+fn source_error(error: PlatformError) -> FrameSourceError {
+    match error {
+        PlatformError::Win(win)
+            if win.code() == DXGI_ERROR_DEVICE_REMOVED || win.code() == DXGI_ERROR_DEVICE_RESET =>
+        {
+            FrameSourceError::DeviceLost
+        }
+        _ => FrameSourceError::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn size(width: i32, height: i32) -> SizeInt32 {
+        SizeInt32 {
+            Width: width,
+            Height: height,
+        }
+    }
+
+    #[test]
+    fn content_size_never_stretches_and_refuses_impossible_frames() {
+        assert_eq!(
+            content_size((640, 360), Some(size(320, 180))),
+            Some((320, 180))
+        );
+        assert_eq!(
+            content_size((640, 360), Some(size(640, 360))),
+            Some((640, 360))
+        );
+        assert_eq!(content_size((640, 360), Some(size(1000, 1000))), None);
+        assert_eq!(content_size((640, 360), Some(size(0, 180))), None);
+        assert_eq!(content_size((640, 360), None), None);
+    }
+
+    #[test]
+    fn pool_format_follows_the_display() {
+        assert_eq!(
+            pool_format(&ColorInfo::sdr_709()),
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        );
+        assert_eq!(
+            pool_format(&ColorInfo::hdr_pq_2020(1000.0)),
+            DirectXPixelFormat::R16G16B16A16Float
+        );
+    }
+
+    #[test]
+    fn converter_input_follows_the_display() {
+        assert!(matches!(
+            converter_input(&ColorInfo::sdr_709()),
+            DxgiInput::SrgbBgra
+        ));
+        assert!(matches!(
+            converter_input(&ColorInfo::hdr_pq_2020(1000.0)),
+            DxgiInput::PqRgb10
+        ));
+    }
+}

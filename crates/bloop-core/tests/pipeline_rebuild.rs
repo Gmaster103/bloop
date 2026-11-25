@@ -1,7 +1,7 @@
 //! The pipeline's promise is that a colour-space change or a suspend never
 //! produces a clip that lies about what it contains.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -86,6 +86,10 @@ struct FakeEncoder {
     next_key_ns: i64,
     pending: Vec<ffmpeg_next::Packet>,
     params: ffmpeg_next::codec::Parameters,
+    keyframe_requests: Rc<Cell<u32>>,
+    /// Number of upcoming frames that ignore a forced keyframe before the
+    /// encoder actually emits one, mimicking an async encoder's in-flight GOP.
+    skip_forced_keyframes: u32,
 }
 
 impl Default for FakeEncoder {
@@ -95,6 +99,8 @@ impl Default for FakeEncoder {
             next_key_ns: 0,
             pending: Vec::new(),
             params: ffmpeg_next::codec::Parameters::new(),
+            keyframe_requests: Rc::new(Cell::new(0)),
+            skip_forced_keyframes: 0,
         }
     }
 }
@@ -102,7 +108,13 @@ impl Default for FakeEncoder {
 impl VideoEncoder for FakeEncoder {
     fn submit(&mut self, frame: &Frame) -> Result<(), EncodeError> {
         let start = *self.session_start_ns.get_or_insert(frame.pts_ns);
-        let key = frame.pts_ns == start || frame.pts_ns >= self.next_key_ns;
+        let forced = self.next_key_ns == i64::MIN;
+        let key = if forced && self.skip_forced_keyframes > 0 {
+            self.skip_forced_keyframes -= 1;
+            false
+        } else {
+            frame.pts_ns == start || frame.pts_ns >= self.next_key_ns
+        };
         if key {
             self.next_key_ns = frame.pts_ns + SEC;
         }
@@ -131,6 +143,11 @@ impl VideoEncoder for FakeEncoder {
 
     fn stream_params(&self) -> &ffmpeg_next::codec::Parameters {
         &self.params
+    }
+
+    fn request_keyframe(&mut self) {
+        self.keyframe_requests.set(self.keyframe_requests.get() + 1);
+        self.next_key_ns = i64::MIN;
     }
 }
 
@@ -442,4 +459,146 @@ fn recording_retains_segments_and_finishes_one_clip() {
         .segments()
         .iter()
         .all(|segment| !segment.retained));
+}
+
+#[test]
+fn a_save_seals_the_segment_and_the_next_keyframe_starts_a_new_one() {
+    let sdr = ColorInfo::sdr_709();
+    // Feed 0..2.9 s, then after save_now() feed 3.0 s (dropped non-key),
+    // 3.1 s (keyframe that opens the next segment), and 3.2 s.
+    let frames: Vec<(ColorInfo, i64)> = (0..=32).map(|step| (sdr, step * 100 * MS)).collect();
+    let dir = temp_dir("save-resume");
+    let mut parts = fake_parts(FakeSource::new(frames));
+    parts.encoder_factory = Box::new(|_cfg: &EncoderConfig| {
+        Ok(Box::new(FakeEncoder {
+            skip_forced_keyframes: 1,
+            ..FakeEncoder::default()
+        }) as Box<dyn VideoEncoder>)
+    });
+
+    let mut pipeline = Pipeline::start(config(dir.clone(), 10 * SEC), parts).expect("starts");
+
+    for _ in 0..=29 {
+        assert_eq!(
+            pipeline.tick().expect("pre-save frame"),
+            TickOutcome::Delivered
+        );
+    }
+
+    let request = SaveRequest {
+        replay_ns: 10 * SEC,
+        dest_dir: dir.join("clips"),
+        filename_stem: "first".to_string(),
+    };
+    pipeline.save_now(&request).expect("first save succeeds");
+    let count_after_first = pipeline.ring().segments().len();
+
+    // The frame at 3.0 s emits a non-key packet (in-flight GOP) that must be
+    // dropped cleanly rather than failing against a finalized writer.
+    assert_eq!(
+        pipeline.tick().expect("in-flight non-key frame"),
+        TickOutcome::Delivered
+    );
+    assert_eq!(
+        pipeline.ring().segments().len(),
+        count_after_first,
+        "a dropped non-key packet must not open a segment"
+    );
+
+    // The frame at 3.1 s emits the forced keyframe and opens a new segment.
+    assert_eq!(
+        pipeline.tick().expect("post-save keyframe"),
+        TickOutcome::Delivered
+    );
+    assert_eq!(
+        pipeline.tick().expect("post-save delta frame"),
+        TickOutcome::Delivered
+    );
+
+    let second = SaveRequest {
+        replay_ns: 10 * SEC,
+        dest_dir: dir.join("clips"),
+        filename_stem: "second".to_string(),
+    };
+    pipeline.save_now(&second).expect("second save succeeds");
+    assert_eq!(
+        pipeline.ring().segments().len(),
+        count_after_first + 1,
+        "the post-save keyframe opened a new segment"
+    );
+    let newest = pipeline.ring().segments().last().expect("newest segment");
+    assert_eq!(newest.start_ns, 3_100 * MS);
+    assert_eq!(newest.keyframes_ns, [3_100 * MS]);
+}
+
+#[test]
+fn sealing_twice_without_new_frames_adds_one_segment() {
+    let sdr = ColorInfo::sdr_709();
+    let frames: Vec<(ColorInfo, i64)> = (0..=15).map(|step| (sdr, step * 100 * MS)).collect();
+    let dir = temp_dir("seal-twice");
+    let mut pipeline = Pipeline::start(
+        config(dir.clone(), 10 * SEC),
+        fake_parts(FakeSource::new(frames)),
+    )
+    .expect("starts");
+
+    for _ in 0..=15 {
+        pipeline.tick().expect("frame delivers");
+    }
+
+    let before = pipeline.ring().segments().len();
+    let request = SaveRequest {
+        replay_ns: 10 * SEC,
+        dest_dir: dir.join("clips"),
+        filename_stem: "clip".to_string(),
+    };
+    pipeline.save_now(&request).expect("first save succeeds");
+    let after_first = pipeline.ring().segments().len();
+    pipeline.save_now(&request).expect("second save succeeds");
+    let after_second = pipeline.ring().segments().len();
+
+    assert_eq!(after_first, before + 1);
+    assert_eq!(after_second, after_first);
+}
+
+#[test]
+fn a_save_asks_the_encoder_for_a_keyframe() {
+    let sdr = ColorInfo::sdr_709();
+    // End at 2.3 s (mid-GOP) so 2.4 s would not be a periodic keyframe.
+    let frames: Vec<(ColorInfo, i64)> = (0..=24).map(|step| (sdr, step * 100 * MS)).collect();
+    let dir = temp_dir("ask-keyframe");
+    let keyframe_requests = Rc::new(Cell::new(0));
+    let mut parts = fake_parts(FakeSource::new(frames));
+    parts.encoder_factory = Box::new({
+        let keyframe_requests = Rc::clone(&keyframe_requests);
+        move |_cfg: &EncoderConfig| {
+            Ok(Box::new(FakeEncoder {
+                keyframe_requests: Rc::clone(&keyframe_requests),
+                ..FakeEncoder::default()
+            }) as Box<dyn VideoEncoder>)
+        }
+    });
+
+    let mut pipeline = Pipeline::start(config(dir.clone(), 10 * SEC), parts).expect("starts");
+
+    for _ in 0..=23 {
+        pipeline.tick().expect("pre-save frame");
+    }
+    assert_eq!(keyframe_requests.get(), 0);
+
+    let request = SaveRequest {
+        replay_ns: 10 * SEC,
+        dest_dir: dir.join("clips"),
+        filename_stem: "clip".to_string(),
+    };
+    pipeline.save_now(&request).expect("first save succeeds");
+    assert_eq!(keyframe_requests.get(), 1);
+
+    // The 2.4 s frame would normally be a delta frame, so it only opens a new
+    // segment if the encoder honoured the keyframe request.
+    pipeline.tick().expect("post-save frame");
+    pipeline.save_now(&request).expect("second save succeeds");
+    let newest = pipeline.ring().segments().last().expect("newest segment");
+    assert_eq!(newest.start_ns, 2_400 * MS);
+    assert_eq!(newest.keyframes_ns, [2_400 * MS]);
 }

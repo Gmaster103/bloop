@@ -75,6 +75,8 @@ pub enum FrameSourceError {
     Unavailable,
     /// The device was lost and the session must be rebuilt.
     DeviceLost,
+    /// The frame size or format does not match the running capture session.
+    FormatChanged,
 }
 
 impl StdError for FrameSourceError {}
@@ -84,6 +86,8 @@ impl fmt::Display for FrameSourceError {
         match self {
             FrameSourceError::Unavailable => formatter.write_str("capture is unavailable"),
             FrameSourceError::DeviceLost => formatter.write_str("the capture device was lost"),
+            FrameSourceError::FormatChanged => formatter
+                .write_str("the frame size or format is not the one the session was built for"),
         }
     }
 }
@@ -297,6 +301,9 @@ struct Session {
     color: ColorInfo,
     /// Start of the segment currently being written.
     start_ns: i64,
+    /// Whether the current writer has been finalized and the pipeline is waiting
+    /// for the next keyframe to open a replacement segment.
+    sealed: bool,
 }
 
 /// The capture pipeline.
@@ -402,6 +409,19 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Seal the current segment and save the newest `request.replay_ns` of
+    /// history into `request.dest_dir`.
+    ///
+    /// Sealing asks the encoder for a keyframe so the next segment can open
+    /// cleanly; packets still belonging to the closed GOP are dropped until
+    /// that keyframe arrives.
+    pub fn save_now(&mut self, request: &SaveRequest) -> Result<SavedClip, SaveError> {
+        self.seal_current(true).map_err(save_error)?;
+        let saver = &self.saver;
+        let ring = &self.ring;
+        saver(ring, self.newest_ns, request)
+    }
+
     /// Finish the retained run into one clip.
     ///
     /// The open segment is sealed first, so the clip includes the newest frame
@@ -413,7 +433,7 @@ impl Pipeline {
             return Err(SaveError::NothingBuffered);
         };
 
-        self.seal_current().map_err(save_error)?;
+        self.seal_current(true).map_err(save_error)?;
 
         let request = SaveRequest {
             replay_ns: self.newest_ns - start_ns,
@@ -540,14 +560,24 @@ impl Pipeline {
     /// Write one packet, sealing the segment first when it is time to rotate.
     fn write_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), PipelineError> {
         let pts = packet.pts();
-        let rotate = packet.is_key()
-            && matches!((self.session.as_ref(), pts), (Some(session), Some(pts))
-                if pts - session.start_ns >= self.cfg.segment_ns);
-
-        if rotate {
-            let start_ns = pts.expect("rotation requires a timestamp");
-            self.seal_current()?;
+        if self.session.as_ref().is_some_and(|session| session.sealed) {
+            if !packet.is_key() {
+                // This packet belongs to the GOP that was closed on save; drop
+                // it cleanly and wait for the forced keyframe to start anew.
+                return Ok(());
+            }
+            let start_ns = pts.unwrap_or(self.newest_ns);
             self.open_writer(start_ns)?;
+        } else {
+            let rotate = packet.is_key()
+                && matches!((self.session.as_ref(), pts), (Some(session), Some(pts))
+                    if pts - session.start_ns >= self.cfg.segment_ns);
+
+            if rotate {
+                let start_ns = pts.expect("rotation requires a timestamp");
+                self.seal_current(false)?;
+                self.open_writer(start_ns)?;
+            }
         }
 
         let session = self.session.as_mut().expect("a segment is open");
@@ -563,14 +593,21 @@ impl Pipeline {
     }
 
     /// Seal the current segment into the ring and delete what fell out of it.
-    fn seal_current(&mut self) -> Result<(), PipelineError> {
+    fn seal_current(&mut self, request_key: bool) -> Result<(), PipelineError> {
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
+        if session.sealed {
+            return Ok(());
+        }
 
         let writer = std::mem::replace(&mut session.writer, Box::new(ClosedSegment));
+        session.sealed = true;
         let keyframes_ns = writer.keyframes_ns().to_vec();
         let bytes = writer.finalize().map_err(PipelineError::Mux)?;
+        if request_key {
+            session.encoder.request_keyframe();
+        }
 
         let segment = Segment {
             index: self.next_index,
@@ -615,7 +652,7 @@ impl Pipeline {
 
     /// Finish the segment in the old colour space and start a new session.
     fn rebuild(&mut self, color: ColorInfo, frame: &Frame) -> Result<(), PipelineError> {
-        self.seal_current()?;
+        self.seal_current(true)?;
         self.session = None;
         self.open_session(color, frame)?;
         self.deliver(color, frame)
@@ -659,6 +696,7 @@ impl Pipeline {
             writer_path: path,
             color,
             start_ns: frame.pts_ns,
+            sealed: false,
         });
         if matches!(self.state, State::Idle) {
             self.state = if self.recording_start_ns.is_some() {
@@ -687,6 +725,7 @@ impl Pipeline {
         session.writer = writer;
         session.writer_path = path;
         session.start_ns = start_ns;
+        session.sealed = false;
         Ok(())
     }
 

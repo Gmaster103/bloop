@@ -321,8 +321,8 @@ impl Converter {
         unsafe { source.GetDesc(&mut desc) };
 
         if desc.Format != self.input.format()
-            || desc.Width != self.width
-            || desc.Height != self.height
+            || desc.Width < self.width
+            || desc.Height < self.height
         {
             return Err(PlatformError::WrongSourceFormat);
         }

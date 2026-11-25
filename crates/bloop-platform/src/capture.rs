@@ -16,7 +16,6 @@ use windows::Foundation::TimeSpan;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
-use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -103,7 +102,7 @@ impl CaptureSession {
 
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             device.rt_device(),
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            crate::source::pool_format(&display.color),
             pool_frames.max(2),
             size,
         )
@@ -121,13 +120,21 @@ impl CaptureSession {
         })
     }
 
+    /// Take the newest frame if one is ready right now, without waiting.
+    pub fn try_next_frame(&self) -> Result<Option<CapturedFrame>, PlatformError> {
+        match self.pool.TryGetNextFrame() {
+            Ok(frame) => self.describe(frame).map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// The next presented frame, waiting until the compositor produces one.
     pub fn next_frame(&self) -> Result<CapturedFrame, PlatformError> {
         loop {
-            match self.pool.TryGetNextFrame() {
-                Ok(frame) => return self.describe(frame),
-                Err(_) => thread::sleep(POLL_INTERVAL),
+            if let Some(frame) = self.try_next_frame()? {
+                return Ok(frame);
             }
+            thread::sleep(POLL_INTERVAL);
         }
     }
 
@@ -140,6 +147,11 @@ impl CaptureSession {
     fn describe(&self, frame: Direct3D11CaptureFrame) -> Result<CapturedFrame, PlatformError> {
         let time: TimeSpan = frame.SystemRelativeTime().map_err(capture_error)?;
         let pts_ns = time.Duration * NS_PER_TICK;
+        let (width, height) = crate::source::content_size(
+            (self.display.width, self.display.height),
+            frame.ContentSize().ok(),
+        )
+        .ok_or(PlatformError::ContentSize)?;
 
         let surface = frame.Surface().map_err(capture_error)?;
         let access: windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess =
@@ -150,8 +162,8 @@ impl CaptureSession {
 
         Ok(CapturedFrame {
             pts_ns,
-            width: self.display.width,
-            height: self.display.height,
+            width,
+            height,
             texture,
         })
     }

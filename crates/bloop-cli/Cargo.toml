@@ -1,0 +1,21 @@
+[package]
+name = "bloop-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "bloop"
+path = "src/main.rs"
+
+[dependencies]
+bloop-core = { path = "../bloop-core" }
+bloop-hotkeys = { path = "../bloop-hotkeys" }
+bloop-platform = { path = "../bloop-platform" }
+
+[dev-dependencies]
+bloop-core = { path = "../bloop-core" }
+bloop-platform = { path = "../bloop-platform" }

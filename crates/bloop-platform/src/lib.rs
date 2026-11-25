@@ -10,6 +10,7 @@ pub mod convert;
 pub mod device;
 pub mod display;
 pub mod hdr;
+pub mod source;
 pub mod surface;
 
 use std::error::Error as StdError;
@@ -20,6 +21,7 @@ pub use convert::{Converter, DxgiInput};
 pub use device::{share_texture, DeviceHandle, DeviceLease};
 pub use display::{color_of_display, list_displays, DisplayInfo};
 pub use hdr::HdrTransform;
+pub use source::CaptureSource;
 pub use surface::D3d11SurfacePool;
 
 /// Why the platform layer could not do what was asked.
@@ -37,6 +39,8 @@ pub enum PlatformError {
     ConversionUnavailable,
     /// A frame reached the converter in a layout it does not convert.
     WrongSourceFormat,
+    /// The frame's reported content size is empty or larger than the capture pool.
+    ContentSize,
     /// Windows returned an error we pass through unchanged.
     Win(windows::core::Error),
 }
@@ -59,6 +63,9 @@ impl fmt::Display for PlatformError {
             }
             PlatformError::WrongSourceFormat => {
                 formatter.write_str("a frame reached the converter in the wrong layout")
+            }
+            PlatformError::ContentSize => {
+                formatter.write_str("captured content size is invalid for the capture pool")
             }
             PlatformError::Win(error) => write!(formatter, "windows error: {error}"),
         }

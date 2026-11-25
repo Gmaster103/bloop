@@ -25,6 +25,7 @@ use crate::color::{ColorInfo, ColorMatrix, ColorPrimaries, ColorRange, TransferC
 const NS_TIME_BASE: Rational = Rational(1, 1_000_000_000);
 
 /// What the muxer needs besides the destination path.
+#[derive(Clone)]
 pub struct MuxConfig {
     /// Colour metadata to stamp on the stream and to check the encoder against.
     pub color: ColorInfo,
