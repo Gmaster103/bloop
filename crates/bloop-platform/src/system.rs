@@ -1,0 +1,167 @@
+//! Windows system helpers for startup registration, battery status, and disk space.
+
+use std::path::Path;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+};
+
+use crate::PlatformError;
+
+const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE_NAME: PCWSTR = w!("bloop");
+
+/// Power source reported by Windows (`GetSystemPowerStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerSource {
+    Ac,
+    Battery,
+    Unknown,
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: opened by `RegOpenKeyExW` and closed once on drop.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+/// Check whether Windows reports AC mains power or battery power.
+pub fn power_source() -> PowerSource {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `status` is a valid out-pointer.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) };
+    if ok.is_err() {
+        return PowerSource::Unknown;
+    }
+    match status.ACLineStatus {
+        0 => PowerSource::Battery,
+        1 => PowerSource::Ac,
+        _ => PowerSource::Unknown,
+    }
+}
+
+/// Query free bytes available to the caller on the volume holding `path`.
+pub fn free_disk_bytes(path: &Path) -> Result<u64, PlatformError> {
+    let mut probe = path;
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        probe = parent;
+    }
+
+    let mut wide: Vec<u16> = probe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .collect();
+    wide.push(0);
+
+    let mut free_available = 0u64;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `free_available` is valid.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_available),
+            None,
+            None,
+        )
+        .map_err(PlatformError::Win)?;
+    }
+    Ok(free_available)
+}
+
+/// Format the quoted command string written into `HKCU\...\Run`.
+pub fn format_run_command(exe_path: &Path) -> String {
+    format!("\"{}\"", exe_path.display())
+}
+
+/// Query whether `bloop` is currently registered under `HKCU\...\Run`.
+pub fn get_launch_at_login() -> Result<bool, PlatformError> {
+    let mut key = HKEY::default();
+    // SAFETY: static subkey literal, valid out-parameter.
+    let open = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_QUERY_VALUE, &mut key) };
+    if open == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    open.ok().map_err(PlatformError::Win)?;
+    let _guard = RegKeyGuard(key);
+
+    let mut size = 0u32;
+    // SAFETY: queries existence/size of `"bloop"` value without reading data.
+    let query = unsafe { RegQueryValueExW(key, RUN_VALUE_NAME, None, None, None, Some(&mut size)) };
+    if query == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    query.ok().map_err(PlatformError::Win)?;
+    Ok(size > 0)
+}
+
+/// Enable or disable `bloop` launch at Windows user login via `HKCU\...\Run`.
+pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> Result<(), PlatformError> {
+    let mut key = HKEY::default();
+    // SAFETY: static subkey literal, valid out-parameter.
+    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut key) }
+        .ok()
+        .map_err(PlatformError::Win)?;
+    let _guard = RegKeyGuard(key);
+
+    if enabled {
+        let cmd = format_run_command(exe_path);
+        let mut wide: Vec<u16> = cmd.encode_utf16().collect();
+        wide.push(0);
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `bytes` spans its exact allocation.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), std::mem::size_of_val(&wide[..]))
+        };
+        // SAFETY: `key` is opened with `KEY_SET_VALUE` and `bytes` holds valid `REG_SZ` data.
+        unsafe { RegSetValueExW(key, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes)) }
+            .ok()
+            .map_err(PlatformError::Win)?;
+    } else {
+        // SAFETY: `key` is opened with `KEY_SET_VALUE`.
+        let res = unsafe { RegDeleteValueW(key, RUN_VALUE_NAME) };
+        if res != ERROR_FILE_NOT_FOUND {
+            res.ok().map_err(PlatformError::Win)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn formats_quoted_run_command() {
+        assert_eq!(
+            format_run_command(&PathBuf::from(r"C:\Program Files\bloop\bloop-app.exe")),
+            r#""C:\Program Files\bloop\bloop-app.exe""#
+        );
+    }
+
+    #[test]
+    fn reports_non_zero_free_space_for_temp_dir_and_reads_power_source() {
+        let free = free_disk_bytes(&std::env::temp_dir().join("nonexistent-subdir-check"))
+            .expect("free disk bytes query succeeds");
+        assert!(free > 0);
+        let _power = power_source();
+    }
+}

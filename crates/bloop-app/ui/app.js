@@ -24,6 +24,10 @@ const state = {
   trimEndS: 0,
   lastFitEstimate: null,
   previewBoundStop: false,
+  settingsSnapshot: null,
+  draftSettings: null,
+  editingProfileId: null,
+  recordingInputId: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -605,19 +609,39 @@ function renderStemSliders(titles) {
 
 function updateOutputPathDefault(clip) {
   if (state.outputEditedManually) return;
-  el("export-output-path").value = defaultExportPathFor(clip.path, state.preset);
+  const s = state.settingsSnapshot?.settings;
+  const destMap = s?.exports?.destinations;
+  const dirOverride =
+    state.preset === "discord"
+      ? destMap?.discord_dir
+      : state.preset === "youtube"
+        ? destMap?.youtube_dir
+        : state.preset === "tiktok"
+          ? destMap?.tiktok_dir
+          : destMap?.custom_dir;
+  const basePath = defaultExportPathFor(clip.path, state.preset);
+  if (dirOverride && String(dirOverride).trim()) {
+    const cleanDir = String(dirOverride).replace(/[\\/]+$/, "");
+    const normalized = basePath.replace(/\//g, "\\");
+    const file = normalized.slice(normalized.lastIndexOf("\\") + 1);
+    el("export-output-path").value = `${cleanDir}\\${file}`;
+  } else {
+    el("export-output-path").value = basePath;
+  }
 }
 
 function updatePresetVisibility(clip) {
   const captions = {
     discord: "Discord · up to 1080p · SDR BT.709 · sized strictly within your upload limit.",
     youtube: "YouTube · source resolution · preserves HEVC HDR when valid, or exports high-quality SDR.",
+    tiktok: "TikTok · 1080×1920 vertical · SDR BT.709 · centre-crop keeps resolution, blurred bars keep edges.",
     custom: "Custom · choose target resolution, bitrate, and HDR passthrough.",
   };
   el("preset-caption").textContent = captions[state.preset];
 
   el("panel-discord").classList.toggle("hidden", state.preset !== "discord");
   el("panel-youtube").classList.toggle("hidden", state.preset !== "youtube");
+  el("panel-tiktok").classList.toggle("hidden", state.preset !== "tiktok");
   el("panel-custom").classList.toggle("hidden", state.preset !== "custom");
 
   const isHdr = clip ? clip.is_hdr : false;
@@ -829,7 +853,7 @@ function setupTooltips() {
       }
       bubble.style.left = `${Math.round(left)}px`;
       bubble.style.top = `${Math.round(top)}px`;
-    }, 350);
+    }, 400);
   };
 
   document.addEventListener("mouseover", (e) => {
@@ -1124,6 +1148,7 @@ function bindEvents() {
           : state.preset === "custom"
             ? el("custom-hdr-passthrough").checked
             : false,
+      tiktok_reframe: state.preset === "tiktok" ? el("tiktok-reframe").value : null,
       max_height:
         state.preset === "custom" && el("custom-height").value
           ? Number(el("custom-height").value)
@@ -1156,12 +1181,19 @@ function bindEvents() {
         const status = await invoke("capture_stop");
         applyCaptureStatus(status);
       } else {
+        const s = state.settingsSnapshot?.settings;
+        const prof = s?.profiles?.find((p) => p.id === s.active_profile_id) || s?.profiles?.[0];
         const config = {
           display_id: Number(el("transport-display").value) || 0,
           replay_s: Number(el("transport-replay-s").value) || 45,
-          cap_fps: null,
+          cap_fps: prof?.cap_fps ?? null,
           audio_system: el("transport-audio-system").checked,
           audio_mic: el("transport-audio-mic").checked,
+          keyframe_interval_s: prof?.keyframe_interval_s ?? 1,
+          bitrate_mbps: prof?.bitrate_mbps ?? 40,
+          free_space_floor_gib: s?.storage?.free_space_floor_gib ?? 0,
+          pause_on_battery: s?.startup?.pause_on_battery ?? false,
+          health_warnings: prof?.health_warnings ?? true,
         };
         const status = await invoke("capture_start", { config });
         applyCaptureStatus(status);
@@ -1256,6 +1288,564 @@ function bindEvents() {
       showToast("Delete failed", String(err), { error: true });
     }
   });
+
+  bindSettingsEvents();
+}
+
+function applySettingsSnapshot(snapshot) {
+  state.settingsSnapshot = snapshot;
+  const s = snapshot.settings;
+  state.allowWhileBuffering = !!s.exports.allow_while_buffering;
+  el("chk-allow-while-buffering").checked = state.allowWhileBuffering;
+
+  // Populate topbar profile selector.
+  const profSelect = el("profile-select");
+  profSelect.innerHTML = "";
+  for (const p of s.profiles) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.name;
+    profSelect.appendChild(opt);
+  }
+  profSelect.value = s.active_profile_id;
+
+  const active = s.profiles.find((p) => p.id === s.active_profile_id) || s.profiles[0];
+  if (active) {
+    if (!state.captureStatus || state.captureStatus.state === "idle") {
+      if (state.displays.some((d) => d.id === active.display_id)) {
+        el("transport-display").value = String(active.display_id);
+      }
+      const replaySelect = el("transport-replay-s");
+      if (!Array.from(replaySelect.options).some((o) => Number(o.value) === active.replay_length_s)) {
+        const opt = document.createElement("option");
+        opt.value = String(active.replay_length_s);
+        opt.textContent = `${active.replay_length_s}s replay`;
+        replaySelect.appendChild(opt);
+      }
+      replaySelect.value = String(active.replay_length_s);
+      el("transport-audio-system").checked = active.audio_system;
+      el("transport-audio-mic").checked = active.audio_mic;
+      updateTransportColorPill();
+    }
+  }
+
+  // Sync hotkey labels on bottom transport buttons.
+  el("btn-save-clip").textContent = `Save Clip (${s.hotkeys.save_clip || "—"})`;
+  el("btn-toggle-rec").textContent =
+    state.captureStatus?.state === "recording"
+      ? `Finish Rec (${s.hotkeys.toggle_recording || "—"})`
+      : `Record (${s.hotkeys.toggle_recording || "—"})`;
+  el("btn-screenshot-full").textContent = `Screenshot (${s.hotkeys.screenshot_full || "—"})`;
+  el("btn-screenshot-region").textContent = `Region (${s.hotkeys.screenshot_region || "—"})`;
+
+  // Sync export defaults.
+  if (typeof s.exports.default_discord_plan === "string") {
+    el("discord-plan").value = s.exports.default_discord_plan;
+  }
+  el("tiktok-reframe").value = s.exports.tiktok_reframe || "centre_crop";
+  el("tonemap-curve").value = s.exports.default_tonemap_curve || "hable";
+}
+
+function replayLatencyNote(seconds) {
+  if (seconds <= 120) {
+    return `Saves ~${seconds}s clips in under 1s via boundary remux + NTFS hardlinks.`;
+  }
+  const est = Math.max(1, Math.round(seconds / 150));
+  return `Saves ~${seconds}s clips in ~${est}–${est + 2}s (bounded by boundary segment remux).`;
+}
+
+function openSettingsModal() {
+  if (!state.settingsSnapshot) return;
+  state.draftSettings = JSON.parse(JSON.stringify(state.settingsSnapshot.settings));
+  state.editingProfileId = state.draftSettings.active_profile_id;
+  populateSettingsModal();
+  el("settings-modal").classList.remove("hidden");
+}
+
+function closeSettingsModal() {
+  stopHotkeyRecording();
+  el("settings-modal").classList.add("hidden");
+  state.draftSettings = null;
+}
+
+function populateSettingsModal() {
+  const d = state.draftSettings;
+  if (!d) return;
+
+  // Profile selector inside Settings.
+  const sel = el("set-profile-select");
+  sel.innerHTML = "";
+  for (const p of d.profiles) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.name;
+    sel.appendChild(opt);
+  }
+  sel.value = state.editingProfileId;
+  el("btn-prof-del").disabled = d.profiles.length <= 1;
+
+  // Displays dropdown inside Settings.
+  const dispSel = el("prof-display");
+  dispSel.innerHTML = "";
+  for (const disp of state.displays) {
+    const opt = document.createElement("option");
+    opt.value = String(disp.id);
+    opt.textContent = disp.label;
+    dispSel.appendChild(opt);
+  }
+  loadEditingProfileFields();
+
+  // Storage
+  el("set-clip-folder").value = d.storage.clip_folder || "";
+  el("set-shot-folder").value = d.storage.screenshot_folder || "";
+  el("set-proxy-days").value =
+    d.storage.proxy_retention_days === null || d.storage.proxy_retention_days === undefined
+      ? ""
+      : String(d.storage.proxy_retention_days);
+  el("set-free-floor-gib").value = String(d.storage.free_space_floor_gib ?? 10);
+  el("set-free-disk-readout").textContent = `Free space on library volume: ${formatBytes(
+    state.settingsSnapshot.free_disk_bytes || 0
+  )}`;
+
+  // Exports
+  el("set-auto-discord").checked = !!d.exports.auto_discord_on_save;
+  el("set-allow-buffering").checked = !!d.exports.allow_while_buffering;
+  if (typeof d.exports.default_discord_plan === "string") {
+    el("set-discord-plan").value = d.exports.default_discord_plan;
+  }
+  el("set-tiktok-reframe").value = d.exports.tiktok_reframe || "centre_crop";
+  el("set-tonemap-curve").value = d.exports.default_tonemap_curve || "hable";
+  const mib = 1024 * 1024;
+  el("set-cap-free").value = String(Math.round((d.exports.upload_caps.free_bytes || 10 * mib) / mib));
+  el("set-cap-nitro-basic").value = String(
+    Math.round((d.exports.upload_caps.nitro_basic_bytes || 50 * mib) / mib)
+  );
+  el("set-cap-nitro").value = String(
+    Math.round((d.exports.upload_caps.nitro_bytes || 500 * mib) / mib)
+  );
+  el("set-dest-discord").value = d.exports.destinations.discord_dir || "";
+  el("set-dontask-discord").checked = !!d.exports.destinations.discord_dont_ask;
+  el("set-dest-youtube").value = d.exports.destinations.youtube_dir || "";
+  el("set-dontask-youtube").checked = !!d.exports.destinations.youtube_dont_ask;
+  el("set-dest-tiktok").value = d.exports.destinations.tiktok_dir || "";
+  el("set-dontask-tiktok").checked = !!d.exports.destinations.tiktok_dont_ask;
+  el("set-dest-custom").value = d.exports.destinations.custom_dir || "";
+  el("set-dontask-custom").checked = !!d.exports.destinations.custom_dont_ask;
+
+  // Hotkeys
+  el("hk-save-clip").value = d.hotkeys.save_clip || "";
+  el("hk-toggle-rec").value = d.hotkeys.toggle_recording || "";
+  el("hk-shot-full").value = d.hotkeys.screenshot_full || "";
+  el("hk-shot-region").value = d.hotkeys.screenshot_region || "";
+  el("hk-open-lib").value = d.hotkeys.open_library || "";
+  refreshHotkeyConflictBanner();
+
+  // Startup
+  el("set-launch-login").checked = !!d.startup.launch_at_login;
+  el("set-start-buffer").checked = !!d.startup.start_buffering_on_launch;
+  el("set-start-minimized").checked = !!d.startup.start_minimized_to_tray;
+  el("set-pause-battery").checked = !!d.startup.pause_on_battery;
+  const pwr = state.settingsSnapshot.power_source || "unknown";
+  const pwrPill = el("set-power-pill");
+  pwrPill.className = `state-pill ${pwr === "battery" ? "is-failed" : pwr === "ac" ? "is-buffering" : "is-idle"}`;
+  pwrPill.textContent = pwr === "ac" ? "AC Mains" : pwr === "battery" ? "Battery" : "Unknown";
+}
+
+function loadEditingProfileFields() {
+  const d = state.draftSettings;
+  if (!d) return;
+  const p = d.profiles.find((item) => item.id === state.editingProfileId) || d.profiles[0];
+  if (!p) return;
+  el("prof-name").value = p.name;
+  el("prof-display").value = String(p.display_id);
+  el("prof-replay-s").value = String(p.replay_length_s);
+  el("prof-replay-val").textContent = `${p.replay_length_s}s`;
+  el("prof-replay-caption").textContent = replayLatencyNote(p.replay_length_s);
+  el("prof-keyframe-s").value = String(p.keyframe_interval_s);
+  el("prof-bitrate-mbps").value = String(p.bitrate_mbps);
+  el("prof-cap-fps").value = p.cap_fps ? String(p.cap_fps) : "";
+  el("prof-codec").value = p.codec_preference || "auto";
+  el("prof-audio-system").checked = !!p.audio_system;
+  el("prof-audio-mic").checked = !!p.audio_mic;
+  el("prof-system-gain").value = String(Math.round((p.system_gain ?? 1) * 100));
+  el("prof-mic-gain").value = String(Math.round((p.mic_gain ?? 1) * 100));
+  el("prof-health-warnings").checked = !!p.health_warnings;
+}
+
+function commitEditingProfileFields() {
+  const d = state.draftSettings;
+  if (!d) return;
+  const p = d.profiles.find((item) => item.id === state.editingProfileId);
+  if (!p) return;
+  p.name = el("prof-name").value.trim() || p.name;
+  p.display_id = Number(el("prof-display").value) || 0;
+  p.replay_length_s = Number(el("prof-replay-s").value) || 45;
+  p.keyframe_interval_s = Number(el("prof-keyframe-s").value) || 1;
+  p.bitrate_mbps = Number(el("prof-bitrate-mbps").value) || 40;
+  p.cap_fps = el("prof-cap-fps").value ? Number(el("prof-cap-fps").value) : null;
+  p.codec_preference = el("prof-codec").value || "auto";
+  p.audio_system = el("prof-audio-system").checked;
+  p.audio_mic = el("prof-audio-mic").checked;
+  p.system_gain = Math.max(0, Math.min(200, Number(el("prof-system-gain").value) || 100)) / 100;
+  p.mic_gain = Math.max(0, Math.min(200, Number(el("prof-mic-gain").value) || 100)) / 100;
+  p.health_warnings = el("prof-health-warnings").checked;
+}
+
+function collectDraftSettingsFromDom() {
+  commitEditingProfileFields();
+  const d = state.draftSettings;
+  const mib = 1024 * 1024;
+  d.storage.clip_folder = el("set-clip-folder").value.trim() || d.storage.clip_folder;
+  const shotDir = el("set-shot-folder").value.trim();
+  d.storage.screenshot_folder = shotDir ? shotDir : null;
+  const daysRaw = el("set-proxy-days").value.trim();
+  d.storage.proxy_retention_days = daysRaw === "" ? null : Math.max(0, Number(daysRaw) || 0);
+  d.storage.free_space_floor_gib = Math.max(0, Number(el("set-free-floor-gib").value) || 0);
+
+  d.exports.auto_discord_on_save = el("set-auto-discord").checked;
+  d.exports.allow_while_buffering = el("set-allow-buffering").checked;
+  d.exports.default_discord_plan = el("set-discord-plan").value;
+  d.exports.tiktok_reframe = el("set-tiktok-reframe").value;
+  d.exports.default_tonemap_curve = el("set-tonemap-curve").value;
+  d.exports.upload_caps.free_bytes = Math.max(1, Number(el("set-cap-free").value) || 10) * mib;
+  d.exports.upload_caps.nitro_basic_bytes =
+    Math.max(1, Number(el("set-cap-nitro-basic").value) || 50) * mib;
+  d.exports.upload_caps.nitro_bytes = Math.max(1, Number(el("set-cap-nitro").value) || 500) * mib;
+
+  const optDir = (id) => {
+    const v = el(id).value.trim();
+    return v ? v : null;
+  };
+  d.exports.destinations = {
+    discord_dir: optDir("set-dest-discord"),
+    discord_dont_ask: el("set-dontask-discord").checked,
+    youtube_dir: optDir("set-dest-youtube"),
+    youtube_dont_ask: el("set-dontask-youtube").checked,
+    tiktok_dir: optDir("set-dest-tiktok"),
+    tiktok_dont_ask: el("set-dontask-tiktok").checked,
+    custom_dir: optDir("set-dest-custom"),
+    custom_dont_ask: el("set-dontask-custom").checked,
+  };
+
+  d.hotkeys = {
+    save_clip: el("hk-save-clip").value.trim(),
+    toggle_recording: el("hk-toggle-rec").value.trim(),
+    screenshot_full: el("hk-shot-full").value.trim(),
+    screenshot_region: el("hk-shot-region").value.trim(),
+    open_library: el("hk-open-lib").value.trim(),
+  };
+
+  d.startup = {
+    launch_at_login: el("set-launch-login").checked,
+    start_buffering_on_launch: el("set-start-buffer").checked,
+    start_minimized_to_tray: el("set-start-minimized").checked,
+    pause_on_battery: el("set-pause-battery").checked,
+  };
+  return d;
+}
+
+function normalizeClientBind(raw) {
+  const parts = raw
+    .split("+")
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  const mods = ["ctrl", "shift", "alt", "win"].filter((m) => parts.includes(m));
+  const rest = parts.filter((p) => !["ctrl", "control", "shift", "alt", "win", "windows", "super", "meta"].includes(p));
+  return [...mods, ...rest].join("+");
+}
+
+function refreshHotkeyConflictBanner() {
+  const inputs = [
+    ["Save Clip", el("hk-save-clip").value],
+    ["Toggle Recording", el("hk-toggle-rec").value],
+    ["Screenshot Full", el("hk-shot-full").value],
+    ["Screenshot Region", el("hk-shot-region").value],
+    ["Open Library", el("hk-open-lib").value],
+  ];
+  const seen = new Map();
+  for (const [label, val] of inputs) {
+    const norm = normalizeClientBind(val);
+    if (!norm) continue;
+    if (!seen.has(norm)) seen.set(norm, []);
+    seen.get(norm).push(label);
+  }
+  const conflicts = Array.from(seen.entries()).filter(([, labels]) => labels.length >= 2);
+  const banner = el("hk-conflict-banner");
+  if (conflicts.length === 0) {
+    banner.classList.add("hidden");
+    banner.textContent = "";
+  } else {
+    banner.classList.remove("hidden");
+    banner.textContent = conflicts
+      .map(([bind, labels]) => `Conflict on "${bind}": ${labels.join(" & ")}`)
+      .join(" · ");
+  }
+}
+
+function stopHotkeyRecording() {
+  if (!state.recordingInputId) return;
+  document.querySelectorAll(".hk-record-btn").forEach((b) => {
+    b.classList.remove("is-recording");
+    b.textContent = "Record";
+  });
+  state.recordingInputId = null;
+}
+
+function eventToBindString(e, mouseBtn = null) {
+  const parts = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.altKey) parts.push("Alt");
+  if (e.metaKey) parts.push("Win");
+
+  if (mouseBtn !== null) {
+    const map = { 1: "Mouse3", 3: "Mouse4", 4: "Mouse5" };
+    if (!map[mouseBtn]) return null;
+    parts.push(map[mouseBtn]);
+    return parts.join("+");
+  }
+
+  const key = e.key;
+  if (["Control", "Shift", "Alt", "Meta"].includes(key)) return null;
+  if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) {
+    parts.push(key.toUpperCase());
+  } else if (key === " ") {
+    parts.push("Space");
+  } else if (key === "PrintScreen") {
+    parts.push("PrintScreen");
+  } else if (key.startsWith("Arrow")) {
+    parts.push(key.slice(5));
+  } else if (key.length === 1) {
+    parts.push(key.toUpperCase());
+  } else {
+    parts.push(key);
+  }
+  return parts.join("+");
+}
+
+function bindSettingsEvents() {
+  el("profile-select").addEventListener("change", async (e) => {
+    try {
+      const snap = await invoke("set_active_profile", { profileId: e.target.value });
+      applySettingsSnapshot(snap);
+      showToast("Profile switched", snap.settings.profiles.find((p) => p.id === snap.settings.active_profile_id)?.name || "");
+    } catch (err) {
+      showToast("Profile switch failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-settings-toggle").addEventListener("click", openSettingsModal);
+  el("btn-settings-close").addEventListener("click", closeSettingsModal);
+  el("btn-settings-cancel").addEventListener("click", closeSettingsModal);
+
+  document.querySelectorAll(".settings-nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.settingsTab;
+      document.querySelectorAll(".settings-nav-btn").forEach((b) => b.classList.toggle("is-active", b === btn));
+      document.querySelectorAll(".settings-pane").forEach((pane) => {
+        pane.classList.toggle("hidden", pane.id !== `settings-tab-${tab}`);
+      });
+    });
+  });
+
+  el("set-profile-select").addEventListener("change", (e) => {
+    commitEditingProfileFields();
+    state.editingProfileId = e.target.value;
+    loadEditingProfileFields();
+  });
+
+  el("prof-replay-s").addEventListener("input", (e) => {
+    const secs = Number(e.target.value) || 45;
+    el("prof-replay-val").textContent = `${secs}s`;
+    el("prof-replay-caption").textContent = replayLatencyNote(secs);
+  });
+
+  el("btn-prof-new").addEventListener("click", () => {
+    commitEditingProfileFields();
+    const d = state.draftSettings;
+    const id = `profile-${Date.now()}`;
+    d.profiles.push({
+      ...JSON.parse(JSON.stringify(d.profiles[0])),
+      id,
+      name: `Profile ${d.profiles.length + 1}`,
+    });
+    state.editingProfileId = id;
+    populateSettingsModal();
+  });
+
+  el("btn-prof-dup").addEventListener("click", () => {
+    commitEditingProfileFields();
+    const d = state.draftSettings;
+    const src = d.profiles.find((p) => p.id === state.editingProfileId) || d.profiles[0];
+    const id = `profile-${Date.now()}`;
+    d.profiles.push({
+      ...JSON.parse(JSON.stringify(src)),
+      id,
+      name: `${src.name} Copy`,
+    });
+    state.editingProfileId = id;
+    populateSettingsModal();
+  });
+
+  el("btn-prof-del").addEventListener("click", () => {
+    const d = state.draftSettings;
+    if (!d || d.profiles.length <= 1) return;
+    d.profiles = d.profiles.filter((p) => p.id !== state.editingProfileId);
+    if (d.active_profile_id === state.editingProfileId) {
+      d.active_profile_id = d.profiles[0].id;
+    }
+    state.editingProfileId = d.profiles[0].id;
+    populateSettingsModal();
+  });
+
+  el("btn-browse-clip-folder").addEventListener("click", async () => {
+    const picked = await invoke("pick_folder", {
+      defaultDir: el("set-clip-folder").value.trim() || null,
+      title: "Choose Clips & Buffer Folder",
+    });
+    if (picked) el("set-clip-folder").value = picked;
+  });
+
+  el("btn-browse-shot-folder").addEventListener("click", async () => {
+    const picked = await invoke("pick_folder", {
+      defaultDir: el("set-shot-folder").value.trim() || null,
+      title: "Choose Screenshot Folder",
+    });
+    if (picked) el("set-shot-folder").value = picked;
+  });
+
+  document.querySelectorAll("[data-browse-dest]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const targetId = btn.dataset.browseDest;
+      const picked = await invoke("pick_folder", {
+        defaultDir: el(targetId).value.trim() || null,
+        title: "Choose Preset Export Folder",
+      });
+      if (picked) el(targetId).value = picked;
+    });
+  });
+
+  el("btn-prune-proxies").addEventListener("click", async () => {
+    const rawDays = el("set-proxy-days").value.trim();
+    const days = rawDays === "" ? 0 : Math.max(0, Number(rawDays) || 0);
+    try {
+      const count = await invoke("prune_proxies_now", { days });
+      showToast("Proxies pruned", `Removed ${count} cached 720p preview file(s).`);
+    } catch (err) {
+      showToast("Prune failed", String(err), { error: true });
+    }
+  });
+
+  ["hk-save-clip", "hk-toggle-rec", "hk-shot-full", "hk-shot-region", "hk-open-lib"].forEach((id) => {
+    el(id).addEventListener("input", refreshHotkeyConflictBanner);
+  });
+
+  document.querySelectorAll(".hk-record-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.hkRecord;
+      if (state.recordingInputId === targetId) {
+        stopHotkeyRecording();
+        return;
+      }
+      stopHotkeyRecording();
+      state.recordingInputId = targetId;
+      btn.classList.add("is-recording");
+      btn.textContent = "Press key / mouse…";
+    });
+  });
+
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (!state.recordingInputId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        stopHotkeyRecording();
+        return;
+      }
+      const bind = eventToBindString(e, null);
+      if (bind) {
+        el(state.recordingInputId).value = bind;
+        stopHotkeyRecording();
+        refreshHotkeyConflictBanner();
+      }
+    },
+    true
+  );
+
+  window.addEventListener(
+    "mousedown",
+    (e) => {
+      if (!state.recordingInputId) return;
+      if (e.button >= 2) {
+        e.preventDefault();
+        e.stopPropagation();
+        const bind = eventToBindString(e, e.button);
+        if (bind) {
+          el(state.recordingInputId).value = bind;
+          stopHotkeyRecording();
+          refreshHotkeyConflictBanner();
+        }
+      }
+    },
+    true
+  );
+
+  el("btn-hk-export").addEventListener("click", async () => {
+    try {
+      const savedPath = await invoke("export_hotkeys_file");
+      if (savedPath) showToast("Hotkeys exported", savedPath);
+    } catch (err) {
+      showToast("Export hotkeys failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-hk-import").addEventListener("click", async () => {
+    try {
+      const snap = await invoke("import_hotkeys_file");
+      if (snap) {
+        applySettingsSnapshot(snap);
+        if (state.draftSettings) {
+          state.draftSettings.hotkeys = JSON.parse(JSON.stringify(snap.settings.hotkeys));
+          populateSettingsModal();
+        }
+        showToast("Hotkeys imported", "Bindings applied globally.");
+      }
+    } catch (err) {
+      showToast("Import hotkeys failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-hk-reset").addEventListener("click", () => {
+    el("hk-save-clip").value = "F13";
+    el("hk-toggle-rec").value = "F14";
+    el("hk-shot-full").value = "F15";
+    el("hk-shot-region").value = "F16";
+    el("hk-open-lib").value = "Ctrl+Shift+B";
+    refreshHotkeyConflictBanner();
+  });
+
+  el("btn-settings-save").addEventListener("click", async () => {
+    try {
+      const updated = collectDraftSettingsFromDom();
+      const snap = await invoke("save_settings", { settings: updated });
+      applySettingsSnapshot(snap);
+      await refreshAppInfo();
+      closeSettingsModal();
+      if (snap.conflicts && snap.conflicts.length > 0) {
+        showToast(
+          "Settings saved (hotkey conflict)",
+          snap.conflicts.map((c) => `${c.bind}: ${c.actions.join(", ")}`).join(" · "),
+          { error: true }
+        );
+      } else {
+        showToast("Settings saved", "Profile, hotkeys, and preferences updated.");
+      }
+    } catch (err) {
+      showToast("Cannot save settings", String(err), { error: true });
+    }
+  });
 }
 
 async function init() {
@@ -1329,10 +1919,24 @@ async function init() {
   await listen("screenshot-failed", (event) => {
     showToast("Screenshot failed", event.payload.error || "Capture failed", { error: true });
   });
+  await listen("settings-updated", (event) => {
+    applySettingsSnapshot(event.payload);
+  });
+  await listen("open-settings", () => {
+    openSettingsModal();
+  });
+  await listen("auto-discord-skipped", (event) => {
+    const p = event.payload;
+    showToast("Auto-Discord skipped", `${p.clip_title}: ${p.reason}`);
+  });
 
   await Promise.all([refreshAppInfo(), refreshDisplays(), refreshJobs()]);
-  const status = await invoke("get_capture_status");
+  const [status, settingsSnap] = await Promise.all([
+    invoke("get_capture_status"),
+    invoke("get_settings"),
+  ]);
   applyCaptureStatus(status);
+  applySettingsSnapshot(settingsSnap);
   await refreshLibrary();
 }
 

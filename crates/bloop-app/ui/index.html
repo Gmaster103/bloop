@@ -69,6 +69,12 @@
         </div>
 
         <div class="topbar-actions">
+          <select
+            id="profile-select"
+            class="compact-select"
+            aria-label="Capture profile"
+            data-tooltip="Switch active capture profile (display, replay length, bitrate, and audio mix)."
+          ></select>
           <div
             class="folder-pill"
             id="library-root-pill"
@@ -99,6 +105,13 @@
             data-tooltip="View background poster, 720p proxy, and MP4 export jobs."
           >
             Queue <span class="badge-pill" id="queue-badge">0</span>
+          </button>
+          <button
+            id="btn-settings-toggle"
+            class="btn btn-secondary"
+            data-tooltip="Configure capture profiles, storage floors, export presets, hotkeys, and Windows startup."
+          >
+            Settings
           </button>
         </div>
       </header>
@@ -314,6 +327,15 @@
               </button>
               <button
                 class="preset-tab"
+                data-preset="tiktok"
+                role="tab"
+                aria-selected="false"
+                data-tooltip="Vertical 1080×1920 SDR BT.709 MP4 for short-form platforms."
+              >
+                TikTok
+              </button>
+              <button
+                class="preset-tab"
                 data-preset="custom"
                 role="tab"
                 aria-selected="false"
@@ -395,6 +417,24 @@
               <p class="setting-caption">
                 Keeps native HDR PQ/BT.2020 frames bit-identical when source is HEVC HDR; audio stems
                 still mix down to AAC.
+              </p>
+            </div>
+
+            <!-- TikTok Options -->
+            <div id="panel-tiktok" class="preset-options hidden">
+              <div class="field-row">
+                <label for="tiktok-reframe">9:16 Reframe Policy</label>
+                <select
+                  id="tiktok-reframe"
+                  data-tooltip="Centre-crop fills 1080×1920 without bars; blurred bars preserve horizontal gameplay edges."
+                >
+                  <option value="centre_crop">Centre-crop (default)</option>
+                  <option value="blurred_bars">Blurred bars</option>
+                </select>
+              </div>
+              <p class="setting-caption">
+                Centre-crop fills the vertical frame cleanly; blurred bars keep the full width inside
+                a soft background.
               </p>
             </div>
 
@@ -703,6 +743,316 @@
           </button>
         </div>
       </footer>
+
+      <div id="settings-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Settings">
+        <div class="settings-dialog">
+          <div class="settings-header">
+            <div>
+              <h2>Settings &amp; Profiles</h2>
+              <p class="setting-caption">Every setting states what changes in your captures and exports.</p>
+            </div>
+            <button id="btn-settings-close" class="btn-icon" aria-label="Close settings">✕</button>
+          </div>
+
+          <div class="settings-shell">
+            <nav class="settings-nav" aria-label="Settings sections">
+              <button class="settings-nav-btn is-active" data-settings-tab="profiles">Profiles &amp; Capture</button>
+              <button class="settings-nav-btn" data-settings-tab="storage">Storage</button>
+              <button class="settings-nav-btn" data-settings-tab="exports">Exports</button>
+              <button class="settings-nav-btn" data-settings-tab="hotkeys">Hotkeys</button>
+              <button class="settings-nav-btn" data-settings-tab="startup">Startup &amp; Power</button>
+            </nav>
+
+            <div class="settings-body">
+              <!-- Profiles & Capture -->
+              <section id="settings-tab-profiles" class="settings-pane">
+                <div class="settings-profile-bar">
+                  <select id="set-profile-select" aria-label="Edit profile" data-tooltip="Choose which capture profile to inspect or modify."></select>
+                  <button id="btn-prof-new" type="button" class="btn btn-secondary btn-xs" data-tooltip="Create a new empty capture profile.">New</button>
+                  <button id="btn-prof-dup" type="button" class="btn btn-secondary btn-xs" data-tooltip="Duplicate the selected capture profile.">Duplicate</button>
+                  <button id="btn-prof-del" type="button" class="btn btn-danger-ghost btn-xs" data-tooltip="Delete the selected profile (at least one profile must remain).">Delete</button>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="prof-name">Profile Name</label>
+                    <input id="prof-name" type="text" data-tooltip="Friendly name shown in the topbar and system tray." />
+                  </div>
+                  <div class="field-col">
+                    <label for="prof-display">Capture Display</label>
+                    <select id="prof-display" data-tooltip="Monitor captured by this profile; colour space comes from DXGI."></select>
+                  </div>
+                </div>
+
+                <div class="field-col">
+                  <div class="field-row">
+                    <label for="prof-replay-s">Replay Length</label>
+                    <span id="prof-replay-val" class="trim-readout">45s</span>
+                  </div>
+                  <input id="prof-replay-s" type="range" min="15" max="600" step="5" value="45" data-tooltip="Sets both ring-buffer capacity and saved clip length." />
+                  <p id="prof-replay-caption" class="setting-caption">Saves ~45s clips in under 1s via boundary remux + NTFS hardlinks.</p>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="prof-keyframe-s">Keyframe Interval (s)</label>
+                    <input id="prof-keyframe-s" type="number" min="1" max="5" step="1" value="1" data-tooltip="Shorter keyframe intervals make Fast trims land closer to where you click." />
+                  </div>
+                  <div class="field-col">
+                    <label for="prof-bitrate-mbps">Bitrate Ceiling (Mbps)</label>
+                    <input id="prof-bitrate-mbps" type="number" min="10" max="120" step="5" value="40" data-tooltip="Maximum MKV master bitrate ceiling for motion detail." />
+                  </div>
+                </div>
+                <p class="setting-caption">Shorter keyframe interval: Fast trims land closer to where you click, files get slightly larger.</p>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="prof-cap-fps">Frame-Rate Cap</label>
+                    <select id="prof-cap-fps" data-tooltip="Drops frames above this cap cleanly instead of duplicating frames.">
+                      <option value="">Uncapped</option>
+                      <option value="60">60 fps</option>
+                      <option value="120">120 fps</option>
+                      <option value="144">144 fps</option>
+                    </select>
+                  </div>
+                  <div class="field-col">
+                    <label for="prof-codec">Codec Preference</label>
+                    <select id="prof-codec" data-tooltip="Hardware encoder preference order for HDR/SDR masters.">
+                      <option value="auto">Auto (HEVC HDR → AV1 → H.264)</option>
+                      <option value="hevc">HEVC Main10</option>
+                      <option value="av1">AV1 10-bit</option>
+                      <option value="h264">H.264 SDR fallback</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field-grid-2">
+                  <label class="checkbox-row" data-tooltip="Capture desktop render loopback audio stem.">
+                    <input type="checkbox" id="prof-audio-system" checked />
+                    <span>Capture System Audio</span>
+                  </label>
+                  <label class="checkbox-row" data-tooltip="Capture default microphone stem.">
+                    <input type="checkbox" id="prof-audio-mic" />
+                    <span>Capture Microphone</span>
+                  </label>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="prof-system-gain">Default System Gain (%)</label>
+                    <input id="prof-system-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default System stem gain applied by Auto-Discord exports." />
+                  </div>
+                  <div class="field-col">
+                    <label for="prof-mic-gain">Default Mic Gain (%)</label>
+                    <input id="prof-mic-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default Mic stem gain applied by Auto-Discord exports." />
+                  </div>
+                </div>
+
+                <label class="checkbox-row" data-tooltip="Show ambient warnings if capture frames go black or freeze for over 15s.">
+                  <input type="checkbox" id="prof-health-warnings" checked />
+                  <span>Show capture-health warnings (black / frozen detection)</span>
+                </label>
+              </section>
+
+              <!-- Storage -->
+              <section id="settings-tab-storage" class="settings-pane hidden">
+                <div class="field-col">
+                  <label for="set-clip-folder">Clips &amp; Buffer Folder</label>
+                  <div class="path-picker-row">
+                    <input id="set-clip-folder" type="text" spellcheck="false" data-tooltip="Root folder holding clips/, buffer/, library.db, and .cache/." />
+                    <button id="btn-browse-clip-folder" type="button" class="btn btn-secondary">Browse…</button>
+                  </div>
+                </div>
+
+                <div class="field-col">
+                  <label for="set-shot-folder">Screenshot Folder (optional override)</label>
+                  <div class="path-picker-row">
+                    <input id="set-shot-folder" type="text" placeholder="Default: <Clips Folder>\screenshots\YYYY-MM-DD" spellcheck="false" data-tooltip="Leave blank to store screenshots inside the active library folder." />
+                    <button id="btn-browse-shot-folder" type="button" class="btn btn-secondary">Browse…</button>
+                  </div>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="set-proxy-days">Proxy Retention (days, blank = keep)</label>
+                    <div class="path-picker-row">
+                      <input id="set-proxy-days" type="number" min="0" max="365" placeholder="Keep forever" data-tooltip="Deletes disposable 720p preview proxies older than N days; MKV masters are never touched." />
+                      <button id="btn-prune-proxies" type="button" class="btn btn-secondary btn-xs" data-tooltip="Prune expired 720p preview proxies right now.">Prune Now</button>
+                    </div>
+                  </div>
+                  <div class="field-col">
+                    <label for="set-free-floor-gib">Free-Space Floor (GiB)</label>
+                    <input id="set-free-floor-gib" type="number" min="0" max="500" step="1" value="10" data-tooltip="Stops buffering cleanly if drive free space drops below this floor." />
+                  </div>
+                </div>
+                <p id="set-free-disk-readout" class="setting-caption">Free space on library volume: —</p>
+              </section>
+
+              <!-- Exports -->
+              <section id="settings-tab-exports" class="settings-pane hidden">
+                <label class="checkbox-row" data-tooltip="Automatically queue a Discord SDR MP4 copy after every clip save.">
+                  <input type="checkbox" id="set-auto-discord" />
+                  <span>Auto-Discord export on save</span>
+                </label>
+                <p class="setting-caption">Off by default so saves stay instant; skips with a toast if the clip exceeds the cap.</p>
+
+                <label class="checkbox-row" data-tooltip="Exports pause behind an active GPU buffer by default to protect game frame pacing.">
+                  <input type="checkbox" id="set-allow-buffering" />
+                  <span>Allow export while buffering</span>
+                </label>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="set-discord-plan">Default Discord Plan</label>
+                    <select id="set-discord-plan" data-tooltip="Default upload cap tier used for Discord exports and Auto-Discord.">
+                      <option value="free">Free</option>
+                      <option value="nitro_basic">Nitro Basic</option>
+                      <option value="nitro">Nitro</option>
+                    </select>
+                  </div>
+                  <div class="field-col">
+                    <label for="set-tiktok-reframe">Default TikTok Reframe</label>
+                    <select id="set-tiktok-reframe" data-tooltip="Default 9:16 framing policy when exporting to TikTok.">
+                      <option value="centre_crop">Centre-crop</option>
+                      <option value="blurred_bars">Blurred bars</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="set-tonemap-curve">Default Tonemap Curve</label>
+                    <select id="set-tonemap-curve" data-tooltip="Default HDR→SDR highlight roll-off curve.">
+                      <option value="hable">Hable (filmic)</option>
+                      <option value="mobius">Mobius</option>
+                      <option value="reinhard">Reinhard</option>
+                      <option value="clip">Clip</option>
+                    </select>
+                  </div>
+                  <div class="field-col">
+                    <label for="set-cap-free">Free Cap (MiB)</label>
+                    <input id="set-cap-free" type="number" min="1" max="2048" value="10" data-tooltip="Overridable Discord Free upload limit in MiB." />
+                  </div>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="set-cap-nitro-basic">Nitro Basic Cap (MiB)</label>
+                    <input id="set-cap-nitro-basic" type="number" min="1" max="4096" value="50" data-tooltip="Overridable Nitro Basic upload limit in MiB." />
+                  </div>
+                  <div class="field-col">
+                    <label for="set-cap-nitro">Nitro Cap (MiB)</label>
+                    <input id="set-cap-nitro" type="number" min="1" max="4096" value="500" data-tooltip="Overridable Nitro upload limit in MiB." />
+                  </div>
+                </div>
+
+                <div class="sub-heading">Default Preset Destinations</div>
+                <div class="field-col">
+                  <label for="set-dest-discord">Discord Folder (blank = next to clip)</label>
+                  <div class="path-picker-row">
+                    <input id="set-dest-discord" type="text" spellcheck="false" />
+                    <button type="button" class="btn btn-secondary btn-xs" data-browse-dest="set-dest-discord">Browse…</button>
+                  </div>
+                  <label class="checkbox-row"><input type="checkbox" id="set-dontask-discord" checked /><span>Don't ask destination for Discord</span></label>
+                </div>
+                <div class="field-col">
+                  <label for="set-dest-youtube">YouTube Folder</label>
+                  <div class="path-picker-row">
+                    <input id="set-dest-youtube" type="text" spellcheck="false" />
+                    <button type="button" class="btn btn-secondary btn-xs" data-browse-dest="set-dest-youtube">Browse…</button>
+                  </div>
+                  <label class="checkbox-row"><input type="checkbox" id="set-dontask-youtube" /><span>Don't ask destination for YouTube</span></label>
+                </div>
+                <div class="field-col">
+                  <label for="set-dest-tiktok">TikTok Folder</label>
+                  <div class="path-picker-row">
+                    <input id="set-dest-tiktok" type="text" spellcheck="false" />
+                    <button type="button" class="btn btn-secondary btn-xs" data-browse-dest="set-dest-tiktok">Browse…</button>
+                  </div>
+                  <label class="checkbox-row"><input type="checkbox" id="set-dontask-tiktok" /><span>Don't ask destination for TikTok</span></label>
+                </div>
+                <div class="field-col">
+                  <label for="set-dest-custom">Custom Folder</label>
+                  <div class="path-picker-row">
+                    <input id="set-dest-custom" type="text" spellcheck="false" />
+                    <button type="button" class="btn btn-secondary btn-xs" data-browse-dest="set-dest-custom">Browse…</button>
+                  </div>
+                  <label class="checkbox-row"><input type="checkbox" id="set-dontask-custom" /><span>Don't ask destination for Custom</span></label>
+                </div>
+              </section>
+
+              <!-- Hotkeys -->
+              <section id="settings-tab-hotkeys" class="settings-pane hidden">
+                <p class="setting-caption">Supports F1–F24, modifiers (Ctrl/Shift/Alt/Win), and Mouse3–Mouse5 via raw input even when unfocused.</p>
+                <div id="hk-conflict-banner" class="warning-banner hidden"></div>
+
+                <div class="hk-table">
+                  <div class="hk-row">
+                    <span>Save Replay Clip</span>
+                    <input id="hk-save-clip" type="text" data-hk-action="save_clip" />
+                    <button type="button" class="btn btn-secondary btn-xs hk-record-btn" data-hk-record="hk-save-clip">Record</button>
+                  </div>
+                  <div class="hk-row">
+                    <span>Toggle Recording</span>
+                    <input id="hk-toggle-rec" type="text" data-hk-action="toggle_recording" />
+                    <button type="button" class="btn btn-secondary btn-xs hk-record-btn" data-hk-record="hk-toggle-rec">Record</button>
+                  </div>
+                  <div class="hk-row">
+                    <span>Screenshot (Full)</span>
+                    <input id="hk-shot-full" type="text" data-hk-action="screenshot_full" />
+                    <button type="button" class="btn btn-secondary btn-xs hk-record-btn" data-hk-record="hk-shot-full">Record</button>
+                  </div>
+                  <div class="hk-row">
+                    <span>Screenshot (Region)</span>
+                    <input id="hk-shot-region" type="text" data-hk-action="screenshot_region" />
+                    <button type="button" class="btn btn-secondary btn-xs hk-record-btn" data-hk-record="hk-shot-region">Record</button>
+                  </div>
+                  <div class="hk-row">
+                    <span>Open Library</span>
+                    <input id="hk-open-lib" type="text" data-hk-action="open_library" />
+                    <button type="button" class="btn btn-secondary btn-xs hk-record-btn" data-hk-record="hk-open-lib">Record</button>
+                  </div>
+                </div>
+
+                <div class="hk-io-row">
+                  <button id="btn-hk-export" type="button" class="btn btn-secondary btn-xs" data-tooltip="Save your hotkey table as a JSON file.">Export JSON…</button>
+                  <button id="btn-hk-import" type="button" class="btn btn-secondary btn-xs" data-tooltip="Load a hotkey table from a JSON file.">Import JSON…</button>
+                  <button id="btn-hk-reset" type="button" class="btn btn-ghost btn-xs" data-tooltip="Restore default F13–F16 and Ctrl+Shift+B bindings.">Reset Defaults</button>
+                </div>
+              </section>
+
+              <!-- Startup & Power -->
+              <section id="settings-tab-startup" class="settings-pane hidden">
+                <div class="field-row">
+                  <span class="sub-heading">System Power State</span>
+                  <span id="set-power-pill" class="state-pill is-idle">Unknown</span>
+                </div>
+                <label class="checkbox-row" data-tooltip="Registers bloop in HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run.">
+                  <input type="checkbox" id="set-launch-login" />
+                  <span>Launch bloop at Windows login</span>
+                </label>
+                <label class="checkbox-row" data-tooltip="Start the active profile's replay buffer automatically when bloop opens.">
+                  <input type="checkbox" id="set-start-buffer" />
+                  <span>Start buffering on launch</span>
+                </label>
+                <label class="checkbox-row" data-tooltip="Start hidden in the system tray when launched.">
+                  <input type="checkbox" id="set-start-minimized" />
+                  <span>Start minimized to tray</span>
+                </label>
+                <label class="checkbox-row" data-tooltip="Stops background capture whenever Windows switches to battery power.">
+                  <input type="checkbox" id="set-pause-battery" checked />
+                  <span>Pause buffering on battery</span>
+                </label>
+              </section>
+            </div>
+          </div>
+
+          <div class="settings-footer">
+            <button id="btn-settings-cancel" type="button" class="btn btn-secondary">Cancel</button>
+            <button id="btn-settings-save" type="button" class="btn btn-primary">Save Settings</button>
+          </div>
+        </div>
+      </div>
 
       <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
       <div id="tooltip-bubble" class="tooltip-bubble hidden" role="tooltip"></div>

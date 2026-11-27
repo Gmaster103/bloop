@@ -76,6 +76,37 @@ pub fn build_sdr_scale_filter(max_height: Option<u32>) -> String {
     }
 }
 
+/// Build an FFmpeg `-vf` chain producing a 1080×1920 centre-cropped SDR BT.709 frame.
+pub fn build_tiktok_centre_crop_filter(is_hdr: bool, tonemap: &TonemapConfig) -> String {
+    let crop_chain =
+        "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1,format=yuv420p";
+    if is_hdr {
+        let hdr_base = build_hdr_to_sdr_filter(tonemap, None);
+        let prefix = hdr_base.strip_suffix(",format=yuv420p").unwrap_or(&hdr_base);
+        format!("{prefix},{crop_chain}")
+    } else {
+        crop_chain.to_string()
+    }
+}
+
+/// Build an FFmpeg `-filter_complex` segment taking `[0:v:0]` and emitting `[vout]`
+/// as a 1080×1920 letterboxed frame over a blurred background copy.
+pub fn build_tiktok_blurred_bars_complex(is_hdr: bool, tonemap: &TonemapConfig) -> String {
+    let hdr_prefix = if is_hdr {
+        let hdr_base = build_hdr_to_sdr_filter(tonemap, None);
+        let stripped = hdr_base.strip_suffix(",format=yuv420p").unwrap_or(&hdr_base);
+        format!("{stripped},")
+    } else {
+        String::new()
+    };
+    format!(
+        "[0:v:0]{hdr_prefix}split=2[bg0][fg0];\
+         [bg0]scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,boxblur=25:5[bg];\
+         [fg0]scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[fg];\
+         [bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +122,27 @@ mod tests {
         let f_full = build_hdr_to_sdr_filter(&TonemapConfig::default(), None);
         assert!(!f_full.contains("scale=-2"));
         assert!(f_full.ends_with(",format=yuv420p"));
+    }
+
+    #[test]
+    fn tiktok_filters_cover_centre_crop_and_blurred_bars() {
+        let cc_hdr = build_tiktok_centre_crop_filter(true, &TonemapConfig::default());
+        assert!(cc_hdr.contains("tonemap=tonemap=hable"));
+        assert!(cc_hdr.contains("crop=1080:1920"));
+        assert!(cc_hdr.ends_with(",format=yuv420p"));
+
+        let cc_sdr = build_tiktok_centre_crop_filter(false, &TonemapConfig::default());
+        assert!(!cc_sdr.contains("tonemap="));
+        assert!(cc_sdr.contains("crop=1080:1920"));
+
+        let bb_hdr = build_tiktok_blurred_bars_complex(true, &TonemapConfig::default());
+        assert!(bb_hdr.starts_with("[0:v:0]"));
+        assert!(bb_hdr.contains("boxblur=25:5"));
+        assert!(bb_hdr.contains("overlay=(W-w)/2:(H-h)/2"));
+        assert!(bb_hdr.ends_with("[vout]"));
+
+        let bb_sdr = build_tiktok_blurred_bars_complex(false, &TonemapConfig::default());
+        assert!(bb_sdr.starts_with("[0:v:0]split=2"));
+        assert!(bb_sdr.ends_with("[vout]"));
     }
 }

@@ -2,18 +2,21 @@
 
 mod capture;
 mod commands;
+mod hotkeys;
+mod settings;
 mod state;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bloop_platform::list_displays;
+use bloop_platform::{power_source, PowerSource};
 use bloop_store::ColorFilter;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 
-use crate::state::{AppState, CaptureStartConfigDto, ScreenshotFailedPayload};
+use crate::settings::AppSettings;
+use crate::state::{unix_now_s, AppState, ScreenshotFailedPayload};
 
 /// Launch the `bloop` Tauri v2 desktop application.
 pub fn run(initial_root: PathBuf) {
@@ -35,6 +38,18 @@ pub fn run(initial_root: PathBuf) {
                 let _ = window.set_content_protected(true);
             }
 
+            let startup_settings = state.settings.lock().expect("settings lock").clone();
+            if let Some(shot_dir) = &startup_settings.storage.screenshot_folder {
+                if !shot_dir.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(shot_dir);
+                    let _ = app.asset_protocol_scope().allow_directory(shot_dir, true);
+                }
+            }
+            if let Some(days) = startup_settings.storage.proxy_retention_days {
+                let store = state.store.lock().expect("store lock");
+                let _ = store.prune_proxies(i64::from(days) * 86_400, unix_now_s());
+            }
+
             // Queue missing poster thumbnails in the background for already-indexed clips.
             {
                 let store = state.store.lock().expect("store lock");
@@ -46,7 +61,29 @@ pub fn run(initial_root: PathBuf) {
                 }
             }
 
-            build_tray(&handle)?;
+            {
+                let mut hk = state.hotkeys.lock().expect("hotkeys lock");
+                let _ = hk.reload(&startup_settings.hotkeys, Arc::clone(&state));
+            }
+
+            build_tray(&handle, &startup_settings)?;
+
+            if startup_settings.startup.start_minimized_to_tray {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
+            if startup_settings.startup.start_buffering_on_launch
+                && !(startup_settings.startup.pause_on_battery
+                    && power_source() == PowerSource::Battery)
+            {
+                let state_bg = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    let _ = state_bg.start_active_profile_capture();
+                });
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -92,48 +129,91 @@ pub fn run(initial_root: PathBuf) {
             commands::commit_region_screenshot,
             commands::cancel_region_screenshot,
             commands::copy_screenshot_to_clipboard,
+            commands::get_settings,
+            commands::save_settings,
+            commands::set_active_profile,
+            commands::prune_proxies_now,
+            commands::export_hotkeys_file,
+            commands::import_hotkeys_file,
+            commands::pick_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running bloop desktop application");
 }
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_item = MenuItem::with_id(app, "open_library", "Open Library", true, None::<&str>)?;
+fn build_tray_menu(app: &AppHandle, settings: &AppSettings) -> tauri::Result<Menu<tauri::Wry>> {
+    let profile_label = format!("Profile: {}", settings.active_profile().name);
+    let profile_item = MenuItem::with_id(app, "profile_info", profile_label, false, None::<&str>)?;
+    let open_item = MenuItem::with_id(
+        app,
+        "open_library",
+        format!("Open Library ({})", settings.hotkeys.open_library),
+        true,
+        None::<&str>,
+    )?;
+    let settings_item = MenuItem::with_id(app, "open_settings", "Settings…", true, None::<&str>)?;
     let toggle_buf_item =
         MenuItem::with_id(app, "toggle_buffer", "Toggle Buffering", true, None::<&str>)?;
-    let save_item = MenuItem::with_id(app, "save_clip", "Save Clip (F13)", true, None::<&str>)?;
-    let rec_item =
-        MenuItem::with_id(app, "toggle_rec", "Toggle Recording (F14)", true, None::<&str>)?;
+    let save_item = MenuItem::with_id(
+        app,
+        "save_clip",
+        format!("Save Clip ({})", settings.hotkeys.save_clip),
+        true,
+        None::<&str>,
+    )?;
+    let rec_item = MenuItem::with_id(
+        app,
+        "toggle_rec",
+        format!("Toggle Recording ({})", settings.hotkeys.toggle_recording),
+        true,
+        None::<&str>,
+    )?;
     let shot_full_item = MenuItem::with_id(
         app,
         "screenshot_full",
-        "Screenshot Full (F15)",
+        format!("Screenshot Full ({})", settings.hotkeys.screenshot_full),
         true,
         None::<&str>,
     )?;
     let shot_region_item = MenuItem::with_id(
         app,
         "screenshot_region",
-        "Screenshot Region (F16)",
+        format!("Screenshot Region ({})", settings.hotkeys.screenshot_region),
         true,
         None::<&str>,
     )?;
-    let sep = PredefinedMenuItem::separator(app)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit bloop", true, None::<&str>)?;
 
-    let menu = Menu::with_items(
+    Menu::with_items(
         app,
         &[
+            &profile_item,
+            &sep1,
             &open_item,
+            &settings_item,
             &toggle_buf_item,
             &save_item,
             &rec_item,
             &shot_full_item,
             &shot_region_item,
-            &sep,
+            &sep2,
             &quit_item,
         ],
-    )?;
+    )
+}
+
+pub fn rebuild_tray(app: &AppHandle, settings: &AppSettings) {
+    if let Some(tray) = app.tray_by_id("bloop-tray") {
+        if let Ok(menu) = build_tray_menu(app, settings) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
+    let menu = build_tray_menu(app, settings)?;
 
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
 
@@ -154,6 +234,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open_library" => show_main_window(app),
+            "open_settings" => {
+                show_main_window(app);
+                let state = app.state::<Arc<AppState>>();
+                state.emit_event("open-settings", ());
+            }
             "toggle_buffer" => {
                 let state = Arc::clone(&app.state::<Arc<AppState>>());
                 std::thread::spawn(move || {
@@ -169,39 +254,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                         }
                     };
                     if !active {
-                        let display_id = list_displays().first().map_or(0, |d| d.id);
-                        let root = state.library_root.lock().expect("root lock").clone();
-                        let queue = Arc::clone(&state.queue);
-                        let weak_save = Arc::downgrade(&state);
-                        let weak_status = Arc::downgrade(&state);
-                        let weak_shot = Arc::downgrade(&state);
-                        let mut capture = state.capture.lock().expect("capture lock");
-                        let _ = capture.start(
-                            CaptureStartConfigDto {
-                                display_id,
-                                replay_s: 45,
-                                cap_fps: None,
-                                audio_system: true,
-                                audio_mic: false,
-                            },
-                            root,
-                            queue,
-                            move |saved, sdr_white| {
-                                if let Some(st) = weak_save.upgrade() {
-                                    st.ingest_saved_clip(saved, sdr_white);
-                                }
-                            },
-                            move |status| {
-                                if let Some(st) = weak_status.upgrade() {
-                                    st.emit_event("capture-status", status);
-                                }
-                            },
-                            move |is_region, still, active_display_id| {
-                                if let Some(st) = weak_shot.upgrade() {
-                                    st.handle_hotkey_screenshot(is_region, still, active_display_id);
-                                }
-                            },
-                        );
+                        let _ = state.start_active_profile_capture();
                     }
                 });
             }
@@ -218,7 +271,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "screenshot_full" => {
                 let state = Arc::clone(&app.state::<Arc<AppState>>());
                 std::thread::spawn(move || {
-                    let display_id = list_displays().first().map_or(0, |d| d.id);
+                    let display_id = state
+                        .settings
+                        .lock()
+                        .expect("settings lock")
+                        .active_profile()
+                        .display_id;
                     match state.grab_still_for_display(display_id) {
                         Ok((still, _)) => {
                             if let Err(err) = state.finalize_screenshot(still, None) {
@@ -240,7 +298,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "screenshot_region" => {
                 let state = Arc::clone(&app.state::<Arc<AppState>>());
                 std::thread::spawn(move || {
-                    let display_id = list_displays().first().map_or(0, |d| d.id);
+                    let display_id = state
+                        .settings
+                        .lock()
+                        .expect("settings lock")
+                        .active_profile()
+                        .display_id;
                     match state.grab_still_for_display(display_id) {
                         Ok((still, display)) => {
                             if let Err(err) = state.begin_region_screenshot(still, display) {
@@ -264,6 +327,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 {
                     let mut capture = state.capture.lock().expect("capture lock");
                     capture.stop();
+                }
+                {
+                    let mut hk = state.hotkeys.lock().expect("hotkeys lock");
+                    hk.stop();
                 }
                 app.exit(0);
             }

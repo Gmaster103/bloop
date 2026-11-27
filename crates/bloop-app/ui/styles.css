@@ -765,7 +765,7 @@ input:focus-visible,
 
 .preset-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 4px;
   background: var(--bg-0);
   padding: 3px;
@@ -1217,6 +1217,138 @@ input[type="text"] {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 6px;
+}
+
+/* Settings Modal */
+.settings-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(6, 9, 14, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.settings-dialog {
+  width: min(820px, 95vw);
+  height: min(620px, 90vh);
+  background: var(--bg-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  overflow: hidden;
+}
+
+.settings-header {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+}
+
+.settings-header h2 {
+  margin: 0 0 2px;
+  font-size: 16px;
+}
+
+.settings-shell {
+  display: grid;
+  grid-template-columns: 185px 1fr;
+  min-height: 0;
+}
+
+.settings-nav {
+  background: var(--bg-0);
+  border-right: 1px solid var(--border);
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-nav-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-1);
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.settings-nav-btn:hover {
+  background: var(--bg-2);
+  color: var(--text-0);
+}
+
+.settings-nav-btn.is-active {
+  background: var(--bg-3);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+
+.settings-body {
+  padding: 16px 20px;
+  overflow-y: auto;
+}
+
+.settings-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-profile-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-profile-bar select {
+  flex: 1;
+}
+
+.hk-table {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hk-row {
+  display: grid;
+  grid-template-columns: 160px 1fr auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.hk-record-btn.is-recording {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.hk-io-row {
+  display: flex;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.settings-footer {
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  background: var(--bg-1);
 }
 
 .tooltip-bubble {

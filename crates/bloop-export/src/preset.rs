@@ -26,6 +26,15 @@ impl Default for AudioMixOptions {
     }
 }
 
+/// Vertical reframe policy for 9:16 TikTok exports (design spec §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TikTokReframe {
+    #[default]
+    CentreCrop,
+    BlurredBars,
+}
+
 /// Destination-oriented export bundle (design spec §7.9).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExportPreset {
@@ -39,6 +48,12 @@ pub enum ExportPreset {
     /// Full-resolution HEVC HDR passthrough (when valid) or high-quality SDR H.264 MP4.
     YouTube {
         passthrough_hdr: bool,
+        tonemap: TonemapConfig,
+        audio: AudioMixOptions,
+    },
+    /// Vertical 1080×1920 SDR BT.709 MP4 for short-form platforms.
+    TikTok {
+        reframe: TikTokReframe,
         tonemap: TonemapConfig,
         audio: AudioMixOptions,
     },

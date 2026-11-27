@@ -10,8 +10,11 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::fit::{compute_fit, FitEstimate, DEFAULT_AUDIO_BPS};
-use crate::preset::{AudioMixOptions, ExportPreset};
-use crate::tonemap::{build_hdr_to_sdr_filter, build_sdr_scale_filter, TonemapConfig};
+use crate::preset::{AudioMixOptions, ExportPreset, TikTokReframe};
+use crate::tonemap::{
+    build_hdr_to_sdr_filter, build_sdr_scale_filter, build_tiktok_blurred_bars_complex,
+    build_tiktok_centre_crop_filter, TonemapConfig,
+};
 use crate::trim::TrimRange;
 
 /// Probed properties of an MKV master or MP4 clip.
@@ -235,7 +238,12 @@ pub fn generate_proxy(
     let mut cmd = Command::new(ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(input);
-    apply_filters_and_audio(&mut cmd, Some(&vf), probe.audio_streams, &audio_opts);
+    apply_filters_and_audio(
+        &mut cmd,
+        VideoFilterSpec::Simple(&vf),
+        probe.audio_streams,
+        &audio_opts,
+    );
     cmd.args([
         "-c:v",
         "libx264",
@@ -323,7 +331,12 @@ pub fn export_clip_range(
             } else {
                 build_sdr_scale_filter(height)
             };
-            apply_filters_and_audio(&mut cmd, Some(&vf), probe.audio_streams, audio);
+            apply_filters_and_audio(
+                &mut cmd,
+                VideoFilterSpec::Simple(&vf),
+                probe.audio_streams,
+                audio,
+            );
 
             let vb = estimate.recommended_video_bps.to_string();
             let maxrate = (estimate.recommended_video_bps * 105 / 100).to_string();
@@ -360,7 +373,7 @@ pub fn export_clip_range(
             audio,
         } => {
             if *passthrough_hdr && probe.is_hdr && probe.video_codec == "hevc" {
-                apply_filters_and_audio(&mut cmd, None, probe.audio_streams, audio);
+                apply_filters_and_audio(&mut cmd, VideoFilterSpec::None, probe.audio_streams, audio);
                 cmd.args(["-c:v", "copy", "-tag:v", "hvc1", "-movflags", "+faststart"]);
                 if clamped_range.is_some() {
                     cmd.args(["-avoid_negative_ts", "make_zero"]);
@@ -371,7 +384,12 @@ pub fn export_clip_range(
                 } else {
                     build_sdr_scale_filter(None)
                 };
-                apply_filters_and_audio(&mut cmd, Some(&vf), probe.audio_streams, audio);
+                apply_filters_and_audio(
+                &mut cmd,
+                VideoFilterSpec::Simple(&vf),
+                probe.audio_streams,
+                audio,
+            );
                 cmd.args([
                     "-c:v",
                     "libx264",
@@ -395,6 +413,45 @@ pub fn export_clip_range(
             }
             None
         }
+        ExportPreset::TikTok {
+            reframe,
+            tonemap,
+            audio,
+        } => {
+            let owned_filter;
+            let spec = match reframe {
+                TikTokReframe::CentreCrop => {
+                    owned_filter = build_tiktok_centre_crop_filter(probe.is_hdr, tonemap);
+                    VideoFilterSpec::Simple(&owned_filter)
+                }
+                TikTokReframe::BlurredBars => {
+                    owned_filter = build_tiktok_blurred_bars_complex(probe.is_hdr, tonemap);
+                    VideoFilterSpec::Complex(&owned_filter)
+                }
+            };
+            apply_filters_and_audio(&mut cmd, spec, probe.audio_streams, audio);
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-crf",
+                "19",
+                "-pix_fmt",
+                "yuv420p",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt709",
+                "-color_range",
+                "tv",
+                "-movflags",
+                "+faststart",
+            ]);
+            None
+        }
         ExportPreset::Custom {
             max_height,
             video_bitrate_bps,
@@ -408,7 +465,7 @@ pub fn export_clip_range(
                         "custom HDR passthrough cannot resize without re-encoding".to_string(),
                     ));
                 }
-                apply_filters_and_audio(&mut cmd, None, probe.audio_streams, audio);
+                apply_filters_and_audio(&mut cmd, VideoFilterSpec::None, probe.audio_streams, audio);
                 cmd.args(["-c:v", "copy", "-tag:v", "hvc1", "-movflags", "+faststart"]);
                 if clamped_range.is_some() {
                     cmd.args(["-avoid_negative_ts", "make_zero"]);
@@ -419,7 +476,12 @@ pub fn export_clip_range(
                 } else {
                     build_sdr_scale_filter(*max_height)
                 };
-                apply_filters_and_audio(&mut cmd, Some(&vf), probe.audio_streams, audio);
+                apply_filters_and_audio(
+                &mut cmd,
+                VideoFilterSpec::Simple(&vf),
+                probe.audio_streams,
+                audio,
+            );
                 let vb = (*video_bitrate_bps).max(300_000).to_string();
                 cmd.args([
                     "-c:v",
@@ -461,22 +523,20 @@ pub fn export_clip_range(
     })
 }
 
+enum VideoFilterSpec<'a> {
+    None,
+    Simple(&'a str),
+    Complex(&'a str),
+}
+
 /// Wire video filter and single- or multi-stem audio mapping into `cmd` without
 /// mixing `-vf` and `-filter_complex` on the same output.
 fn apply_filters_and_audio(
     cmd: &mut Command,
-    video_filter: Option<&str>,
+    video_filter: VideoFilterSpec<'_>,
     audio_streams: usize,
     audio: &AudioMixOptions,
 ) {
-    if audio_streams == 0 {
-        cmd.args(["-map", "0:v:0", "-an"]);
-        if let Some(vf) = video_filter {
-            cmd.args(["-vf", vf]);
-        }
-        return;
-    }
-
     let ab = audio.audio_bitrate_bps.max(64_000).to_string();
     let gain_of = |idx: usize| -> f32 {
         audio
@@ -487,9 +547,75 @@ fn apply_filters_and_audio(
             .clamp(0.0, 4.0)
     };
 
+    if let VideoFilterSpec::Complex(vgraph) = video_filter {
+        if audio_streams == 0 {
+            cmd.args(["-filter_complex", vgraph, "-map", "[vout]", "-an"]);
+            return;
+        }
+        if !audio.preserve_stems {
+            let mut graph = format!("{vgraph};");
+            if audio_streams == 1 {
+                let gain = gain_of(0);
+                graph.push_str(&format!("[0:a:0]volume={gain:.3}[aout]"));
+            } else {
+                for idx in 0..audio_streams {
+                    let gain = gain_of(idx);
+                    graph.push_str(&format!("[0:a:{idx}]volume={gain:.3}[a{idx}];"));
+                }
+                for idx in 0..audio_streams {
+                    graph.push_str(&format!("[a{idx}]"));
+                }
+                graph.push_str(&format!(
+                    "amix=inputs={audio_streams}:duration=longest:normalize=0[aout]"
+                ));
+            }
+            cmd.args([
+                "-filter_complex",
+                &graph,
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+                "-c:a",
+                "aac",
+                "-b:a",
+                &ab,
+            ]);
+            return;
+        }
+
+        let mut graph = format!("{vgraph};");
+        for idx in 0..audio_streams {
+            let gain = gain_of(idx);
+            if idx > 0 {
+                graph.push(';');
+            }
+            graph.push_str(&format!("[0:a:{idx}]volume={gain:.3}[a{idx}]"));
+        }
+        cmd.args(["-filter_complex", &graph, "-map", "[vout]"]);
+        for idx in 0..audio_streams {
+            cmd.args(["-map", &format!("[a{idx}]")]);
+        }
+        cmd.args(["-c:a", "aac", "-b:a", &ab]);
+        return;
+    }
+
+    let simple_vf = match video_filter {
+        VideoFilterSpec::Simple(vf) => Some(vf),
+        VideoFilterSpec::None | VideoFilterSpec::Complex(_) => None,
+    };
+
+    if audio_streams == 0 {
+        cmd.args(["-map", "0:v:0", "-an"]);
+        if let Some(vf) = simple_vf {
+            cmd.args(["-vf", vf]);
+        }
+        return;
+    }
+
     if audio_streams >= 2 && !audio.preserve_stems {
         let mut graph = String::new();
-        if let Some(vf) = video_filter {
+        if let Some(vf) = simple_vf {
             graph.push_str(&format!("[0:v:0]{vf}[vout];"));
         }
         for idx in 0..audio_streams {
@@ -504,7 +630,7 @@ fn apply_filters_and_audio(
         ));
 
         cmd.args(["-filter_complex", &graph]);
-        if video_filter.is_some() {
+        if simple_vf.is_some() {
             cmd.args(["-map", "[vout]"]);
         } else {
             cmd.args(["-map", "0:v:0"]);
@@ -514,7 +640,7 @@ fn apply_filters_and_audio(
     }
 
     cmd.args(["-map", "0:v:0"]);
-    if let Some(vf) = video_filter {
+    if let Some(vf) = simple_vf {
         cmd.args(["-vf", vf]);
     }
     if audio_streams == 1 && !audio.preserve_stems {

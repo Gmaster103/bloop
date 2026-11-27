@@ -18,18 +18,17 @@ use bloop_core::pipeline::{
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
 use bloop_core::screenshot::CapturedStill;
 use bloop_export::ExportQueue;
-use bloop_hotkeys::{parse_bind, Action, HotkeyListener};
-use bloop_platform::{list_displays, CaptureSource, D3d11SurfacePool, WasapiAudioSource};
+use bloop_platform::{
+    free_disk_bytes, list_displays, power_source, CaptureSource, D3d11SurfacePool, PowerSource,
+    WasapiAudioSource,
+};
 
 use crate::state::{unix_now_s, CaptureStartConfigDto, CaptureStatusDto};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
-const DEFAULT_BITRATE_BPS: u64 = 40_000_000;
-const DEFAULT_KEYFRAME_INTERVAL_S: u32 = 1;
 
 type OnSavedCallback = Arc<dyn Fn(&SavedClip, f32) + Send + Sync>;
 type OnStatusCallback = Arc<dyn Fn(CaptureStatusDto) + Send + Sync>;
-type OnScreenshotCallback = Arc<dyn Fn(bool, CapturedStill, u32) + Send + Sync>;
 
 enum CaptureCmd {
     SaveClip,
@@ -61,19 +60,17 @@ impl CaptureController {
         self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
 
-    pub fn start<F, S, H>(
+    pub fn start<F, S>(
         &mut self,
         config: CaptureStartConfigDto,
         library_root: PathBuf,
         queue: Arc<ExportQueue>,
         on_saved: F,
         on_status: S,
-        on_screenshot: H,
     ) -> Result<CaptureStatusDto, String>
     where
         F: Fn(&SavedClip, f32) + Send + Sync + 'static,
         S: Fn(CaptureStatusDto) + Send + Sync + 'static,
-        H: Fn(bool, CapturedStill, u32) + Send + Sync + 'static,
     {
         self.stop();
 
@@ -87,7 +84,6 @@ impl CaptureController {
         let status_arc = Arc::clone(&self.status);
         let on_saved = Arc::new(on_saved);
         let on_status = Arc::new(on_status);
-        let on_screenshot = Arc::new(on_screenshot);
 
         let handle = thread::Builder::new()
             .name("bloop-capture-loop".to_string())
@@ -101,7 +97,6 @@ impl CaptureController {
                     status_arc,
                     on_saved,
                     on_status,
-                    on_screenshot,
                 );
             })
             .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
@@ -182,7 +177,6 @@ fn run_capture_thread(
     status_arc: Arc<Mutex<CaptureStatusDto>>,
     on_saved: OnSavedCallback,
     on_status: OnStatusCallback,
-    on_screenshot: OnScreenshotCallback,
 ) {
     let source = match CaptureSource::start(config.display_id, config.cap_fps) {
         Ok(src) => src,
@@ -271,14 +265,17 @@ fn run_capture_thread(
         saver: Box::new(save_clip),
     };
 
+    let keyframe_interval_s = config.keyframe_interval_s.clamp(1, 5);
+    let bitrate_bps = u64::from(config.bitrate_mbps.clamp(10, 120)) * 1_000_000;
+
     let mut pipeline = match Pipeline::start(
         PipelineConfig {
             display_id: config.display_id,
             replay_ns,
             output_dir: library_root.clone(),
             buffer_dir: library_root.join("buffer"),
-            keyframe_interval_s: DEFAULT_KEYFRAME_INTERVAL_S,
-            bitrate_bps: DEFAULT_BITRATE_BPS,
+            keyframe_interval_s,
+            bitrate_bps,
             cap_fps: config.cap_fps,
             segment_ns: DEFAULT_SEGMENT_NS,
         },
@@ -327,7 +324,6 @@ fn run_capture_thread(
     let _ = ready_tx.send(Ok(initial_status.clone()));
     on_status(initial_status);
 
-    let hotkeys = start_hotkeys();
     let (save_tx, save_rx) = mpsc::channel::<SaveSnapshot>();
     let on_saved_worker = Arc::clone(&on_saved);
     let save_worker = thread::Builder::new()
@@ -343,6 +339,7 @@ fn run_capture_thread(
         .ok();
 
     let mut last_emit = Instant::now();
+    let mut last_guard_check = Instant::now();
     let mut last_state = String::from("buffering");
     let mut last_health = String::from("ok");
     let mut final_error: Option<String> = None;
@@ -377,43 +374,32 @@ fn run_capture_thread(
             }
         }
 
-        if let Some((_, rx)) = &hotkeys {
-            while let Ok(action) = rx.try_recv() {
-                match action {
-                    Action::SaveClip => {
-                        trigger_save(
-                            &mut pipeline,
-                            replay_ns,
-                            &library_root,
-                            &save_tx,
-                            &mut final_error,
-                        );
+        if last_guard_check.elapsed() >= Duration::from_secs(2) {
+            last_guard_check = Instant::now();
+            if config.pause_on_battery && power_source() == PowerSource::Battery {
+                final_error = Some("Buffering paused on battery power".to_string());
+                break 'capture;
+            }
+            if config.free_space_floor_gib > 0 {
+                let floor_bytes = u64::from(config.free_space_floor_gib) * 1024 * 1024 * 1024;
+                if let Ok(free) = free_disk_bytes(&library_root) {
+                    if free < floor_bytes {
+                        final_error = Some(format!(
+                            "Free space below {} GiB floor — buffering stopped",
+                            config.free_space_floor_gib
+                        ));
+                        break 'capture;
                     }
-                    Action::ToggleRecording => {
-                        trigger_toggle_recording(
-                            &mut pipeline,
-                            &on_saved,
-                            sdr_white_nits,
-                            &mut final_error,
-                        );
-                    }
-                    Action::ScreenshotFull => {
-                        if let Ok(Some(still)) = pipeline.capture_still() {
-                            on_screenshot(false, still, config.display_id);
-                        }
-                    }
-                    Action::ScreenshotRegion => {
-                        if let Ok(Some(still)) = pipeline.capture_still() {
-                            on_screenshot(true, still, config.display_id);
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
 
         let state_str = state_label(pipeline.state()).to_string();
-        let health_str = health_label(pipeline.health()).to_string();
+        let health_str = if config.health_warnings {
+            health_label(pipeline.health()).to_string()
+        } else {
+            "ok".to_string()
+        };
         if last_emit.elapsed() >= Duration::from_millis(500)
             || state_str != last_state
             || health_str != last_health
@@ -448,7 +434,6 @@ fn run_capture_thread(
         }
     }
 
-    drop(hotkeys);
     drop(save_tx);
     if let Some(worker) = save_worker {
         let _ = worker.join();
@@ -532,28 +517,6 @@ fn trigger_toggle_recording(
     } else if let Err(err) = pipeline.set_recording(true) {
         *error_slot = Some(format!("start recording failed: {err}"));
     }
-}
-
-fn start_hotkeys() -> Option<(HotkeyListener, bloop_hotkeys::ActionReceiver)> {
-    let binds = vec![
-        (
-            Action::SaveClip,
-            parse_bind("f13").expect("default save bind is valid"),
-        ),
-        (
-            Action::ToggleRecording,
-            parse_bind("f14").expect("default record bind is valid"),
-        ),
-        (
-            Action::ScreenshotFull,
-            parse_bind("f15").expect("default screenshot full bind is valid"),
-        ),
-        (
-            Action::ScreenshotRegion,
-            parse_bind("f16").expect("default screenshot region bind is valid"),
-        ),
-    ];
-    HotkeyListener::start(binds).ok()
 }
 
 fn state_label(state: &State) -> &'static str {

@@ -10,16 +10,19 @@ use bloop_export::{
     compute_fit, default_trimmed_path, probe_media, AudioMixOptions, DiscordPlan, ExportPreset,
     FitEstimate, MediaProbe, ScreenshotRegion, TonemapConfig, TrimRange, UploadCapTable,
 };
-use bloop_platform::{copy_image_to_clipboard, list_displays as platform_list_displays};
+use bloop_platform::{
+    copy_image_to_clipboard, list_displays as platform_list_displays, set_launch_at_login,
+};
 use bloop_store::{
     ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport, ScreenshotRecord,
 };
 use tauri::{AppHandle, Manager, State};
 
+use crate::settings::{export_hotkeys_json, import_hotkeys_json, save_settings as persist_settings, AppSettings};
 use crate::state::{
-    default_export_path, AppInfoDto, AppState, CaptureStartConfigDto, CaptureStatusDto,
+    default_export_path, unix_now_s, AppInfoDto, AppState, CaptureStartConfigDto, CaptureStatusDto,
     DisplayDto, ExportPresetKindDto, ExportRequestDto, JobRecord, RegionFreezeDto,
-    ScreenshotSavedPayload, TrimRequestDto,
+    ScreenshotSavedPayload, SettingsSnapshotDto, TrimRequestDto,
 };
 
 #[tauri::command]
@@ -73,6 +76,11 @@ pub async fn set_library_root(
         {
             let mut store_guard = state_clone.store.lock().expect("store lock");
             *store_guard = new_store;
+        }
+        {
+            let mut settings = state_clone.settings.lock().expect("settings lock");
+            settings.storage.clip_folder = new_root.clone();
+            let _ = persist_settings(&state_clone.settings_path, &settings);
         }
         let _ = app_clone
             .asset_protocol_scope()
@@ -255,7 +263,14 @@ pub async fn compute_discord_fit(
                 .duration_s(),
             None => total_duration_s,
         };
-        let caps = custom_caps.unwrap_or_default();
+        let caps = custom_caps.unwrap_or_else(|| {
+            state_clone
+                .settings
+                .lock()
+                .expect("settings lock")
+                .exports
+                .upload_caps
+        });
         let cap_bytes = caps.cap_for(&plan);
         Ok(compute_fit(
             duration_s,
@@ -314,7 +329,12 @@ pub async fn start_export(
                 if let Some(mib) = request.custom_cap_mib {
                     plan = DiscordPlan::Custom(mib.max(1) * 1024 * 1024);
                 }
-                let caps = UploadCapTable::default();
+                let caps = state_clone
+                    .settings
+                    .lock()
+                    .expect("settings lock")
+                    .exports
+                    .upload_caps;
                 let fit = compute_fit(effective_duration_s, caps.cap_for(&plan), DEFAULT_AUDIO_BPS);
                 if !fit.fits_whole_clip {
                     return Err(format!(
@@ -347,6 +367,24 @@ pub async fn start_export(
                     } else {
                         "YouTube SDR MP4".to_string()
                     },
+                )
+            }
+            ExportPresetKindDto::TikTok => {
+                let default_reframe = state_clone
+                    .settings
+                    .lock()
+                    .expect("settings lock")
+                    .exports
+                    .tiktok_reframe;
+                let reframe = request.tiktok_reframe.unwrap_or(default_reframe);
+                (
+                    ExportPreset::TikTok {
+                        reframe,
+                        tonemap,
+                        audio,
+                    },
+                    "tiktok",
+                    "TikTok Vertical MP4".to_string(),
                 )
             }
             ExportPresetKindDto::Custom => {
@@ -521,7 +559,6 @@ pub async fn capture_start(
         let queue = Arc::clone(&state_clone.queue);
         let weak_for_save = Arc::downgrade(&state_clone);
         let weak_for_status = Arc::downgrade(&state_clone);
-        let weak_for_shot = Arc::downgrade(&state_clone);
 
         let mut capture = state_clone.capture.lock().expect("capture lock");
         capture.start(
@@ -536,11 +573,6 @@ pub async fn capture_start(
             move |status| {
                 if let Some(st) = weak_for_status.upgrade() {
                     st.emit_event("capture-status", status);
-                }
-            },
-            move |is_region, still, display_id| {
-                if let Some(st) = weak_for_shot.upgrade() {
-                    st.handle_hotkey_screenshot(is_region, still, display_id);
                 }
             },
         )
@@ -765,4 +797,251 @@ pub async fn delete_screenshot(
     })
     .await
     .map_err(|e| format!("delete screenshot task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<SettingsSnapshotDto, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conflicts = state_clone
+            .settings
+            .lock()
+            .expect("settings lock")
+            .hotkeys
+            .normalize_all()
+            .unwrap_or_default();
+        Ok(state_clone.settings_snapshot(conflicts))
+    })
+    .await
+    .map_err(|e| format!("get settings failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn save_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    settings: AppSettings,
+) -> Result<SettingsSnapshotDto, String> {
+    let state_clone = Arc::clone(&state);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        apply_settings_update(&app_clone, &state_clone, settings)
+    })
+    .await
+    .map_err(|e| format!("save settings task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_active_profile(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    profile_id: String,
+) -> Result<SettingsSnapshotDto, String> {
+    let state_clone = Arc::clone(&state);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut next = state_clone.settings.lock().expect("settings lock").clone();
+        if !next.profiles.iter().any(|p| p.id == profile_id) {
+            return Err(format!("profile `{profile_id}` not found"));
+        }
+        next.active_profile_id = profile_id;
+        apply_settings_update(&app_clone, &state_clone, next)
+    })
+    .await
+    .map_err(|e| format!("switch profile task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn prune_proxies_now(
+    state: State<'_, Arc<AppState>>,
+    days: Option<u32>,
+) -> Result<usize, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let retention_days = match days {
+            Some(d) => d,
+            None => state_clone
+                .settings
+                .lock()
+                .expect("settings lock")
+                .storage
+                .proxy_retention_days
+                .unwrap_or(0),
+        };
+        let max_age_s = i64::from(retention_days) * 86_400;
+        let removed = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .prune_proxies(max_age_s, unix_now_s())
+                .map_err(|e| e.to_string())?
+        };
+        if !removed.is_empty() {
+            state_clone.emit_event("library-updated", ());
+        }
+        Ok(removed.len())
+    })
+    .await
+    .map_err(|e| format!("prune proxies failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_hotkeys_file(state: State<'_, Arc<AppState>>) -> Result<Option<String>, String> {
+    let hotkeys = state
+        .settings
+        .lock()
+        .expect("settings lock")
+        .hotkeys
+        .clone();
+    let root = state.library_root.lock().expect("root lock").clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_directory(&root)
+            .add_filter("JSON Hotkey Profile", &["json"])
+            .set_file_name("bloop-hotkeys.json")
+            .save_file()
+    })
+    .await
+    .map_err(|e| format!("export hotkeys dialog failed: {e}"))?;
+
+    let Some(path) = chosen else {
+        return Ok(None);
+    };
+    export_hotkeys_json(&hotkeys, &path)?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn import_hotkeys_file(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<SettingsSnapshotDto>, String> {
+    let root = state.library_root.lock().expect("root lock").clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_directory(&root)
+            .add_filter("JSON Hotkey Profile", &["json"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| format!("import hotkeys dialog failed: {e}"))?;
+
+    let Some(path) = chosen else {
+        return Ok(None);
+    };
+    let (imported, _conflicts) = import_hotkeys_json(&path)?;
+    let state_clone = Arc::clone(&state);
+    let app_clone = app.clone();
+    let snapshot = tauri::async_runtime::spawn_blocking(move || {
+        let mut next = state_clone.settings.lock().expect("settings lock").clone();
+        next.hotkeys = imported;
+        apply_settings_update(&app_clone, &state_clone, next)
+    })
+    .await
+    .map_err(|e| format!("apply imported hotkeys failed: {e}"))??;
+    Ok(Some(snapshot))
+}
+
+#[tauri::command]
+pub async fn pick_folder(
+    default_dir: Option<String>,
+    title: String,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title(&title);
+        if let Some(dir) = default_dir {
+            let p = Path::new(&dir);
+            if p.exists() {
+                dialog = dialog.set_directory(p);
+            }
+        }
+        dialog
+            .pick_folder()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("folder dialog failed: {e}"))
+}
+
+fn apply_settings_update(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    mut next: AppSettings,
+) -> Result<SettingsSnapshotDto, String> {
+    let conflicts = next.validate()?;
+    let (old_root, old_launch, old_hotkeys) = {
+        let current = state.settings.lock().expect("settings lock");
+        (
+            current.storage.clip_folder.clone(),
+            current.startup.launch_at_login,
+            current.hotkeys.clone(),
+        )
+    };
+
+    if next.startup.launch_at_login != old_launch {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("could not locate bloop executable: {e}"))?;
+        set_launch_at_login(next.startup.launch_at_login, &exe)
+            .map_err(|e| format!("failed to update Windows startup registration: {e}"))?;
+    }
+
+    state
+        .queue
+        .set_allow_while_buffering(next.exports.allow_while_buffering);
+
+    let mut root_changed = false;
+    if next.storage.clip_folder != old_root && !next.storage.clip_folder.as_os_str().is_empty() {
+        let new_root = next.storage.clip_folder.clone();
+        fs::create_dir_all(&new_root)
+            .map_err(|e| format!("failed to create {}: {e}", new_root.display()))?;
+        let new_store = LibraryStore::open(&new_root.join("library.db"))
+            .map_err(|e| format!("failed to open library index: {e}"))?;
+        let _ = new_store.scan_dir(&new_root);
+        {
+            let mut root_guard = state.library_root.lock().expect("root lock");
+            *root_guard = new_root.clone();
+        }
+        {
+            let mut store_guard = state.store.lock().expect("store lock");
+            *store_guard = new_store;
+        }
+        let _ = app.asset_protocol_scope().allow_directory(&new_root, true);
+        root_changed = true;
+    }
+
+    if let Some(shot_dir) = &next.storage.screenshot_folder {
+        if !shot_dir.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(shot_dir);
+            let _ = app.asset_protocol_scope().allow_directory(shot_dir, true);
+        }
+    }
+
+    if next.hotkeys != old_hotkeys {
+        let mut hk_mgr = state.hotkeys.lock().expect("hotkeys lock");
+        hk_mgr.reload(&next.hotkeys, Arc::clone(state))?;
+    }
+
+    persist_settings(&state.settings_path, &next)?;
+    {
+        let mut slot = state.settings.lock().expect("settings lock");
+        *slot = next.clone();
+    }
+
+    crate::rebuild_tray(app, &next);
+
+    if root_changed {
+        let clips = {
+            let store = state.store.lock().expect("store lock");
+            store.list_clips(ColorFilter::All).unwrap_or_default()
+        };
+        for clip in &clips {
+            let _ = state.enqueue_poster_if_missing(clip);
+        }
+        state.emit_event("library-updated", ());
+    }
+
+    let snapshot = state.settings_snapshot(conflicts);
+    state.emit_event("settings-updated", snapshot.clone());
+    Ok(snapshot)
 }

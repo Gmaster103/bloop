@@ -1,6 +1,8 @@
 //! Parsing is pure, so everything about the syntax is pinned here.
 
-use bloop_hotkeys::{parse_bind, BindError, Key, Modifier, MouseButton, NamedKey};
+use bloop_hotkeys::{
+    detect_conflicts, parse_bind, Action, BindError, Key, Modifier, MouseButton, NamedKey,
+};
 
 #[test]
 fn parses_function_keys_above_f12() {
@@ -101,4 +103,27 @@ fn rejects_more_keys_than_a_hand_can_hold() {
         BindError::TooManyKeys
     );
     assert!(parse_bind("ctrl+alt+shift+win+f13").is_ok());
+}
+
+#[test]
+fn normalizes_formats_and_detects_conflicts_across_modifier_order() {
+    let a = parse_bind("shift+ctrl+f9").expect("parses");
+    let b = parse_bind("ctrl+shift+f9").expect("parses");
+    assert_eq!(a.normalized(), b.normalized());
+    assert_eq!(a.format_display(), "Ctrl+Shift+F9");
+
+    let c = parse_bind("ctrl+mouse4").expect("parses");
+    assert_eq!(c.format_display(), "Ctrl+Mouse4");
+
+    let conflicts = detect_conflicts(&[
+        (Action::SaveClip, a),
+        (Action::ToggleRecording, b),
+        (Action::OpenLibrary, c),
+    ]);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].bind, "Ctrl+Shift+F9");
+    assert_eq!(
+        conflicts[0].actions,
+        vec![Action::SaveClip, Action::ToggleRecording]
+    );
 }

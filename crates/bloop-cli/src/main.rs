@@ -21,8 +21,8 @@ use bloop_core::screenshot::CropRect;
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
     compute_fit, default_trimmed_path, export_clip_range, generate_proxy, probe_media,
-    save_screenshot, trim_clip, AudioMixOptions, DiscordPlan, ExportPreset, TonemapConfig,
-    TrimMode, TrimRange, UploadCapTable,
+    save_screenshot, trim_clip, AudioMixOptions, DiscordPlan, ExportPreset, TikTokReframe,
+    TonemapConfig, TrimMode, TrimRange, UploadCapTable,
 };
 use bloop_hotkeys::{parse_bind, Action, ActionReceiver, HotkeyListener};
 use bloop_platform::{
@@ -62,6 +62,7 @@ struct Args {
 enum ExportPresetFlag {
     Discord,
     YouTube,
+    TikTok,
     Proxy,
 }
 
@@ -72,6 +73,7 @@ struct ExportArgs {
     output: Option<PathBuf>,
     preset: ExportPresetFlag,
     plan: DiscordPlan,
+    reframe: TikTokReframe,
     sdr_white_nits: f32,
     start_s: Option<f64>,
     end_s: Option<f64>,
@@ -812,7 +814,7 @@ bloop — headless HDR/SDR replay buffer
 
 USAGE:
     bloop --headless [OPTIONS]
-    bloop export --in <file.mkv> --preset <discord|youtube|proxy> [OPTIONS]
+    bloop export --in <file.mkv> --preset <discord|youtube|tiktok|proxy> [OPTIONS]
     bloop trim --in <file.mkv> --start <secs> --end <secs> [--mode fast|exact] [--out <file.mkv>]
     bloop screenshot [--display <id>] [--out <dir>] [--region <x,y,w,h>] [--no-clipboard]
     bloop library [--out <dir>] [--filter <all|hdr|sdr>]
@@ -861,14 +863,16 @@ fn print_export_help() {
 bloop export — convert an MKV master for sharing or preview
 
 USAGE:
-    bloop export --in <file.mkv> --preset <discord|youtube|proxy> [OPTIONS]
+    bloop export --in <file.mkv> --preset <discord|youtube|tiktok|proxy> [OPTIONS]
 
 OPTIONS:
     --in <file.mkv>                Input MKV master path
-    --preset <discord|youtube|proxy>
+    --preset <discord|youtube|tiktok|proxy>
                                    Export preset (default: discord)
     --plan <free|nitro-basic|nitro>
                                    Discord upload plan (default: free)
+    --reframe <centre-crop|blurred-bars>
+                                   TikTok 9:16 reframe policy (default: centre-crop)
     --out <file.mp4>               Destination MP4 path (default: sibling file)
     --start <secs>                 Optional start timestamp in seconds
     --end <secs>                   Optional end timestamp in seconds
@@ -963,6 +967,7 @@ fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
     let mut output: Option<PathBuf> = None;
     let mut preset = ExportPresetFlag::Discord;
     let mut plan = DiscordPlan::Free;
+    let mut reframe = TikTokReframe::CentreCrop;
     let mut sdr_white_nits = 203.0_f32;
     let mut start_s: Option<f64> = None;
     let mut end_s: Option<f64> = None;
@@ -985,6 +990,7 @@ fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
                 preset = match value {
                     "discord" => ExportPresetFlag::Discord,
                     "youtube" => ExportPresetFlag::YouTube,
+                    "tiktok" => ExportPresetFlag::TikTok,
                     "proxy" => ExportPresetFlag::Proxy,
                     other => return Err(format!("unknown --preset `{other}`")),
                 };
@@ -996,6 +1002,14 @@ fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
                     "nitro-basic" => DiscordPlan::NitroBasic,
                     "nitro" => DiscordPlan::Nitro,
                     other => return Err(format!("unknown --plan `{other}`")),
+                };
+            }
+            "--reframe" => {
+                let value = next_value(raw, &mut index, "--reframe")?;
+                reframe = match value {
+                    "centre-crop" | "center-crop" => TikTokReframe::CentreCrop,
+                    "blurred-bars" => TikTokReframe::BlurredBars,
+                    other => return Err(format!("unknown --reframe `{other}`")),
                 };
             }
             "--sdr-white" => {
@@ -1031,6 +1045,7 @@ fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
             output: None,
             preset,
             plan,
+            reframe,
             sdr_white_nits,
             start_s,
             end_s,
@@ -1044,6 +1059,7 @@ fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
         output,
         preset,
         plan,
+        reframe,
         sdr_white_nits,
         start_s,
         end_s,
@@ -1162,6 +1178,7 @@ fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
     let suffix = match args.preset {
         ExportPresetFlag::Discord => "discord",
         ExportPresetFlag::YouTube => "youtube",
+        ExportPresetFlag::TikTok => "tiktok",
         ExportPresetFlag::Proxy => "proxy",
     };
     let out_path = args.output.unwrap_or_else(|| {
@@ -1250,6 +1267,28 @@ fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
                 &out_path,
                 &ExportPreset::YouTube {
                     passthrough_hdr: true,
+                    tonemap,
+                    audio: AudioMixOptions::default(),
+                },
+                range,
+            )
+            .map_err(|error| {
+                eprintln!("export failed: {error}");
+                ExitCode::from(1)
+            })?;
+            println!(
+                "exported={} bytes={} duration_s={:.3}",
+                res.path.display(),
+                res.bytes,
+                res.duration_s
+            );
+        }
+        ExportPresetFlag::TikTok => {
+            let res = export_clip_range(
+                &args.input,
+                &out_path,
+                &ExportPreset::TikTok {
+                    reframe: args.reframe,
                     tonemap,
                     audio: AudioMixOptions::default(),
                 },
@@ -1560,6 +1599,27 @@ mod tests {
         );
         assert!(!shot.clipboard);
         assert_eq!(shot.sdr_white_nits, Some(240.0));
+
+        let tt = parse_export_args(&strings(&[
+            "--in",
+            "D:\\clips\\test.mkv",
+            "--preset",
+            "tiktok",
+            "--reframe",
+            "blurred-bars",
+        ]))
+        .expect("tiktok export subcommand parses");
+        assert_eq!(tt.preset, ExportPresetFlag::TikTok);
+        assert_eq!(tt.reframe, TikTokReframe::BlurredBars);
+        assert!(parse_export_args(&strings(&[
+            "--in",
+            "D:\\clips\\test.mkv",
+            "--preset",
+            "tiktok",
+            "--reframe",
+            "stretch",
+        ]))
+        .is_err());
 
         assert!(parse_screenshot_args(&strings(&["--region", "1,2,3"]), PathBuf::from("x")).is_err());
         assert!(

@@ -15,6 +15,7 @@ pub mod hdr;
 pub mod screenshot;
 pub mod source;
 pub mod surface;
+pub mod system;
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -30,6 +31,10 @@ pub use hdr::HdrTransform;
 pub use screenshot::{capture_one_shot_still, readback_still};
 pub use source::CaptureSource;
 pub use surface::D3d11SurfacePool;
+pub use system::{
+    format_run_command, free_disk_bytes, get_launch_at_login, power_source, set_launch_at_login,
+    PowerSource,
+};
 
 /// Why the platform layer could not do what was asked.
 #[derive(Debug)]

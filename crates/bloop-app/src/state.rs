@@ -6,11 +6,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bloop_core::save::SavedClip;
 use bloop_core::screenshot::{CapturedStill, CropRect};
+use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    extract_poster, save_screenshot, write_preview_png, DiscordPlan, ExportJobKind, ExportPreset,
-    ExportQueue, JobId, JobPriority, JobStatus, TonemapConfig, TonemapCurve, TrimMode, TrimRange,
+    compute_fit, extract_poster, save_screenshot, write_preview_png, AudioMixOptions, DiscordPlan,
+    ExportJobKind, ExportPreset, ExportQueue, JobId, JobPriority, JobStatus, TikTokReframe,
+    TonemapConfig, TonemapCurve, TrimMode, TrimRange,
 };
-use bloop_platform::{capture_one_shot_still, copy_image_to_clipboard, list_displays, DisplayInfo};
+use bloop_hotkeys::Action;
+use bloop_platform::{
+    capture_one_shot_still, copy_image_to_clipboard, free_disk_bytes, get_launch_at_login,
+    list_displays, power_source, DisplayInfo, PowerSource,
+};
 use bloop_store::{
     dated_screenshot_dir, poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus,
     ScreenshotRecord,
@@ -19,6 +25,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::capture::CaptureController;
+use crate::hotkeys::AppHotkeyManager;
+use crate::settings::{
+    default_settings_path, load_settings, AppSettings, HelpEntryDto, HotkeyConflictDto,
+    SETTINGS_HELP,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +150,18 @@ impl Default for CaptureStatusDto {
     }
 }
 
+fn default_keyframe_interval_s() -> u32 {
+    1
+}
+
+fn default_bitrate_mbps() -> u32 {
+    40
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CaptureStartConfigDto {
     pub display_id: u32,
@@ -146,6 +169,16 @@ pub struct CaptureStartConfigDto {
     pub cap_fps: Option<u32>,
     pub audio_system: bool,
     pub audio_mic: bool,
+    #[serde(default = "default_keyframe_interval_s")]
+    pub keyframe_interval_s: u32,
+    #[serde(default = "default_bitrate_mbps")]
+    pub bitrate_mbps: u32,
+    #[serde(default)]
+    pub free_space_floor_gib: u32,
+    #[serde(default)]
+    pub pause_on_battery: bool,
+    #[serde(default = "default_true")]
+    pub health_warnings: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -153,6 +186,7 @@ pub struct CaptureStartConfigDto {
 pub enum ExportPresetKindDto {
     Discord,
     YouTube,
+    TikTok,
     Custom,
 }
 
@@ -164,6 +198,7 @@ pub struct ExportRequestDto {
     pub discord_plan: Option<DiscordPlan>,
     pub custom_cap_mib: Option<u64>,
     pub passthrough_hdr: Option<bool>,
+    pub tiktok_reframe: Option<TikTokReframe>,
     pub max_height: Option<u32>,
     pub video_bitrate_mbps: Option<f64>,
     pub tonemap_curve: Option<TonemapCurve>,
@@ -245,6 +280,22 @@ pub struct ScreenshotFailedPayload {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoDiscordSkippedPayload {
+    pub clip_title: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsSnapshotDto {
+    pub settings: AppSettings,
+    pub conflicts: Vec<HotkeyConflictDto>,
+    pub power_source: &'static str,
+    pub free_disk_bytes: u64,
+    pub launch_at_login_actual: bool,
+    pub help: Vec<HelpEntryDto>,
+}
+
 pub struct AppState {
     pub library_root: Mutex<PathBuf>,
     pub store: Mutex<LibraryStore>,
@@ -253,25 +304,47 @@ pub struct AppState {
     pub capture: Mutex<CaptureController>,
     pub app_handle: Mutex<Option<AppHandle>>,
     pub pending_region: Mutex<Option<PendingRegionCapture>>,
+    pub settings_path: PathBuf,
+    pub settings: Mutex<AppSettings>,
+    pub hotkeys: Mutex<AppHotkeyManager>,
 }
 
 impl AppState {
     pub fn new(initial_root: PathBuf) -> Result<Self, String> {
-        std::fs::create_dir_all(&initial_root)
-            .map_err(|e| format!("failed to create library root {}: {e}", initial_root.display()))?;
-        let db_path = initial_root.join("library.db");
+        let settings_path = default_settings_path(&initial_root);
+        Self::new_with_settings_path(initial_root, settings_path)
+    }
+
+    pub fn new_with_settings_path(
+        initial_root: PathBuf,
+        settings_path: PathBuf,
+    ) -> Result<Self, String> {
+        let mut settings = load_settings(&settings_path, &initial_root);
+        let root = if settings_path.exists() && settings.storage.clip_folder.is_absolute() {
+            settings.storage.clip_folder.clone()
+        } else {
+            settings.storage.clip_folder = initial_root.clone();
+            initial_root
+        };
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("failed to create library root {}: {e}", root.display()))?;
+        let db_path = root.join("library.db");
         let store = LibraryStore::open(&db_path)
             .map_err(|e| format!("failed to open library index {}: {e}", db_path.display()))?;
-        let _ = store.scan_dir(&initial_root);
+        let _ = store.scan_dir(&root);
+        let allow_while_buffering = settings.exports.allow_while_buffering;
 
         Ok(Self {
-            library_root: Mutex::new(initial_root),
+            library_root: Mutex::new(root),
             store: Mutex::new(store),
-            queue: Arc::new(ExportQueue::new(false)),
+            queue: Arc::new(ExportQueue::new(allow_while_buffering)),
             jobs: Arc::new(Mutex::new(Vec::new())),
             capture: Mutex::new(CaptureController::new()),
             app_handle: Mutex::new(None),
             pending_region: Mutex::new(None),
+            settings_path,
+            settings: Mutex::new(settings),
+            hotkeys: Mutex::new(AppHotkeyManager::new()),
         })
     }
 
@@ -631,6 +704,7 @@ impl AppState {
         }
 
         let _ = self.enqueue_proxy_if_needed(&record);
+        let record_for_auto = record.clone();
         self.emit_event(
             "clip-saved",
             ClipSavedPayload {
@@ -638,6 +712,71 @@ impl AppState {
             },
         );
         self.emit_event("library-updated", ());
+        self.maybe_enqueue_auto_discord(&record_for_auto, sdr_white_nits);
+    }
+
+    pub fn maybe_enqueue_auto_discord(&self, clip: &ClipRecord, sdr_white_nits: f32) {
+        let (enabled, plan, caps, curve, discord_dir, system_gain, mic_gain, preserve_stems) = {
+            let s = self.settings.lock().expect("settings lock");
+            let p = s.active_profile();
+            (
+                s.exports.auto_discord_on_save,
+                s.exports.default_discord_plan,
+                s.exports.upload_caps,
+                s.exports.default_tonemap_curve,
+                s.exports.destinations.discord_dir.clone(),
+                p.system_gain,
+                p.mic_gain,
+                p.preserve_stems,
+            )
+        };
+        if !enabled {
+            return;
+        }
+        let duration_s = if clip.duration_ns > 0 {
+            (clip.duration_ns as f64) / 1_000_000_000.0
+        } else {
+            return;
+        };
+        let fit = compute_fit(duration_s, caps.cap_for(&plan), DEFAULT_AUDIO_BPS);
+        if !fit.fits_whole_clip {
+            self.emit_event(
+                "auto-discord-skipped",
+                AutoDiscordSkippedPayload {
+                    clip_title: clip.title.clone(),
+                    reason: format!(
+                        "{:.1}s exceeds Discord upload limit (max {:.1}s at floor)",
+                        fit.clip_duration_s, fit.floor_fit_s
+                    ),
+                },
+            );
+            return;
+        }
+
+        let mut out_path = default_export_path(&clip.path, "discord");
+        if let Some(dir) = discord_dir {
+            if !dir.as_os_str().is_empty() {
+                if let Some(file_name) = out_path.file_name() {
+                    out_path = dir.join(file_name);
+                }
+            }
+        }
+        let preset = ExportPreset::Discord {
+            plan,
+            caps,
+            tonemap: TonemapConfig {
+                peak_nits: clip.peak_nits.unwrap_or(1000.0),
+                sdr_white_nits,
+                desat: 0.0,
+                curve,
+            },
+            audio: AudioMixOptions {
+                stem_gains: vec![system_gain, mic_gain],
+                preserve_stems,
+                audio_bitrate_bps: DEFAULT_AUDIO_BPS,
+            },
+        };
+        let _ = self.enqueue_export(clip, out_path, preset, None, "Auto Discord MP4".to_string());
     }
 
     pub fn grab_still_for_display(&self, display_id: u32) -> Result<(CapturedStill, DisplayInfo), String> {
@@ -668,12 +807,19 @@ impl AppState {
         region: Option<CropRect>,
     ) -> Result<(ScreenshotRecord, bool), String> {
         let root = self.library_root.lock().expect("root lock").clone();
+        let custom_shot_dir = {
+            let s = self.settings.lock().expect("settings lock");
+            s.storage.screenshot_folder.clone()
+        };
         let now_s = unix_now_s();
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let dest_dir = dated_screenshot_dir(&root, now_s);
+        let dest_dir = match custom_shot_dir {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => dated_screenshot_dir(&root, now_s),
+        };
         let stem = format!("shot-{millis}");
 
         let (saved, rendered) = save_screenshot(&still, &dest_dir, &stem, region, None)
@@ -781,23 +927,126 @@ impl AppState {
         }
     }
 
-    pub fn handle_hotkey_screenshot(
-        self: &Arc<Self>,
-        is_region: bool,
-        still: CapturedStill,
-        display_id: u32,
-    ) {
-        let state = Arc::clone(self);
-        std::thread::spawn(move || {
-            if is_region {
-                let display = resolve_display_info(display_id, &still);
-                if let Err(err) = state.begin_region_screenshot(still, display) {
-                    state.emit_event("screenshot-failed", ScreenshotFailedPayload { error: err });
-                }
-            } else if let Err(err) = state.finalize_screenshot(still, None) {
-                state.emit_event("screenshot-failed", ScreenshotFailedPayload { error: err });
+    pub fn dispatch_hotkey_action(self: &Arc<Self>, action: Action) {
+        match action {
+            Action::SaveClip => {
+                let capture = self.capture.lock().expect("capture lock");
+                let _ = capture.save_clip();
             }
-        });
+            Action::ToggleRecording => {
+                let capture = self.capture.lock().expect("capture lock");
+                let _ = capture.toggle_recording();
+            }
+            Action::ScreenshotFull => {
+                let display_id = {
+                    let s = self.settings.lock().expect("settings lock");
+                    s.active_profile().display_id
+                };
+                let state = Arc::clone(self);
+                std::thread::spawn(move || match state.grab_still_for_display(display_id) {
+                    Ok((still, _)) => {
+                        if let Err(err) = state.finalize_screenshot(still, None) {
+                            state.emit_event(
+                                "screenshot-failed",
+                                ScreenshotFailedPayload { error: err },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        state.emit_event("screenshot-failed", ScreenshotFailedPayload { error: err });
+                    }
+                });
+            }
+            Action::ScreenshotRegion => {
+                let display_id = {
+                    let s = self.settings.lock().expect("settings lock");
+                    s.active_profile().display_id
+                };
+                let state = Arc::clone(self);
+                std::thread::spawn(move || match state.grab_still_for_display(display_id) {
+                    Ok((still, display)) => {
+                        if let Err(err) = state.begin_region_screenshot(still, display) {
+                            state.emit_event(
+                                "screenshot-failed",
+                                ScreenshotFailedPayload { error: err },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        state.emit_event("screenshot-failed", ScreenshotFailedPayload { error: err });
+                    }
+                });
+            }
+            Action::OpenLibrary => {
+                let handle = self.app_handle.lock().expect("app_handle lock").clone();
+                if let Some(app) = handle {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn start_active_profile_capture(self: &Arc<Self>) -> Result<CaptureStatusDto, String> {
+        let config = {
+            let s = self.settings.lock().expect("settings lock");
+            let p = s.active_profile();
+            CaptureStartConfigDto {
+                display_id: p.display_id,
+                replay_s: p.replay_length_s,
+                cap_fps: p.cap_fps,
+                audio_system: p.audio_system,
+                audio_mic: p.audio_mic,
+                keyframe_interval_s: p.keyframe_interval_s,
+                bitrate_mbps: p.bitrate_mbps,
+                free_space_floor_gib: s.storage.free_space_floor_gib,
+                pause_on_battery: s.startup.pause_on_battery,
+                health_warnings: p.health_warnings,
+            }
+        };
+        let root = self.library_root.lock().expect("root lock").clone();
+        let queue = Arc::clone(&self.queue);
+        let weak_save = Arc::downgrade(self);
+        let weak_status = Arc::downgrade(self);
+        let mut capture = self.capture.lock().expect("capture lock");
+        capture.start(
+            config,
+            root,
+            queue,
+            move |saved, sdr_white_nits| {
+                if let Some(st) = weak_save.upgrade() {
+                    st.ingest_saved_clip(saved, sdr_white_nits);
+                }
+            },
+            move |status| {
+                if let Some(st) = weak_status.upgrade() {
+                    st.emit_event("capture-status", status);
+                }
+            },
+        )
+    }
+
+    pub fn settings_snapshot(&self, conflicts: Vec<HotkeyConflictDto>) -> SettingsSnapshotDto {
+        let settings = self.settings.lock().expect("settings lock").clone();
+        let root = self.library_root.lock().expect("root lock").clone();
+        let power = match power_source() {
+            PowerSource::Ac => "ac",
+            PowerSource::Battery => "battery",
+            PowerSource::Unknown => "unknown",
+        };
+        let free_disk = free_disk_bytes(&root).unwrap_or(0);
+        let launch_actual = get_launch_at_login().unwrap_or(settings.startup.launch_at_login);
+        SettingsSnapshotDto {
+            settings,
+            conflicts,
+            power_source: power,
+            free_disk_bytes: free_disk,
+            launch_at_login_actual: launch_actual,
+            help: SETTINGS_HELP.to_vec(),
+        }
     }
 }
 
@@ -893,7 +1142,8 @@ mod tests {
     fn enqueue_poster_and_proxy_deduplicate_active_jobs() {
         let root = std::env::temp_dir().join(format!("bloop-app-state-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let state = AppState::new(root.clone()).expect("init app state");
+        let state = AppState::new_with_settings_path(root.clone(), root.join("settings.json"))
+            .expect("init app state");
         state.queue.set_buffer_active(true);
 
         let clip = {
@@ -941,7 +1191,8 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("bloop-app-shot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let state = AppState::new(root.clone()).expect("init app state");
+        let state = AppState::new_with_settings_path(root.clone(), root.join("settings.json"))
+            .expect("init app state");
 
         let still = CapturedStill {
             width: 4,

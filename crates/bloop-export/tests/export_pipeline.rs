@@ -10,8 +10,8 @@ use bloop_core::screenshot::{CapturedStill, CropRect, StillPixelFormat};
 use bloop_export::{
     export_clip, export_clip_range, extract_poster, ffmpeg_bin, ffprobe_bin, generate_proxy,
     probe_keyframes, probe_media, save_screenshot, trim_clip, AudioMixOptions, DiscordPlan,
-    ExportError, ExportJobKind, ExportPreset, ExportQueue, JobPriority, JobStatus, TonemapConfig,
-    TrimMode, TrimRange, UploadCapTable,
+    ExportError, ExportJobKind, ExportPreset, ExportQueue, JobPriority, JobStatus, TikTokReframe,
+    TonemapConfig, TrimMode, TrimRange, UploadCapTable,
 };
 
 fn workdir(name: &str) -> PathBuf {
@@ -500,4 +500,49 @@ fn saved_sdr_and_hdr_pngs_decode_cleanly_in_ffmpeg() {
     let hdr_info = ffprobe_summary(&hdr_path);
     assert!(hdr_info.contains("width=12"));
     assert!(hdr_info.contains("height=6"));
+}
+
+#[test]
+fn exports_tiktok_vertical_centre_crop_and_blurred_bars_from_hdr() {
+    let dir = workdir("tiktok");
+    let master = dir.join("master.mkv");
+    generate_hdr_multi_stem_mkv(&master);
+
+    let cc_out = dir.join("tiktok_cc.mp4");
+    export_clip(
+        &master,
+        &cc_out,
+        &ExportPreset::TikTok {
+            reframe: TikTokReframe::CentreCrop,
+            tonemap: TonemapConfig::default(),
+            audio: AudioMixOptions::default(),
+        },
+    )
+    .expect("TikTok centre-crop export succeeds");
+    let cc_info = ffprobe_summary(&cc_out);
+    assert!(cc_info.contains("codec_name=h264"));
+    assert!(cc_info.contains("width=1080"));
+    assert!(cc_info.contains("height=1920"));
+    assert!(cc_info.contains("color_transfer=bt709"));
+    assert_eq!(cc_info.matches("codec_type=audio").count(), 1);
+    assert_decodes_cleanly(&cc_out);
+
+    let bb_out = dir.join("tiktok_bb.mp4");
+    export_clip(
+        &master,
+        &bb_out,
+        &ExportPreset::TikTok {
+            reframe: TikTokReframe::BlurredBars,
+            tonemap: TonemapConfig::default(),
+            audio: AudioMixOptions::default(),
+        },
+    )
+    .expect("TikTok blurred-bars export succeeds");
+    let bb_info = ffprobe_summary(&bb_out);
+    assert!(bb_info.contains("codec_name=h264"));
+    assert!(bb_info.contains("width=1080"));
+    assert!(bb_info.contains("height=1920"));
+    assert!(bb_info.contains("color_transfer=bt709"));
+    assert_eq!(bb_info.matches("codec_type=audio").count(), 1);
+    assert_decodes_cleanly(&bb_out);
 }

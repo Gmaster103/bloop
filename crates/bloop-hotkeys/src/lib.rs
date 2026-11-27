@@ -29,6 +29,30 @@ pub enum Action {
     OpenLibrary,
 }
 
+impl Action {
+    /// All configurable hotkey actions in canonical UI/settings order.
+    pub fn all() -> [Action; 5] {
+        [
+            Action::SaveClip,
+            Action::ToggleRecording,
+            Action::ScreenshotFull,
+            Action::ScreenshotRegion,
+            Action::OpenLibrary,
+        ]
+    }
+
+    /// Stable machine identifier for serialization and IPC.
+    pub fn id(self) -> &'static str {
+        match self {
+            Action::SaveClip => "save_clip",
+            Action::ToggleRecording => "toggle_recording",
+            Action::ScreenshotFull => "screenshot_full",
+            Action::ScreenshotRegion => "screenshot_region",
+            Action::OpenLibrary => "open_library",
+        }
+    }
+}
+
 /// A mouse button a binding can use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MouseButton {
@@ -123,6 +147,151 @@ pub struct Bind {
     pub keys: Vec<Key>,
     /// Mouse button that must be pressed, if the binding uses one.
     pub mouse: Option<MouseButton>,
+}
+
+/// Two or more actions bound to the same physical key/mouse combination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindConflict {
+    pub bind: String,
+    pub actions: Vec<Action>,
+}
+
+impl Bind {
+    /// Return a canonical representation with modifiers ordered (`Ctrl`, `Shift`,
+    /// `Alt`, `Win`) and duplicate keys removed so equivalent bindings compare equal.
+    pub fn normalized(&self) -> Bind {
+        let mut modifiers = [false; 4];
+        let mut others = Vec::new();
+        for key in &self.keys {
+            match key {
+                Key::Modifier(Modifier::Ctrl) => modifiers[0] = true,
+                Key::Modifier(Modifier::Shift) => modifiers[1] = true,
+                Key::Modifier(Modifier::Alt) => modifiers[2] = true,
+                Key::Modifier(Modifier::Win) => modifiers[3] = true,
+                other => {
+                    if !others.contains(other) {
+                        others.push(*other);
+                    }
+                }
+            }
+        }
+        others.sort_by_key(key_sort_key);
+
+        let mut keys = Vec::new();
+        if modifiers[0] {
+            keys.push(Key::Modifier(Modifier::Ctrl));
+        }
+        if modifiers[1] {
+            keys.push(Key::Modifier(Modifier::Shift));
+        }
+        if modifiers[2] {
+            keys.push(Key::Modifier(Modifier::Alt));
+        }
+        if modifiers[3] {
+            keys.push(Key::Modifier(Modifier::Win));
+        }
+        keys.extend(others);
+
+        Bind {
+            keys,
+            mouse: self.mouse,
+        }
+    }
+
+    /// Format this binding in canonical human-readable form (e.g. `Ctrl+Shift+F9`).
+    pub fn format_display(&self) -> String {
+        let norm = self.normalized();
+        let mut parts: Vec<String> = norm.keys.iter().map(format_key).collect();
+        if let Some(btn) = norm.mouse {
+            parts.push(format_mouse(btn).to_string());
+        }
+        parts.join("+")
+    }
+}
+
+/// Find every normalized binding shared by two or more distinct actions.
+pub fn detect_conflicts(binds: &[(Action, Bind)]) -> Vec<BindConflict> {
+    let mut groups: Vec<(Bind, Vec<Action>)> = Vec::new();
+    for (action, bind) in binds {
+        let norm = bind.normalized();
+        if let Some((_, actions)) = groups.iter_mut().find(|(b, _)| *b == norm) {
+            if !actions.contains(action) {
+                actions.push(*action);
+            }
+        } else {
+            groups.push((norm, vec![*action]));
+        }
+    }
+
+    groups
+        .into_iter()
+        .filter(|(_, actions)| actions.len() >= 2)
+        .map(|(bind, actions)| BindConflict {
+            bind: bind.format_display(),
+            actions,
+        })
+        .collect()
+}
+
+fn key_sort_key(key: &Key) -> (u8, u16) {
+    match key {
+        Key::Modifier(m) => (
+            0,
+            match m {
+                Modifier::Ctrl => 0,
+                Modifier::Shift => 1,
+                Modifier::Alt => 2,
+                Modifier::Win => 3,
+            },
+        ),
+        Key::Function(n) => (1, u16::from(*n)),
+        Key::Named(n) => (2, *n as u16),
+        Key::Char(c) => (3, *c as u16),
+    }
+}
+
+fn format_key(key: &Key) -> String {
+    match key {
+        Key::Modifier(Modifier::Ctrl) => "Ctrl".to_string(),
+        Key::Modifier(Modifier::Shift) => "Shift".to_string(),
+        Key::Modifier(Modifier::Alt) => "Alt".to_string(),
+        Key::Modifier(Modifier::Win) => "Win".to_string(),
+        Key::Function(n) => format!("F{n}"),
+        Key::Char(c) => c.to_ascii_uppercase().to_string(),
+        Key::Named(named) => match named {
+            NamedKey::Escape => "Esc",
+            NamedKey::Tab => "Tab",
+            NamedKey::Enter => "Enter",
+            NamedKey::Space => "Space",
+            NamedKey::Backspace => "Backspace",
+            NamedKey::Delete => "Delete",
+            NamedKey::Insert => "Insert",
+            NamedKey::Home => "Home",
+            NamedKey::End => "End",
+            NamedKey::PageUp => "PageUp",
+            NamedKey::PageDown => "PageDown",
+            NamedKey::Left => "Left",
+            NamedKey::Right => "Right",
+            NamedKey::Up => "Up",
+            NamedKey::Down => "Down",
+            NamedKey::PrintScreen => "PrintScreen",
+            NamedKey::Pause => "Pause",
+            NamedKey::ScrollLock => "ScrollLock",
+            NamedKey::CapsLock => "CapsLock",
+            NamedKey::NumLock => "NumLock",
+        }
+        .to_string(),
+    }
+}
+
+fn format_mouse(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "Mouse1",
+        MouseButton::Right => "Mouse2",
+        MouseButton::Middle => "Mouse3",
+        MouseButton::Four => "Mouse4",
+        MouseButton::Five => "Mouse5",
+    }
 }
 
 /// Why a binding could not be parsed.
