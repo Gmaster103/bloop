@@ -1,6 +1,6 @@
 {
   "identifier": "default",
   "description": "Default capability for bloop main window",
-  "windows": ["main"],
+  "windows": ["main", "region-selector"],
   "permissions": ["core:default"]
 }

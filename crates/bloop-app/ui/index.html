@@ -15,34 +15,57 @@
           <span class="brand-tag">HDR Replay &amp; Library</span>
         </div>
 
-        <div class="filter-tabs" role="tablist" aria-label="Filter clips by colour mode">
-          <button
-            class="filter-tab is-active"
-            data-filter="all"
-            role="tab"
-            aria-selected="true"
-            data-tooltip="Show every indexed clip in the current folder."
-          >
-            All <span class="tab-count" id="count-all">0</span>
-          </button>
-          <button
-            class="filter-tab"
-            data-filter="hdr"
-            role="tab"
-            aria-selected="false"
-            data-tooltip="Show only 10-bit PQ BT.2020 HDR master clips."
-          >
-            HDR <span class="tab-count" id="count-hdr">0</span>
-          </button>
-          <button
-            class="filter-tab"
-            data-filter="sdr"
-            role="tab"
-            aria-selected="false"
-            data-tooltip="Show only 8-bit SDR BT.709 clips."
-          >
-            SDR <span class="tab-count" id="count-sdr">0</span>
-          </button>
+        <div class="topbar-views">
+          <div class="filter-tabs" role="tablist" aria-label="Library media type">
+            <button
+              class="view-tab filter-tab is-active"
+              data-view="clips"
+              role="tab"
+              aria-selected="true"
+              data-tooltip="Browse saved MKV replay clips and recordings."
+            >
+              Clips <span class="tab-count" id="view-count-clips">0</span>
+            </button>
+            <button
+              class="view-tab filter-tab"
+              data-view="screenshots"
+              role="tab"
+              aria-selected="false"
+              data-tooltip="Browse captured full-display and region screenshots."
+            >
+              Screenshots <span class="tab-count" id="view-count-shots">0</span>
+            </button>
+          </div>
+
+          <div class="filter-tabs" role="tablist" aria-label="Filter media by colour mode">
+            <button
+              class="filter-tab color-tab is-active"
+              data-filter="all"
+              role="tab"
+              aria-selected="true"
+              data-tooltip="Show every indexed item in the current folder."
+            >
+              All <span class="tab-count" id="count-all">0</span>
+            </button>
+            <button
+              class="filter-tab color-tab"
+              data-filter="hdr"
+              role="tab"
+              aria-selected="false"
+              data-tooltip="Show only 10-bit PQ BT.2020 HDR items."
+            >
+              HDR <span class="tab-count" id="count-hdr">0</span>
+            </button>
+            <button
+              class="filter-tab color-tab"
+              data-filter="sdr"
+              role="tab"
+              aria-selected="false"
+              data-tooltip="Show only 8-bit SDR BT.709 items."
+            >
+              SDR <span class="tab-count" id="count-sdr">0</span>
+            </button>
+          </div>
         </div>
 
         <div class="topbar-actions">
@@ -85,8 +108,8 @@
           <div id="library-grid" class="library-grid"></div>
           <div id="library-empty" class="empty-state hidden">
             <div class="empty-icon" aria-hidden="true"></div>
-            <h2>No clips indexed yet</h2>
-            <p>
+            <h2 id="empty-title">No clips indexed yet</h2>
+            <p id="empty-body">
               Save a replay with <strong>F13</strong> while buffering, or switch to a folder that
               already holds bloop MKV clips.
             </p>
@@ -113,6 +136,7 @@
             </button>
           </div>
 
+          <div id="clip-inspector" class="clip-inspector">
           <section class="preview-box">
             <div class="preview-stage" id="preview-stage">
               <img id="preview-poster" class="preview-media hidden" alt="Clip poster thumbnail" />
@@ -486,6 +510,68 @@
               </button>
             </div>
           </section>
+          </div>
+
+          <div id="screenshot-inspector" class="screenshot-inspector hidden">
+            <section class="preview-box">
+              <div class="preview-stage">
+                <img id="shot-preview-img" class="preview-media" alt="Screenshot preview" />
+              </div>
+              <div class="preview-caption-row">
+                <span id="shot-caption" class="caption-note">
+                  8-bit sRGB PNG ready to paste; HDR displays also keep a 16-bit PQ master.
+                </span>
+              </div>
+            </section>
+
+            <section class="sub-section">
+              <div class="sub-heading">Screenshot Details</div>
+              <div id="shot-details" class="shot-details"></div>
+              <div class="shot-actions-grid">
+                <button
+                  id="btn-shot-clipboard"
+                  class="btn btn-primary"
+                  data-tooltip="Copy the 8-bit sRGB PNG to the Windows clipboard."
+                >
+                  Copy to Clipboard
+                </button>
+                <button
+                  id="btn-shot-reveal-sdr"
+                  class="btn btn-secondary"
+                  data-tooltip="Open Windows Explorer with the 8-bit sRGB PNG selected."
+                >
+                  Reveal SDR PNG
+                </button>
+                <button
+                  id="btn-shot-reveal-hdr"
+                  class="btn btn-secondary hidden"
+                  data-tooltip="Open Windows Explorer with the 16-bit HDR PQ master PNG selected."
+                >
+                  Reveal HDR Master
+                </button>
+                <button
+                  id="btn-shot-delete"
+                  class="btn btn-danger-ghost"
+                  data-tooltip="Remove this screenshot from the library index and optionally delete its PNG files."
+                >
+                  Delete
+                </button>
+              </div>
+              <div id="shot-delete-confirm" class="delete-confirm hidden">
+                <p>Remove this screenshot from the library?</p>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="chk-shot-delete-files" />
+                  <span>Also delete PNG, HDR master, and sidecar from disk</span>
+                </label>
+                <div class="delete-confirm-actions">
+                  <button id="btn-shot-delete-cancel" class="btn btn-secondary btn-xs">Cancel</button>
+                  <button id="btn-shot-delete-confirm" class="btn btn-danger btn-xs">
+                    Confirm Delete
+                  </button>
+                </div>
+              </div>
+            </section>
+          </div>
         </aside>
       </main>
 
@@ -602,12 +688,18 @@
             Record (F14)
           </button>
           <button
-            id="btn-screenshot-stub"
-            class="btn btn-ghost"
-            disabled
-            data-tooltip="Coming in M5 — full display and drag-a-region HDR/SDR screenshots."
+            id="btn-screenshot-full"
+            class="btn btn-secondary"
+            data-tooltip="Capture the whole selected display as an 8-bit sRGB PNG (plus 16-bit HDR PNG on HDR displays) and copy to clipboard (F15)."
           >
-            Screenshot
+            Screenshot (F15)
+          </button>
+          <button
+            id="btn-screenshot-region"
+            class="btn btn-secondary"
+            data-tooltip="Freeze the display and drag a region to capture and copy to clipboard (F16)."
+          >
+            Region (F16)
           </button>
         </div>
       </footer>

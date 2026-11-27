@@ -36,6 +36,10 @@ const ADAPTER_SHIFT: u32 = 16;
 pub struct DisplayInfo {
     /// Stable id: the adapter number in the high half, the output number low.
     pub id: u32,
+    /// Desktop X origin in virtual-screen physical pixels.
+    pub left: i32,
+    /// Desktop Y origin in virtual-screen physical pixels.
+    pub top: i32,
     /// Width in pixels of the display's desktop area.
     pub width: u32,
     /// Height in pixels of the display's desktop area.
@@ -174,6 +178,8 @@ fn describe(id: u32, desc: &DXGI_OUTPUT_DESC1, color: ColorInfo) -> Option<Displ
 
     Some(DisplayInfo {
         id,
+        left: desc.DesktopCoordinates.left,
+        top: desc.DesktopCoordinates.top,
         width,
         height,
         refresh_hz,

@@ -5,11 +5,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use bloop_core::color::ColorInfo;
+use bloop_core::screenshot::{CapturedStill, CropRect, StillPixelFormat};
 use bloop_export::{
     export_clip, export_clip_range, extract_poster, ffmpeg_bin, ffprobe_bin, generate_proxy,
-    probe_keyframes, probe_media, trim_clip, AudioMixOptions, DiscordPlan, ExportError,
-    ExportJobKind, ExportPreset, ExportQueue, JobPriority, JobStatus, TonemapConfig, TrimMode,
-    TrimRange, UploadCapTable,
+    probe_keyframes, probe_media, save_screenshot, trim_clip, AudioMixOptions, DiscordPlan,
+    ExportError, ExportJobKind, ExportPreset, ExportQueue, JobPriority, JobStatus, TonemapConfig,
+    TrimMode, TrimRange, UploadCapTable,
 };
 
 fn workdir(name: &str) -> PathBuf {
@@ -451,4 +453,51 @@ fn trims_hdr_master_fast_and_exact_and_exports_discord_subrange() {
         subrange_res.bytes
     );
     assert_decodes_cleanly(&subrange_out);
+}
+
+#[test]
+fn saved_sdr_and_hdr_pngs_decode_cleanly_in_ffmpeg() {
+    let dir = workdir("png_ffmpeg");
+    // 16x8 HDR scRGB frame with 2.5 (= 200 nits) and 12.5 (= 1000 nits) patterns.
+    let width = 16u32;
+    let height = 8u32;
+    let mut pixels = Vec::with_capacity((width * height * 8) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let half: u16 = if (x + y) % 2 == 0 { 0x4100 } else { 0x4a40 }; // 2.5 or 12.5
+            pixels.extend_from_slice(&half.to_le_bytes());
+            pixels.extend_from_slice(&0x4100u16.to_le_bytes());
+            pixels.extend_from_slice(&0x3c00u16.to_le_bytes());
+            pixels.extend_from_slice(&0x3c00u16.to_le_bytes());
+        }
+    }
+    let still = CapturedStill {
+        width,
+        height,
+        format: StillPixelFormat::Rgba16FloatScrgb,
+        color: ColorInfo::hdr_pq_2020(1000.0),
+        sdr_white_nits: Some(203.0),
+        pixels,
+    };
+
+    let (saved, _) = save_screenshot(
+        &still,
+        &dir,
+        "shot-hdr",
+        Some(CropRect {
+            x: 2,
+            y: 1,
+            width: 12,
+            height: 6,
+        }),
+        None,
+    )
+    .expect("save HDR region screenshot");
+
+    assert_decodes_cleanly(&saved.sdr_path);
+    let hdr_path = saved.hdr_master_path.expect("HDR master exists");
+    assert_decodes_cleanly(&hdr_path);
+    let hdr_info = ffprobe_summary(&hdr_path);
+    assert!(hdr_info.contains("width=12"));
+    assert!(hdr_info.contains("height=6"));
 }

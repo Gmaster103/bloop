@@ -393,6 +393,7 @@ dependencies = [
  "bloop-hotkeys",
  "bloop-platform",
  "bloop-store",
+ "png",
  "rfd",
  "serde",
  "serde_json",
@@ -424,6 +425,7 @@ name = "bloop-export"
 version = "0.1.0"
 dependencies = [
  "bloop-core",
+ "png",
  "serde",
  "serde_json",
 ]

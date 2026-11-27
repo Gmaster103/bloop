@@ -36,6 +36,7 @@ pub struct CaptureSource {
 struct State {
     session: CaptureSession,
     color: ColorInfo,
+    sdr_white_nits: Option<f32>,
     display_size: (u32, u32),
     last_color_check: Instant,
     transform: Option<HdrTransform>,
@@ -56,6 +57,7 @@ impl CaptureSource {
         let session = CaptureSession::start(&device, display_id, 2)?;
         let display = session.display();
         let color = display.color;
+        let sdr_white_nits = display.sdr_white_nits;
         let display_size = (display.width, display.height);
 
         Ok(Self {
@@ -65,6 +67,7 @@ impl CaptureSource {
             state: RefCell::new(State {
                 session,
                 color,
+                sdr_white_nits,
                 display_size,
                 last_color_check: Instant::now(),
                 transform: None,
@@ -197,6 +200,18 @@ impl FrameSource for CaptureSource {
     fn take_dropped_before_delivery(&self) -> u64 {
         std::mem::take(&mut self.state.borrow_mut().pre_dropped)
     }
+
+    fn capture_still(
+        &self,
+    ) -> Result<Option<bloop_core::screenshot::CapturedStill>, FrameSourceError> {
+        let state = self.state.borrow();
+        let Some(held) = state.held.as_ref() else {
+            return Ok(None);
+        };
+        crate::screenshot::readback_still(&self.device, held, state.color, state.sdr_white_nits)
+            .map(Some)
+            .map_err(source_error)
+    }
 }
 
 /// Restart the WGC capture session after a display mode or colour change.
@@ -208,6 +223,7 @@ fn restart_session(
     let new_session = CaptureSession::start(device, display_id, 2)?;
     let display = new_session.display();
     state.color = display.color;
+    state.sdr_white_nits = display.sdr_white_nits;
     state.display_size = (display.width, display.height);
     state.session = new_session;
     state.transform = None;

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>bloop — Region Screenshot</title>
+    <link rel="stylesheet" href="region.css" />
+  </head>
+  <body>
+    <div id="overlay-root" class="overlay-root">
+      <img id="freeze-img" class="freeze-img" alt="" draggable="false" />
+      <div id="veil" class="veil"></div>
+      <div id="selection-box" class="selection-box hidden"></div>
+      <div id="readout-pill" class="readout-pill hidden">0 × 0 px</div>
+      <div id="hint-pill" class="hint-pill">
+        Drag to capture region · Enter / F for full display · Esc or Right-click to cancel
+      </div>
+    </div>
+    <script type="module" src="region.js"></script>
+  </body>
+</html>

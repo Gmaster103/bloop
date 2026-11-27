@@ -9,6 +9,7 @@ pub mod mux;
 pub mod pipeline;
 pub mod ring;
 pub mod save;
+pub mod screenshot;
 
 #[test]
 fn ffmpeg_has_required_encoders() {

@@ -2,10 +2,15 @@ const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const state = {
+  view: "clips",
   filter: "all",
   clips: [],
+  screenshots: [],
   counts: { all: 0, hdr: 0, sdr: 0 },
+  totalClips: 0,
+  totalScreenshots: 0,
   selectedClipId: null,
+  selectedScreenshotId: null,
   selectedProbe: null,
   preset: "discord",
   outputEditedManually: false,
@@ -211,29 +216,43 @@ function updateTransportColorPill() {
 }
 
 async function refreshLibrary() {
-  const [allClips, filteredClips] = await Promise.all([
+  const [allClips, filteredClips, allShots, filteredShots] = await Promise.all([
     invoke("list_clips", { filter: "all" }),
     state.filter === "all" ? null : invoke("list_clips", { filter: state.filter }),
+    invoke("list_screenshots", { filter: "all" }),
+    state.filter === "all" ? null : invoke("list_screenshots", { filter: state.filter }),
   ]);
 
-  const hdrCount = allClips.filter((c) => c.is_hdr).length;
+  state.totalClips = allClips.length;
+  state.totalScreenshots = allShots.length;
+  el("view-count-clips").textContent = String(state.totalClips);
+  el("view-count-shots").textContent = String(state.totalScreenshots);
+
+  const activeItems = state.view === "screenshots" ? allShots : allClips;
+  const hdrCount = activeItems.filter((c) => c.is_hdr).length;
   state.counts = {
-    all: allClips.length,
+    all: activeItems.length,
     hdr: hdrCount,
-    sdr: allClips.length - hdrCount,
+    sdr: activeItems.length - hdrCount,
   };
   el("count-all").textContent = String(state.counts.all);
   el("count-hdr").textContent = String(state.counts.hdr);
   el("count-sdr").textContent = String(state.counts.sdr);
 
   state.clips = filteredClips ?? allClips;
+  state.screenshots = filteredShots ?? allShots;
   renderLibraryGrid();
 
-  if (state.selectedClipId !== null) {
+  if (state.view === "clips" && state.selectedClipId !== null) {
     const stillExists = allClips.find((c) => c.id === state.selectedClipId);
     if (stillExists) {
       updateInspectorPreview(stillExists);
     } else {
+      closeInspector();
+    }
+  } else if (state.view === "screenshots" && state.selectedScreenshotId !== null) {
+    const stillExists = allShots.find((s) => s.id === state.selectedScreenshotId);
+    if (!stillExists) {
       closeInspector();
     }
   }
@@ -244,7 +263,74 @@ function renderLibraryGrid() {
   const empty = el("library-empty");
   grid.innerHTML = "";
 
+  if (state.view === "screenshots") {
+    if (state.screenshots.length === 0) {
+      el("empty-title").textContent = "No screenshots yet";
+      el("empty-body").innerHTML =
+        "Press <strong>F15</strong> for a full screenshot or <strong>F16</strong> to drag a region, or use the buttons below.";
+      empty.classList.remove("hidden");
+      return;
+    }
+    empty.classList.add("hidden");
+    for (const shot of state.screenshots) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = `clip-card${shot.id === state.selectedScreenshotId ? " is-selected" : ""}`;
+      card.addEventListener("click", () => selectScreenshot(shot.id));
+
+      const thumbWrap = document.createElement("div");
+      thumbWrap.className = "clip-thumb-wrap";
+
+      const img = document.createElement("img");
+      img.className = "clip-thumb";
+      img.src = convertFileSrc(shot.path);
+      img.alt = shot.title;
+      img.loading = "lazy";
+      thumbWrap.appendChild(img);
+
+      const colorBadge = document.createElement("span");
+      colorBadge.className = shot.is_hdr ? "badge-hdr" : "badge-sdr";
+      colorBadge.textContent = shot.is_hdr
+        ? shot.peak_nits
+          ? `HDR · ${Math.round(shot.peak_nits)} nits`
+          : "HDR"
+        : "SDR";
+      thumbWrap.appendChild(colorBadge);
+
+      const modeBadge = document.createElement("span");
+      modeBadge.className = "badge-proxy is-ready";
+      modeBadge.textContent = shot.is_region ? "Region" : "Full";
+      thumbWrap.appendChild(modeBadge);
+
+      const resBadge = document.createElement("span");
+      resBadge.className = "badge-duration";
+      resBadge.textContent = `${shot.width}×${shot.height}`;
+      thumbWrap.appendChild(resBadge);
+
+      const body = document.createElement("div");
+      body.className = "clip-card-body";
+      const title = document.createElement("div");
+      title.className = "clip-title";
+      title.textContent = shot.title;
+      const sub = document.createElement("div");
+      sub.className = "clip-sub";
+      sub.innerHTML = `<span>${formatBytes(shot.bytes)}</span><span>${formatDate(
+        shot.created_at_s
+      )}</span>`;
+
+      body.appendChild(title);
+      body.appendChild(sub);
+      card.appendChild(thumbWrap);
+      card.appendChild(body);
+      grid.appendChild(card);
+    }
+    return;
+  }
+
   if (state.clips.length === 0) {
+    el("empty-title").textContent = "No clips indexed yet";
+    el("empty-body").innerHTML =
+      "Save a replay with <strong>F13</strong> while buffering, or switch to a folder that already holds bloop MKV clips.";
     empty.classList.remove("hidden");
     return;
   }
@@ -324,9 +410,12 @@ function renderLibraryGrid() {
 
 async function selectClip(clipId) {
   state.selectedClipId = clipId;
+  state.selectedScreenshotId = null;
   state.selectedProbe = null;
   state.outputEditedManually = false;
   el("delete-confirm").classList.add("hidden");
+  el("clip-inspector").classList.remove("hidden");
+  el("screenshot-inspector").classList.add("hidden");
   renderLibraryGrid();
 
   const clip = state.clips.find((c) => c.id === clipId);
@@ -366,8 +455,61 @@ async function selectClip(clipId) {
   await refreshDiscordFit();
 }
 
+function selectScreenshot(shotId) {
+  const shot = state.screenshots.find((s) => s.id === shotId);
+  if (!shot) return;
+  state.selectedScreenshotId = shotId;
+  state.selectedClipId = null;
+  state.selectedProbe = null;
+  const video = el("preview-video");
+  video.pause();
+  video.removeAttribute("src");
+
+  el("clip-inspector").classList.add("hidden");
+  el("screenshot-inspector").classList.remove("hidden");
+  el("shot-delete-confirm").classList.add("hidden");
+  el("inspector-pane").classList.remove("hidden");
+
+  el("inspector-title").textContent = shot.title;
+  el("inspector-meta").textContent = `${shot.width}×${shot.height} · ${
+    shot.is_hdr ? "HDR + sRGB PNG" : "SDR sRGB PNG"
+  } · ${shot.is_region ? "Region" : "Full Display"}`;
+  el("shot-preview-img").src = convertFileSrc(shot.path);
+  el("btn-shot-reveal-hdr").classList.toggle("hidden", !shot.hdr_master_path);
+
+  const details = el("shot-details");
+  details.innerHTML = "";
+  const addRow = (k, v) => {
+    const row = document.createElement("div");
+    row.className = "shot-detail-row";
+    const left = document.createElement("span");
+    left.textContent = k;
+    const right = document.createElement("span");
+    right.textContent = v;
+    row.appendChild(left);
+    row.appendChild(right);
+    details.appendChild(row);
+  };
+  addRow("Resolution", `${shot.width} × ${shot.height} px`);
+  addRow("Capture", shot.is_region ? "Region selection" : "Full display");
+  addRow(
+    "Colour",
+    shot.is_hdr
+      ? `HDR PQ (${shot.peak_nits ? `${Math.round(shot.peak_nits)} nits` : "BT.2020"})`
+      : "SDR sRGB (BT.709)"
+  );
+  addRow("SDR PNG", formatBytes(shot.bytes));
+  if (shot.hdr_master_path) {
+    addRow("HDR 16-bit PNG", formatBytes(shot.hdr_bytes || 0));
+  }
+  addRow("Saved", formatDate(shot.created_at_s));
+
+  renderLibraryGrid();
+}
+
 function closeInspector() {
   state.selectedClipId = null;
+  state.selectedScreenshotId = null;
   state.selectedProbe = null;
   const video = el("preview-video");
   video.pause();
@@ -705,10 +847,23 @@ function setupTooltips() {
 }
 
 function bindEvents() {
-  document.querySelectorAll(".filter-tab").forEach((btn) => {
+  document.querySelectorAll(".view-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.view = btn.dataset.view;
+      document.querySelectorAll(".view-tab").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      closeInspector();
+      refreshLibrary();
+    });
+  });
+
+  document.querySelectorAll(".color-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.filter = btn.dataset.filter;
-      document.querySelectorAll(".filter-tab").forEach((b) => {
+      document.querySelectorAll(".color-tab").forEach((b) => {
         const active = b === btn;
         b.classList.toggle("is-active", active);
         b.setAttribute("aria-selected", String(active));
@@ -1031,6 +1186,76 @@ function bindEvents() {
       showToast("Recording failed", String(err), { error: true });
     }
   });
+
+  el("btn-screenshot-full").addEventListener("click", async () => {
+    const displayId = Number(el("transport-display").value) || 0;
+    try {
+      await invoke("take_screenshot_full", { displayId });
+    } catch (err) {
+      showToast("Screenshot failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-screenshot-region").addEventListener("click", async () => {
+    const displayId = Number(el("transport-display").value) || 0;
+    try {
+      await invoke("start_region_screenshot", { displayId });
+    } catch (err) {
+      showToast("Region screenshot failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-shot-clipboard").addEventListener("click", async () => {
+    if (state.selectedScreenshotId === null) return;
+    try {
+      await invoke("copy_screenshot_to_clipboard", { screenshotId: state.selectedScreenshotId });
+      showToast("Copied to clipboard", "8-bit sRGB PNG is ready to paste.");
+    } catch (err) {
+      showToast("Clipboard copy failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-shot-reveal-sdr").addEventListener("click", async () => {
+    const shot = state.screenshots.find((s) => s.id === state.selectedScreenshotId);
+    if (!shot) return;
+    try {
+      await invoke("reveal_in_explorer", { path: shot.path });
+    } catch (err) {
+      showToast("Reveal failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-shot-reveal-hdr").addEventListener("click", async () => {
+    const shot = state.screenshots.find((s) => s.id === state.selectedScreenshotId);
+    if (!shot || !shot.hdr_master_path) return;
+    try {
+      await invoke("reveal_in_explorer", { path: shot.hdr_master_path });
+    } catch (err) {
+      showToast("Reveal failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-shot-delete").addEventListener("click", () => {
+    el("chk-shot-delete-files").checked = false;
+    el("shot-delete-confirm").classList.toggle("hidden");
+  });
+  el("btn-shot-delete-cancel").addEventListener("click", () => {
+    el("shot-delete-confirm").classList.add("hidden");
+  });
+  el("btn-shot-delete-confirm").addEventListener("click", async () => {
+    if (state.selectedScreenshotId === null) return;
+    const deleteFiles = el("chk-shot-delete-files").checked;
+    try {
+      await invoke("delete_screenshot", {
+        screenshotId: state.selectedScreenshotId,
+        deleteFiles,
+      });
+      closeInspector();
+      await refreshLibrary();
+    } catch (err) {
+      showToast("Delete failed", String(err), { error: true });
+    }
+  });
 }
 
 async function init() {
@@ -1075,6 +1300,34 @@ async function init() {
     } else {
       showToast("Export failed", p.error || p.output_path, { error: true });
     }
+  });
+  await listen("screenshot-saved", async (event) => {
+    const { screenshot, clipboard_ok } = event.payload;
+    await refreshLibrary();
+    const colorTag = screenshot.is_hdr ? "HDR + sRGB" : "SDR";
+    const clipTag = clipboard_ok ? " · Copied to clipboard" : "";
+    showToast(
+      "Screenshot saved",
+      `${screenshot.width}×${screenshot.height} · ${colorTag}${clipTag}`,
+      {
+        actionLabel: "Inspect",
+        onAction: async () => {
+          if (state.view !== "screenshots") {
+            state.view = "screenshots";
+            document.querySelectorAll(".view-tab").forEach((b) => {
+              const active = b.dataset.view === "screenshots";
+              b.classList.toggle("is-active", active);
+              b.setAttribute("aria-selected", String(active));
+            });
+            await refreshLibrary();
+          }
+          selectScreenshot(screenshot.id);
+        },
+      }
+    );
+  });
+  await listen("screenshot-failed", (event) => {
+    showToast("Screenshot failed", event.payload.error || "Capture failed", { error: true });
   });
 
   await Promise.all([refreshAppInfo(), refreshDisplays(), refreshJobs()]);

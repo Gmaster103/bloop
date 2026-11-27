@@ -16,6 +16,7 @@ use bloop_core::pipeline::{
     TickOutcome, DEFAULT_SEGMENT_NS,
 };
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
+use bloop_core::screenshot::CapturedStill;
 use bloop_export::ExportQueue;
 use bloop_hotkeys::{parse_bind, Action, HotkeyListener};
 use bloop_platform::{list_displays, CaptureSource, D3d11SurfacePool, WasapiAudioSource};
@@ -28,10 +29,12 @@ const DEFAULT_KEYFRAME_INTERVAL_S: u32 = 1;
 
 type OnSavedCallback = Arc<dyn Fn(&SavedClip, f32) + Send + Sync>;
 type OnStatusCallback = Arc<dyn Fn(CaptureStatusDto) + Send + Sync>;
+type OnScreenshotCallback = Arc<dyn Fn(bool, CapturedStill, u32) + Send + Sync>;
 
 enum CaptureCmd {
     SaveClip,
     ToggleRecording,
+    CaptureStill(mpsc::Sender<Result<CapturedStill, String>>),
     Stop,
 }
 
@@ -58,17 +61,19 @@ impl CaptureController {
         self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
 
-    pub fn start<F, S>(
+    pub fn start<F, S, H>(
         &mut self,
         config: CaptureStartConfigDto,
         library_root: PathBuf,
         queue: Arc<ExportQueue>,
         on_saved: F,
         on_status: S,
+        on_screenshot: H,
     ) -> Result<CaptureStatusDto, String>
     where
         F: Fn(&SavedClip, f32) + Send + Sync + 'static,
         S: Fn(CaptureStatusDto) + Send + Sync + 'static,
+        H: Fn(bool, CapturedStill, u32) + Send + Sync + 'static,
     {
         self.stop();
 
@@ -82,6 +87,7 @@ impl CaptureController {
         let status_arc = Arc::clone(&self.status);
         let on_saved = Arc::new(on_saved);
         let on_status = Arc::new(on_status);
+        let on_screenshot = Arc::new(on_screenshot);
 
         let handle = thread::Builder::new()
             .name("bloop-capture-loop".to_string())
@@ -95,6 +101,7 @@ impl CaptureController {
                     status_arc,
                     on_saved,
                     on_status,
+                    on_screenshot,
                 );
             })
             .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
@@ -151,6 +158,18 @@ impl CaptureController {
         tx.send(CaptureCmd::ToggleRecording)
             .map_err(|_| "capture worker stopped".to_string())
     }
+
+    pub fn capture_still(&self) -> Result<CapturedStill, String> {
+        let Some(tx) = &self.cmd_tx else {
+            return Err("capture buffer is not running".to_string());
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(CaptureCmd::CaptureStill(reply_tx))
+            .map_err(|_| "capture worker stopped".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "capture still timed out".to_string())?
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -163,6 +182,7 @@ fn run_capture_thread(
     status_arc: Arc<Mutex<CaptureStatusDto>>,
     on_saved: OnSavedCallback,
     on_status: OnStatusCallback,
+    on_screenshot: OnScreenshotCallback,
 ) {
     let source = match CaptureSource::start(config.display_id, config.cap_fps) {
         Ok(src) => src,
@@ -346,6 +366,14 @@ fn run_capture_thread(
                 CaptureCmd::ToggleRecording => {
                     trigger_toggle_recording(&mut pipeline, &on_saved, sdr_white_nits, &mut final_error);
                 }
+                CaptureCmd::CaptureStill(reply_tx) => {
+                    let res = match pipeline.capture_still() {
+                        Ok(Some(still)) => Ok(still),
+                        Ok(None) => Err("no frame captured yet".to_string()),
+                        Err(err) => Err(format!("screenshot readback failed: {err}")),
+                    };
+                    let _ = reply_tx.send(res);
+                }
             }
         }
 
@@ -368,6 +396,16 @@ fn run_capture_thread(
                             sdr_white_nits,
                             &mut final_error,
                         );
+                    }
+                    Action::ScreenshotFull => {
+                        if let Ok(Some(still)) = pipeline.capture_still() {
+                            on_screenshot(false, still, config.display_id);
+                        }
+                    }
+                    Action::ScreenshotRegion => {
+                        if let Ok(Some(still)) = pipeline.capture_still() {
+                            on_screenshot(true, still, config.display_id);
+                        }
                     }
                     _ => {}
                 }
@@ -505,6 +543,14 @@ fn start_hotkeys() -> Option<(HotkeyListener, bloop_hotkeys::ActionReceiver)> {
         (
             Action::ToggleRecording,
             parse_bind("f14").expect("default record bind is valid"),
+        ),
+        (
+            Action::ScreenshotFull,
+            parse_bind("f15").expect("default screenshot full bind is valid"),
+        ),
+        (
+            Action::ScreenshotRegion,
+            parse_bind("f16").expect("default screenshot region bind is valid"),
         ),
     ];
     HotkeyListener::start(binds).ok()

@@ -17,14 +17,21 @@ use bloop_core::pipeline::{
     State, TickOutcome, DEFAULT_SEGMENT_NS,
 };
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
+use bloop_core::screenshot::CropRect;
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, default_trimmed_path, export_clip_range, generate_proxy, probe_media, trim_clip,
-    AudioMixOptions, DiscordPlan, ExportPreset, TonemapConfig, TrimMode, TrimRange, UploadCapTable,
+    compute_fit, default_trimmed_path, export_clip_range, generate_proxy, probe_media,
+    save_screenshot, trim_clip, AudioMixOptions, DiscordPlan, ExportPreset, TonemapConfig,
+    TrimMode, TrimRange, UploadCapTable,
 };
 use bloop_hotkeys::{parse_bind, Action, ActionReceiver, HotkeyListener};
-use bloop_platform::{list_displays, CaptureSource, D3d11SurfacePool, WasapiAudioSource};
-use bloop_store::{poster_path, ColorFilter, LibraryStore, ProxyStatus};
+use bloop_platform::{
+    capture_one_shot_still, copy_image_to_clipboard, list_displays, CaptureSource,
+    D3d11SurfacePool, WasapiAudioSource,
+};
+use bloop_store::{
+    dated_screenshot_dir, poster_path, ColorFilter, LibraryStore, ProxyStatus,
+};
 
 /// One second in nanoseconds.
 const NS_PER_SEC: i64 = 1_000_000_000;
@@ -87,6 +94,16 @@ struct LibraryArgs {
     filter: ColorFilter,
 }
 
+#[derive(Debug, PartialEq)]
+struct ScreenshotArgs {
+    help: bool,
+    display_id: u32,
+    out: PathBuf,
+    region: Option<CropRect>,
+    clipboard: bool,
+    sdr_white_nits: Option<f32>,
+}
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     match raw.first().map(String::as_str) {
@@ -140,6 +157,24 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             return match run_library(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => code,
+            };
+        }
+        Some("screenshot") => {
+            let args = match parse_screenshot_args(&raw[1..], default_output_dir()) {
+                Ok(args) => args,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    eprintln!("run `bloop screenshot --help` for usage");
+                    return ExitCode::from(2);
+                }
+            };
+            if args.help {
+                print_screenshot_help();
+                return ExitCode::SUCCESS;
+            }
+            return match run_screenshot(args) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(code) => code,
             };
@@ -365,8 +400,8 @@ fn run(args: Args) -> Result<(), ExitCode> {
     Ok(())
 }
 
-/// Start the global hotkey listener with default M0 bindings (`f13` save,
-/// `f14` record). A failure is non-fatal so `--simulate-save-after` still works.
+/// Start the global hotkey listener with default M0/M5 bindings (`f13` save,
+/// `f14` record, `f15` screenshot). A failure is non-fatal so `--simulate-save-after` still works.
 fn start_hotkeys() -> Option<(HotkeyListener, ActionReceiver)> {
     let binds = vec![
         (
@@ -376,6 +411,10 @@ fn start_hotkeys() -> Option<(HotkeyListener, ActionReceiver)> {
         (
             Action::ToggleRecording,
             parse_bind("f14").expect("default record bind is valid"),
+        ),
+        (
+            Action::ScreenshotFull,
+            parse_bind("f15").expect("default screenshot bind is valid"),
         ),
     ];
 
@@ -431,7 +470,59 @@ fn handle_action(
                 })?;
             }
         }
-        Action::ScreenshotFull | Action::ScreenshotRegion | Action::OpenLibrary => {}
+        Action::ScreenshotFull => {
+            match pipeline.capture_still() {
+                Ok(Some(still)) => {
+                    let out_root = out.to_path_buf();
+                    std::thread::spawn(move || {
+                        let now_s = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                            .unwrap_or(0);
+                        let millis = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        let dest_dir = dated_screenshot_dir(&out_root, now_s);
+                        match save_screenshot(
+                            &still,
+                            &dest_dir,
+                            &format!("shot-{millis}"),
+                            None,
+                            None,
+                        ) {
+                            Ok((saved, rendered)) => {
+                                let clip_ok = copy_image_to_clipboard(
+                                    rendered.width,
+                                    rendered.height,
+                                    &rendered.rgba,
+                                    &rendered.png_bytes,
+                                )
+                                .is_ok();
+                                index_saved_screenshot(&out_root, &saved.sdr_path);
+                                println!(
+                                    "screenshot={} hdr_master={} width={} height={} color={} clipboard={}",
+                                    saved.sdr_path.display(),
+                                    saved
+                                        .hdr_master_path
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_else(|| "none".to_string()),
+                                    saved.width,
+                                    saved.height,
+                                    if saved.is_hdr { "hdr" } else { "sdr" },
+                                    clip_ok
+                                );
+                            }
+                            Err(err) => eprintln!("screenshot failed: {err}"),
+                        }
+                    });
+                }
+                Ok(None) => eprintln!("screenshot skipped: no frame buffered yet"),
+                Err(err) => eprintln!("screenshot failed: {err}"),
+            }
+        }
+        Action::ScreenshotRegion | Action::OpenLibrary => {}
     }
     Ok(())
 }
@@ -642,6 +733,70 @@ fn parse_args(raw: &[String], default_out: PathBuf) -> Result<Args, String> {
     Ok(args)
 }
 
+fn parse_screenshot_args(raw: &[String], default_out: PathBuf) -> Result<ScreenshotArgs, String> {
+    let mut args = ScreenshotArgs {
+        help: false,
+        display_id: 0,
+        out: default_out,
+        region: None,
+        clipboard: true,
+        sdr_white_nits: None,
+    };
+    let mut index = 0;
+    while index < raw.len() {
+        match raw[index].as_str() {
+            "-h" | "--help" => {
+                args.help = true;
+                index += 1;
+            }
+            "--display" => {
+                let value = next_value(raw, &mut index, "--display")?;
+                args.display_id = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --display value `{value}`"))?;
+            }
+            "--out" => {
+                args.out = PathBuf::from(next_value(raw, &mut index, "--out")?);
+            }
+            "--region" => {
+                let value = next_value(raw, &mut index, "--region")?;
+                let parts: Vec<&str> = value.split(',').collect();
+                if parts.len() != 4 {
+                    return Err(format!("invalid --region `{value}`, expected x,y,w,h"));
+                }
+                let parse_u32 = |s: &str| {
+                    s.trim()
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid --region coordinate `{s}`"))
+                };
+                let rect = CropRect {
+                    x: parse_u32(parts[0])?,
+                    y: parse_u32(parts[1])?,
+                    width: parse_u32(parts[2])?,
+                    height: parse_u32(parts[3])?,
+                };
+                if rect.width == 0 || rect.height == 0 {
+                    return Err("--region width and height must be positive".to_string());
+                }
+                args.region = Some(rect);
+            }
+            "--no-clipboard" => {
+                args.clipboard = false;
+                index += 1;
+            }
+            "--sdr-white" => {
+                let value = next_value(raw, &mut index, "--sdr-white")?;
+                let nits = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --sdr-white value `{value}`"))?;
+                args.sdr_white_nits = Some(nits);
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+    Ok(args)
+}
+
 fn next_value<'a>(raw: &'a [String], index: &mut usize, flag: &str) -> Result<&'a str, String> {
     let value = raw
         .get(*index + 1)
@@ -659,6 +814,7 @@ USAGE:
     bloop --headless [OPTIONS]
     bloop export --in <file.mkv> --preset <discord|youtube|proxy> [OPTIONS]
     bloop trim --in <file.mkv> --start <secs> --end <secs> [--mode fast|exact] [--out <file.mkv>]
+    bloop screenshot [--display <id>] [--out <dir>] [--region <x,y,w,h>] [--no-clipboard]
     bloop library [--out <dir>] [--filter <all|hdr|sdr>]
 
 OPTIONS:
@@ -675,9 +831,27 @@ OPTIONS:
     -h, --help                     Print this help message
 
 NOTES:
-    Default hotkeys: F13 saves the replay window; F14 toggles recording.
+    Default hotkeys: F13 saves the replay window; F14 toggles recording; F15 takes a screenshot.
     In status output, `captured` includes raw WGC deliveries dropped by the
     pre-conversion rate gate under `dropped_cap`."
+    );
+}
+
+fn print_screenshot_help() {
+    println!(
+        "\
+bloop screenshot — capture a colour-accurate SDR + HDR PNG screenshot
+
+USAGE:
+    bloop screenshot [OPTIONS]
+
+OPTIONS:
+    --display <id>                 Display id to capture (default: 0)
+    --out <dir>                    Library root directory (default: Videos\\bloop)
+    --region <x,y,w,h>             Optional pixel crop rectangle
+    --no-clipboard                 Do not copy the 8-bit sRGB image to the clipboard
+    --sdr-white <nits>             Override desktop SDR white level in nits
+    -h, --help                     Print this help message"
     );
 }
 
@@ -766,6 +940,20 @@ fn index_saved_clip(out_dir: &Path, saved: &SavedClip, sdr_white_nits: f32) {
     }
     if let Err(error) = store.set_poster(record.id, &poster) {
         eprintln!("warning: could not store poster path: {error}");
+    }
+}
+
+fn index_saved_screenshot(out_dir: &Path, png_path: &Path) {
+    let db_path = out_dir.join("library.db");
+    let store = match LibraryStore::open(&db_path) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("warning: could not open library index: {error}");
+            return;
+        }
+    };
+    if let Err(error) = store.ingest_screenshot(png_path) {
+        eprintln!("warning: could not index screenshot: {error}");
     }
 }
 
@@ -1141,6 +1329,68 @@ fn run_library(args: LibraryArgs) -> Result<(), ExitCode> {
     Ok(())
 }
 
+fn run_screenshot(args: ScreenshotArgs) -> Result<(), ExitCode> {
+    let still = capture_one_shot_still(args.display_id).map_err(|error| {
+        eprintln!("screenshot capture failed: {error}");
+        ExitCode::from(1)
+    })?;
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dest_dir = dated_screenshot_dir(&args.out, now_s);
+    let tonemap_override = args.sdr_white_nits.map(|sdr_white_nits| TonemapConfig {
+        peak_nits: still.color.peak_nits.unwrap_or(1000.0),
+        sdr_white_nits,
+        ..TonemapConfig::default()
+    });
+    let (saved, rendered) = save_screenshot(
+        &still,
+        &dest_dir,
+        &format!("shot-{millis}"),
+        args.region,
+        tonemap_override,
+    )
+    .map_err(|error| {
+        eprintln!("screenshot save failed: {error}");
+        ExitCode::from(1)
+    })?;
+
+    let mut copied = false;
+    if args.clipboard {
+        match copy_image_to_clipboard(
+            rendered.width,
+            rendered.height,
+            &rendered.rgba,
+            &rendered.png_bytes,
+        ) {
+            Ok(()) => copied = true,
+            Err(error) => eprintln!("warning: clipboard copy failed: {error}"),
+        }
+    }
+
+    index_saved_screenshot(&args.out, &saved.sdr_path);
+
+    println!(
+        "screenshot={} hdr_master={} width={} height={} color={} clipboard={}",
+        saved.sdr_path.display(),
+        saved
+            .hdr_master_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string()),
+        saved.width,
+        saved.height,
+        if saved.is_hdr { "hdr" } else { "sdr" },
+        copied
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1281,5 +1531,39 @@ mod tests {
         .expect("library subcommand parses");
         assert_eq!(lib.out, PathBuf::from("D:\\clips"));
         assert_eq!(lib.filter, ColorFilter::Hdr);
+
+        let shot = parse_screenshot_args(
+            &strings(&[
+                "--display",
+                "1",
+                "--out",
+                "D:\\shots",
+                "--region",
+                "100,200,800,600",
+                "--no-clipboard",
+                "--sdr-white",
+                "240",
+            ]),
+            PathBuf::from("fallback"),
+        )
+        .expect("screenshot subcommand parses");
+        assert_eq!(shot.display_id, 1);
+        assert_eq!(shot.out, PathBuf::from("D:\\shots"));
+        assert_eq!(
+            shot.region,
+            Some(CropRect {
+                x: 100,
+                y: 200,
+                width: 800,
+                height: 600,
+            })
+        );
+        assert!(!shot.clipboard);
+        assert_eq!(shot.sdr_white_nits, Some(240.0));
+
+        assert!(parse_screenshot_args(&strings(&["--region", "1,2,3"]), PathBuf::from("x")).is_err());
+        assert!(
+            parse_screenshot_args(&strings(&["--region", "1,2,0,10"]), PathBuf::from("x")).is_err()
+        );
     }
 }

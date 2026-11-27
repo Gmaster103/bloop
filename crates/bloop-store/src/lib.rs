@@ -30,6 +30,22 @@ CREATE TABLE IF NOT EXISTS clips (
     proxy_status TEXT NOT NULL DEFAULT 'pending'
 );
 CREATE INDEX IF NOT EXISTS idx_clips_created ON clips(created_at_s DESC, id DESC);
+CREATE TABLE IF NOT EXISTS screenshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    hdr_master_path TEXT,
+    title TEXT NOT NULL,
+    created_at_s INTEGER NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    hdr_bytes INTEGER,
+    is_hdr INTEGER NOT NULL,
+    peak_nits REAL,
+    sdr_white_nits REAL,
+    is_region INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_screenshots_created ON screenshots(created_at_s DESC, id DESC);
 "#;
 
 /// Status of a clip's 720p SDR WebView2 preview proxy.
@@ -102,6 +118,41 @@ pub struct NewClip {
     pub truncated: bool,
 }
 
+/// One indexed screenshot record stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenshotRecord {
+    pub id: i64,
+    pub path: PathBuf,
+    pub hdr_master_path: Option<PathBuf>,
+    pub title: String,
+    pub created_at_s: i64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub hdr_bytes: Option<u64>,
+    pub is_hdr: bool,
+    pub peak_nits: Option<f32>,
+    pub sdr_white_nits: Option<f32>,
+    pub is_region: bool,
+}
+
+/// Input metadata used to insert or refresh a screenshot row.
+#[derive(Debug, Clone)]
+pub struct NewScreenshot {
+    pub path: PathBuf,
+    pub hdr_master_path: Option<PathBuf>,
+    pub title: String,
+    pub created_at_s: i64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub hdr_bytes: Option<u64>,
+    pub is_hdr: bool,
+    pub peak_nits: Option<f32>,
+    pub sdr_white_nits: Option<f32>,
+    pub is_region: bool,
+}
+
 /// Summary returned by [`LibraryStore::scan_dir`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScanReport {
@@ -163,6 +214,24 @@ struct SidecarJson {
     truncated: bool,
     #[serde(default)]
     sdr_white_nits: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScreenshotSidecarJson {
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+    #[serde(default)]
+    is_hdr: bool,
+    #[serde(default)]
+    peak_nits: Option<f32>,
+    #[serde(default)]
+    sdr_white_nits: Option<f32>,
+    #[serde(default)]
+    hdr_master_file: Option<String>,
+    #[serde(default)]
+    region: Option<serde_json::Value>,
 }
 
 /// SQLite-backed clip library index.
@@ -283,12 +352,14 @@ impl LibraryStore {
         })
     }
 
-    /// Recursively scan `root` for `.mkv` clips (ignoring `buffer/` and
-    /// `.cache/`), ingesting new files and pruning rows whose files vanished.
+    /// Recursively scan `root` for `.mkv` clips and `.png` screenshots (ignoring
+    /// `buffer/` and `.cache/`, plus `.hdr.png` masters and temp files),
+    /// ingesting new files and pruning rows whose files vanished.
     pub fn scan_dir(&self, root: &Path) -> Result<ScanReport, StoreError> {
-        let mut disk_files = Vec::new();
+        let mut disk_mkvs = Vec::new();
+        let mut disk_pngs = Vec::new();
         if root.exists() {
-            collect_mkvs(root, &mut disk_files)?;
+            collect_media(root, &mut disk_mkvs, &mut disk_pngs)?;
         }
 
         let mut existing: Vec<(i64, String)> = Vec::new();
@@ -315,10 +386,40 @@ impl LibraryStore {
         }
 
         let mut added = 0usize;
-        for path in disk_files {
+        for path in disk_mkvs {
             let key = path_to_string(&path);
             if !existing_paths.contains(&key) {
                 self.ingest_clip(&path)?;
+                added += 1;
+            }
+        }
+
+        let mut existing_shots: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT id, path FROM screenshots")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                existing_shots.push(row?);
+            }
+        }
+
+        let mut existing_shot_paths = HashSet::with_capacity(existing_shots.len());
+        for (id, path_str) in existing_shots {
+            if !Path::new(&path_str).exists() {
+                self.conn
+                    .execute("DELETE FROM screenshots WHERE id = ?1", params![id])?;
+                removed += 1;
+            } else {
+                existing_shot_paths.insert(path_str);
+            }
+        }
+
+        for path in disk_pngs {
+            let key = path_to_string(&path);
+            if !existing_shot_paths.contains(&key) {
+                self.ingest_screenshot(&path)?;
                 added += 1;
             }
         }
@@ -395,6 +496,182 @@ impl LibraryStore {
         Ok(existing)
     }
 
+    /// Insert or refresh a screenshot row keyed by its unique SDR PNG path.
+    pub fn upsert_screenshot(&self, shot: &NewScreenshot) -> Result<ScreenshotRecord, StoreError> {
+        let path_str = path_to_string(&shot.path);
+        let hdr_str = shot.hdr_master_path.as_deref().map(path_to_string);
+        let bytes = i64::try_from(shot.bytes).unwrap_or(i64::MAX);
+        let hdr_bytes = shot
+            .hdr_bytes
+            .map(|b| i64::try_from(b).unwrap_or(i64::MAX));
+        self.conn.execute(
+            r#"
+            INSERT INTO screenshots (
+                path, hdr_master_path, title, created_at_s, width, height,
+                bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(path) DO UPDATE SET
+                hdr_master_path = excluded.hdr_master_path,
+                title = excluded.title,
+                created_at_s = excluded.created_at_s,
+                width = excluded.width,
+                height = excluded.height,
+                bytes = excluded.bytes,
+                hdr_bytes = excluded.hdr_bytes,
+                is_hdr = excluded.is_hdr,
+                peak_nits = excluded.peak_nits,
+                sdr_white_nits = excluded.sdr_white_nits,
+                is_region = excluded.is_region
+            "#,
+            params![
+                path_str,
+                hdr_str,
+                shot.title,
+                shot.created_at_s,
+                i64::from(shot.width),
+                i64::from(shot.height),
+                bytes,
+                hdr_bytes,
+                i32::from(shot.is_hdr),
+                shot.peak_nits.map(f64::from),
+                shot.sdr_white_nits.map(f64::from),
+                i32::from(shot.is_region),
+            ],
+        )?;
+
+        self.get_screenshot_by_path(&path_str)?
+            .ok_or_else(|| StoreError::Sidecar("upserted screenshot missing from index".to_string()))
+    }
+
+    /// Read file metadata, sibling `.bloop.json` sidecar, and optional `.hdr.png`
+    /// master for `png_path`, then upsert into the `screenshots` table.
+    pub fn ingest_screenshot(&self, png_path: &Path) -> Result<ScreenshotRecord, StoreError> {
+        let meta = fs::metadata(png_path)?;
+        let bytes = meta.len();
+        let created_at_s = meta
+            .modified()
+            .ok()
+            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let title = png_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "screenshot".to_string());
+
+        let (ihdr_w, ihdr_h) = read_png_dimensions(png_path).unwrap_or((0, 0));
+        let sidecar_path = png_path.with_extension("bloop.json");
+        let parsed: Option<ScreenshotSidecarJson> = if sidecar_path.exists() {
+            let raw = fs::read_to_string(&sidecar_path)?;
+            Some(
+                serde_json::from_str(&raw).map_err(|err| {
+                    StoreError::Sidecar(format!("{}: {err}", sidecar_path.display()))
+                })?,
+            )
+        } else {
+            None
+        };
+
+        let mut hdr_master_path = parsed
+            .as_ref()
+            .and_then(|s| s.hdr_master_file.as_deref())
+            .and_then(|name| png_path.parent().map(|p| p.join(name)))
+            .filter(|p| p.exists());
+        if hdr_master_path.is_none() {
+            let fallback_hdr = png_path.with_extension("hdr.png");
+            if fallback_hdr.exists() {
+                hdr_master_path = Some(fallback_hdr);
+            }
+        }
+        let hdr_bytes = hdr_master_path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok().map(|m| m.len()));
+
+        let (width, height, is_hdr, peak_nits, sdr_white_nits, is_region) = match parsed {
+            Some(s) => (
+                if s.width > 0 { s.width } else { ihdr_w },
+                if s.height > 0 { s.height } else { ihdr_h },
+                s.is_hdr || hdr_master_path.is_some(),
+                s.peak_nits,
+                s.sdr_white_nits,
+                s.region.is_some(),
+            ),
+            None => (
+                ihdr_w,
+                ihdr_h,
+                hdr_master_path.is_some(),
+                None,
+                None,
+                false,
+            ),
+        };
+
+        self.upsert_screenshot(&NewScreenshot {
+            path: png_path.to_path_buf(),
+            hdr_master_path,
+            title,
+            created_at_s,
+            width,
+            height,
+            bytes,
+            hdr_bytes,
+            is_hdr,
+            peak_nits,
+            sdr_white_nits,
+            is_region,
+        })
+    }
+
+    /// List indexed screenshots ordered newest-first, optionally filtered by colour mode.
+    pub fn list_screenshots(
+        &self,
+        filter: ColorFilter,
+    ) -> Result<Vec<ScreenshotRecord>, StoreError> {
+        let where_clause = match filter {
+            ColorFilter::All => "",
+            ColorFilter::Hdr => "WHERE is_hdr = 1",
+            ColorFilter::Sdr => "WHERE is_hdr = 0",
+        };
+        let sql = format!(
+            "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
+             bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region \
+             FROM screenshots {where_clause} ORDER BY created_at_s DESC, id DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_screenshot_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch a single screenshot by database row id.
+    pub fn get_screenshot(&self, id: i64) -> Result<Option<ScreenshotRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
+                 bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region \
+                 FROM screenshots WHERE id = ?1",
+                params![id],
+                row_to_screenshot_record,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Delete a screenshot row from the index and return its previous record if found.
+    pub fn delete_screenshot(&self, id: i64) -> Result<Option<ScreenshotRecord>, StoreError> {
+        let existing = self.get_screenshot(id)?;
+        if existing.is_some() {
+            self.conn
+                .execute("DELETE FROM screenshots WHERE id = ?1", params![id])?;
+        }
+        Ok(existing)
+    }
+
     /// Remove ready proxy files older than `max_age_s` relative to `now_s`,
     /// resetting those clips back to `ProxyStatus::Pending`.
     pub fn prune_proxies(&self, max_age_s: i64, now_s: i64) -> Result<Vec<PathBuf>, StoreError> {
@@ -438,12 +715,32 @@ impl LibraryStore {
             .optional()
             .map_err(StoreError::from)
     }
+
+    fn get_screenshot_by_path(&self, path: &str) -> Result<Option<ScreenshotRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
+                 bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region \
+                 FROM screenshots WHERE path = ?1",
+                params![path],
+                row_to_screenshot_record,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
 }
 
 /// Directory for clips saved at `unix_s`: `<root>/clips/YYYY-MM-DD`.
 pub fn dated_clip_dir(root: &Path, unix_s: i64) -> PathBuf {
     let (year, month, day) = utc_date_from_unix_s(unix_s);
     root.join("clips")
+        .join(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Directory for screenshots saved at `unix_s`: `<root>/screenshots/YYYY-MM-DD`.
+pub fn dated_screenshot_dir(root: &Path, unix_s: i64) -> PathBuf {
+    let (year, month, day) = utc_date_from_unix_s(unix_s);
+    root.join("screenshots")
         .join(format!("{year:04}-{month:02}-{day:02}"))
 }
 
@@ -490,7 +787,53 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> {
     })
 }
 
-fn collect_mkvs(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn row_to_screenshot_record(row: &Row<'_>) -> rusqlite::Result<ScreenshotRecord> {
+    let path: String = row.get(1)?;
+    let hdr_path: Option<String> = row.get(2)?;
+    let width_i64: i64 = row.get(5)?;
+    let height_i64: i64 = row.get(6)?;
+    let bytes_i64: i64 = row.get(7)?;
+    let hdr_bytes_i64: Option<i64> = row.get(8)?;
+    let is_hdr_i: i32 = row.get(9)?;
+    let peak: Option<f64> = row.get(10)?;
+    let sdr_white: Option<f64> = row.get(11)?;
+    let is_region_i: i32 = row.get(12)?;
+
+    Ok(ScreenshotRecord {
+        id: row.get(0)?,
+        path: PathBuf::from(path),
+        hdr_master_path: hdr_path.map(PathBuf::from),
+        title: row.get(3)?,
+        created_at_s: row.get(4)?,
+        width: u32::try_from(width_i64).unwrap_or(0),
+        height: u32::try_from(height_i64).unwrap_or(0),
+        bytes: u64::try_from(bytes_i64).unwrap_or(0),
+        hdr_bytes: hdr_bytes_i64.and_then(|v| u64::try_from(v).ok()),
+        is_hdr: is_hdr_i != 0,
+        peak_nits: peak.map(|v| v as f32),
+        sdr_white_nits: sdr_white.map(|v| v as f32),
+        is_region: is_region_i != 0,
+    })
+}
+
+fn read_png_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+    Some((width, height))
+}
+
+fn collect_media(
+    dir: &Path,
+    mkvs: &mut Vec<PathBuf>,
+    pngs: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -499,9 +842,17 @@ fn collect_mkvs(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
             if name == "buffer" || name == ".cache" {
                 continue;
             }
-            collect_mkvs(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("mkv") {
-            out.push(path);
+            collect_media(&path, mkvs, pngs)?;
+        } else {
+            let ext = path.extension().and_then(|e| e.to_str());
+            if ext == Some("mkv") {
+                mkvs.push(path);
+            } else if ext == Some("png") {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if !name.ends_with(".hdr.png") && !name.ends_with(".bloop-tmp.png") {
+                    pngs.push(path);
+                }
+            }
         }
     }
     Ok(())

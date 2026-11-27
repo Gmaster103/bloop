@@ -7,10 +7,12 @@
 
 pub mod audio_capture;
 pub mod capture;
+pub mod clipboard;
 pub mod convert;
 pub mod device;
 pub mod display;
 pub mod hdr;
+pub mod screenshot;
 pub mod source;
 pub mod surface;
 
@@ -20,10 +22,12 @@ use std::fmt;
 pub use audio_capture::{available_audio_sources, supports_process_loopback, WasapiAudioSource};
 
 pub use capture::{CaptureSession, CapturedFrame};
+pub use clipboard::copy_image_to_clipboard;
 pub use convert::{ConvertedSurface, Converter, DxgiInput};
 pub use device::{share_texture, DeviceHandle, DeviceLease};
 pub use display::{color_of_display, list_displays, DisplayInfo};
 pub use hdr::HdrTransform;
+pub use screenshot::{capture_one_shot_still, readback_still};
 pub use source::CaptureSource;
 pub use surface::D3d11SurfacePool;
 

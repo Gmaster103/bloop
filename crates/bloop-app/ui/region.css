@@ -1,0 +1,85 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #000;
+  cursor: crosshair;
+  user-select: none;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.overlay-root {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.freeze-img {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  object-fit: fill;
+  pointer-events: none;
+  display: block;
+}
+
+.veil {
+  position: fixed;
+  inset: 0;
+  background: rgba(6, 9, 14, 0.54);
+  pointer-events: none;
+}
+
+.selection-box {
+  position: fixed;
+  border: 2px solid #ff4d5a;
+  box-shadow: 0 0 0 99999px rgba(6, 9, 14, 0.54);
+  pointer-events: none;
+  background: transparent;
+}
+
+.readout-pill {
+  position: fixed;
+  z-index: 20;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: rgba(11, 14, 20, 0.92);
+  border: 1px solid rgba(255, 77, 90, 0.65);
+  color: #f8fafc;
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+}
+
+.hint-pill {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(11, 14, 20, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e2e8f0;
+  font-size: 12px;
+  pointer-events: none;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}

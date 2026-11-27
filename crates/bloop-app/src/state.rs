@@ -5,14 +5,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bloop_core::save::SavedClip;
+use bloop_core::screenshot::{CapturedStill, CropRect};
 use bloop_export::{
-    extract_poster, DiscordPlan, ExportJobKind, ExportPreset, ExportQueue, JobId, JobPriority,
-    JobStatus, TonemapConfig, TonemapCurve, TrimMode, TrimRange,
+    extract_poster, save_screenshot, write_preview_png, DiscordPlan, ExportJobKind, ExportPreset,
+    ExportQueue, JobId, JobPriority, JobStatus, TonemapConfig, TonemapCurve, TrimMode, TrimRange,
 };
-use bloop_platform::DisplayInfo;
-use bloop_store::{poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus};
+use bloop_platform::{capture_one_shot_still, copy_image_to_clipboard, list_displays, DisplayInfo};
+use bloop_store::{
+    dated_screenshot_dir, poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus,
+    ScreenshotRecord,
+};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::capture::CaptureController;
 
@@ -51,6 +55,8 @@ pub struct JobRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplayDto {
     pub id: u32,
+    pub left: i32,
+    pub top: i32,
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
@@ -77,6 +83,8 @@ impl From<&DisplayInfo> for DisplayDto {
         );
         Self {
             id: info.id,
+            left: info.left,
+            top: info.top,
             width: info.width,
             height: info.height,
             refresh_hz: info.refresh_hz,
@@ -211,6 +219,32 @@ pub struct ClipSavedPayload {
     pub clip: ClipRecord,
 }
 
+pub struct PendingRegionCapture {
+    pub still: CapturedStill,
+    pub display_id: u32,
+    pub preview_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RegionFreezeDto {
+    pub preview_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_hdr: bool,
+    pub display_id: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenshotSavedPayload {
+    pub screenshot: ScreenshotRecord,
+    pub clipboard_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenshotFailedPayload {
+    pub error: String,
+}
+
 pub struct AppState {
     pub library_root: Mutex<PathBuf>,
     pub store: Mutex<LibraryStore>,
@@ -218,6 +252,7 @@ pub struct AppState {
     pub jobs: Arc<Mutex<Vec<JobRecord>>>,
     pub capture: Mutex<CaptureController>,
     pub app_handle: Mutex<Option<AppHandle>>,
+    pub pending_region: Mutex<Option<PendingRegionCapture>>,
 }
 
 impl AppState {
@@ -236,6 +271,7 @@ impl AppState {
             jobs: Arc::new(Mutex::new(Vec::new())),
             capture: Mutex::new(CaptureController::new()),
             app_handle: Mutex::new(None),
+            pending_region: Mutex::new(None),
         })
     }
 
@@ -603,6 +639,182 @@ impl AppState {
         );
         self.emit_event("library-updated", ());
     }
+
+    pub fn grab_still_for_display(&self, display_id: u32) -> Result<(CapturedStill, DisplayInfo), String> {
+        let active_capture = {
+            let capture = self.capture.lock().expect("capture lock");
+            if capture.is_active() {
+                let active_id = capture.status().display_id;
+                let still = capture.capture_still()?;
+                Some((still, active_id))
+            } else {
+                None
+            }
+        };
+        let (still, resolved_id) = match active_capture {
+            Some(pair) => pair,
+            None => (
+                capture_one_shot_still(display_id).map_err(|e| format!("screenshot capture failed: {e}"))?,
+                display_id,
+            ),
+        };
+        let display = resolve_display_info(resolved_id, &still);
+        Ok((still, display))
+    }
+
+    pub fn finalize_screenshot(
+        &self,
+        still: CapturedStill,
+        region: Option<CropRect>,
+    ) -> Result<(ScreenshotRecord, bool), String> {
+        let root = self.library_root.lock().expect("root lock").clone();
+        let now_s = unix_now_s();
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dest_dir = dated_screenshot_dir(&root, now_s);
+        let stem = format!("shot-{millis}");
+
+        let (saved, rendered) = save_screenshot(&still, &dest_dir, &stem, region, None)
+            .map_err(|e| format!("failed to save screenshot: {e}"))?;
+
+        let clipboard_ok = copy_image_to_clipboard(
+            rendered.width,
+            rendered.height,
+            &rendered.rgba,
+            &rendered.png_bytes,
+        )
+        .is_ok();
+
+        let record = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .ingest_screenshot(&saved.sdr_path)
+                .map_err(|e| format!("failed to index screenshot: {e}"))?
+        };
+
+        self.emit_event(
+            "screenshot-saved",
+            ScreenshotSavedPayload {
+                screenshot: record.clone(),
+                clipboard_ok,
+            },
+        );
+        self.emit_event("library-updated", ());
+        Ok((record, clipboard_ok))
+    }
+
+    pub fn begin_region_screenshot(
+        self: &Arc<Self>,
+        still: CapturedStill,
+        display: DisplayInfo,
+    ) -> Result<(), String> {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let preview_path = self.cache_dir().join(format!("region-freeze-{millis}.png"));
+        write_preview_png(&still, &preview_path, None)
+            .map_err(|e| format!("failed to prepare region preview: {e}"))?;
+
+        let prev = {
+            let mut slot = self.pending_region.lock().expect("pending_region lock");
+            slot.replace(PendingRegionCapture {
+                still,
+                display_id: display.id,
+                preview_path,
+            })
+        };
+        if let Some(old) = prev {
+            let _ = std::fs::remove_file(old.preview_path);
+        }
+
+        let app = self
+            .app_handle
+            .lock()
+            .expect("app_handle lock")
+            .clone()
+            .ok_or_else(|| "application window is not ready".to_string())?;
+
+        if let Some(existing) = app.get_webview_window("region-selector") {
+            let _ = existing.close();
+        }
+
+        let win = tauri::WebviewWindowBuilder::new(
+            &app,
+            "region-selector",
+            tauri::WebviewUrl::App("region.html".into()),
+        )
+        .title("bloop region screenshot")
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .resizable(false)
+        .visible(false)
+        .content_protected(true)
+        .build()
+        .map_err(|e| format!("failed to open region selector: {e}"))?;
+
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            display.left,
+            display.top,
+        )));
+        let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+            display.width,
+            display.height,
+        )));
+        let _ = win.show();
+        let _ = win.set_focus();
+        Ok(())
+    }
+
+    pub fn clear_pending_region(&self) {
+        let pending = self
+            .pending_region
+            .lock()
+            .expect("pending_region lock")
+            .take();
+        if let Some(item) = pending {
+            let _ = std::fs::remove_file(item.preview_path);
+        }
+    }
+
+    pub fn handle_hotkey_screenshot(
+        self: &Arc<Self>,
+        is_region: bool,
+        still: CapturedStill,
+        display_id: u32,
+    ) {
+        let state = Arc::clone(self);
+        std::thread::spawn(move || {
+            if is_region {
+                let display = resolve_display_info(display_id, &still);
+                if let Err(err) = state.begin_region_screenshot(still, display) {
+                    state.emit_event("screenshot-failed", ScreenshotFailedPayload { error: err });
+                }
+            } else if let Err(err) = state.finalize_screenshot(still, None) {
+                state.emit_event("screenshot-failed", ScreenshotFailedPayload { error: err });
+            }
+        });
+    }
+}
+
+pub fn resolve_display_info(display_id: u32, still: &CapturedStill) -> DisplayInfo {
+    list_displays()
+        .into_iter()
+        .find(|d| d.id == display_id)
+        .unwrap_or(DisplayInfo {
+            id: display_id,
+            left: 0,
+            top: 0,
+            width: still.width,
+            height: still.height,
+            refresh_hz: 60,
+            color: still.color,
+            sdr_white_nits: still.sdr_white_nits,
+        })
 }
 
 pub fn default_export_path(input: &Path, suffix: &str) -> PathBuf {
@@ -649,6 +861,8 @@ mod tests {
     fn display_dto_formats_hdr_and_sdr_labels() {
         let hdr = DisplayInfo {
             id: 1,
+            left: 0,
+            top: 0,
             width: 3840,
             height: 2160,
             refresh_hz: 144,
@@ -662,6 +876,8 @@ mod tests {
 
         let sdr = DisplayInfo {
             id: 0,
+            left: 1920,
+            top: 0,
             width: 1920,
             height: 1080,
             refresh_hz: 60,
@@ -714,6 +930,52 @@ mod tests {
         );
         assert_eq!(trim_job.kind, JobKindDto::Trim);
         assert_eq!(trim_job.status, JobStatusDto::PausedForBuffer);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_screenshot_writes_files_and_indexes_in_sqlite() {
+        use bloop_core::screenshot::StillPixelFormat;
+        use bloop_store::ColorFilter;
+
+        let root = std::env::temp_dir().join(format!("bloop-app-shot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = AppState::new(root.clone()).expect("init app state");
+
+        let still = CapturedStill {
+            width: 4,
+            height: 2,
+            format: StillPixelFormat::Bgra8Srgb,
+            color: ColorInfo::sdr_709(),
+            sdr_white_nits: None,
+            pixels: vec![128; 4 * 2 * 4],
+        };
+        let (record, _clipboard_ok) = state
+            .finalize_screenshot(
+                still,
+                Some(CropRect {
+                    x: 1,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                }),
+            )
+            .expect("finalize screenshot");
+        assert!(record.path.exists());
+        assert_eq!(record.width, 2);
+        assert_eq!(record.height, 2);
+        assert!(record.is_region);
+        assert!(!record.is_hdr);
+
+        let listed = state
+            .store
+            .lock()
+            .unwrap()
+            .list_screenshots(ColorFilter::All)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, record.id);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -104,6 +104,14 @@ pub trait FrameSource {
     fn take_dropped_before_delivery(&self) -> u64 {
         0
     }
+
+    /// Read back the newest captured frame as a full-resolution still image.
+    ///
+    /// Returns `Ok(None)` when the source has not captured a frame yet or does
+    /// not support still readback (such as test fakes).
+    fn capture_still(&self) -> Result<Option<crate::screenshot::CapturedStill>, FrameSourceError> {
+        Ok(None)
+    }
 }
 
 /// Why a frame source failed.
@@ -501,6 +509,11 @@ impl Pipeline {
     /// The clip a save right now would produce.
     pub fn plan_clip(&self) -> Option<ClipPlan> {
         self.ring.plan_clip(self.newest_ns)
+    }
+
+    /// Read back the newest captured frame as a full-resolution still image.
+    pub fn capture_still(&self) -> Result<Option<crate::screenshot::CapturedStill>, PipelineError> {
+        self.source.capture_still().map_err(PipelineError::Source)
     }
 
     /// Start or stop retaining the buffer as a recording.

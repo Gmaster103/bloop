@@ -8,15 +8,18 @@ use std::sync::Arc;
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
     compute_fit, default_trimmed_path, probe_media, AudioMixOptions, DiscordPlan, ExportPreset,
-    FitEstimate, MediaProbe, TonemapConfig, TrimRange, UploadCapTable,
+    FitEstimate, MediaProbe, ScreenshotRegion, TonemapConfig, TrimRange, UploadCapTable,
 };
-use bloop_platform::list_displays as platform_list_displays;
-use bloop_store::{ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport};
+use bloop_platform::{copy_image_to_clipboard, list_displays as platform_list_displays};
+use bloop_store::{
+    ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport, ScreenshotRecord,
+};
 use tauri::{AppHandle, Manager, State};
 
 use crate::state::{
     default_export_path, AppInfoDto, AppState, CaptureStartConfigDto, CaptureStatusDto,
-    DisplayDto, ExportPresetKindDto, ExportRequestDto, JobRecord, TrimRequestDto,
+    DisplayDto, ExportPresetKindDto, ExportRequestDto, JobRecord, RegionFreezeDto,
+    ScreenshotSavedPayload, TrimRequestDto,
 };
 
 #[tauri::command]
@@ -518,6 +521,7 @@ pub async fn capture_start(
         let queue = Arc::clone(&state_clone.queue);
         let weak_for_save = Arc::downgrade(&state_clone);
         let weak_for_status = Arc::downgrade(&state_clone);
+        let weak_for_shot = Arc::downgrade(&state_clone);
 
         let mut capture = state_clone.capture.lock().expect("capture lock");
         capture.start(
@@ -532,6 +536,11 @@ pub async fn capture_start(
             move |status| {
                 if let Some(st) = weak_for_status.upgrade() {
                     st.emit_event("capture-status", status);
+                }
+            },
+            move |is_region, still, display_id| {
+                if let Some(st) = weak_for_shot.upgrade() {
+                    st.handle_hotkey_screenshot(is_region, still, display_id);
                 }
             },
         )
@@ -572,4 +581,188 @@ pub async fn get_capture_status(
 ) -> Result<CaptureStatusDto, String> {
     let capture = state.capture.lock().expect("capture lock");
     Ok(capture.status())
+}
+
+#[tauri::command]
+pub async fn list_screenshots(
+    state: State<'_, Arc<AppState>>,
+    filter: ColorFilter,
+) -> Result<Vec<ScreenshotRecord>, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = state_clone.store.lock().expect("store lock");
+        store.list_screenshots(filter).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("list screenshots task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn take_screenshot_full(
+    state: State<'_, Arc<AppState>>,
+    display_id: u32,
+) -> Result<ScreenshotSavedPayload, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (still, _) = state_clone.grab_still_for_display(display_id)?;
+        let (screenshot, clipboard_ok) = state_clone.finalize_screenshot(still, None)?;
+        Ok(ScreenshotSavedPayload {
+            screenshot,
+            clipboard_ok,
+        })
+    })
+    .await
+    .map_err(|e| format!("screenshot task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn start_region_screenshot(
+    state: State<'_, Arc<AppState>>,
+    display_id: u32,
+) -> Result<(), String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (still, display) = state_clone.grab_still_for_display(display_id)?;
+        state_clone.begin_region_screenshot(still, display)
+    })
+    .await
+    .map_err(|e| format!("region screenshot start failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_region_freeze(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<RegionFreezeDto>, String> {
+    let slot = state.pending_region.lock().expect("pending_region lock");
+    Ok(slot.as_ref().map(|pending| RegionFreezeDto {
+        preview_path: pending.preview_path.to_string_lossy().into_owned(),
+        width: pending.still.width,
+        height: pending.still.height,
+        is_hdr: pending.still.color.is_hdr(),
+        display_id: pending.display_id,
+    }))
+}
+
+#[tauri::command]
+pub async fn commit_region_screenshot(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    region: ScreenshotRegion,
+) -> Result<ScreenshotSavedPayload, String> {
+    if let Some(win) = app.get_webview_window("region-selector") {
+        let _ = win.close();
+    }
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let pending = state_clone
+            .pending_region
+            .lock()
+            .expect("pending_region lock")
+            .take()
+            .ok_or_else(|| "no pending region capture".to_string())?;
+        let _ = fs::remove_file(&pending.preview_path);
+        let (screenshot, clipboard_ok) =
+            state_clone.finalize_screenshot(pending.still, Some(region.into()))?;
+        Ok(ScreenshotSavedPayload {
+            screenshot,
+            clipboard_ok,
+        })
+    })
+    .await
+    .map_err(|e| format!("region commit failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cancel_region_screenshot(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("region-selector") {
+        let _ = win.close();
+    }
+    state.clear_pending_region();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn copy_screenshot_to_clipboard(
+    state: State<'_, Arc<AppState>>,
+    screenshot_id: i64,
+) -> Result<(), String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let shot = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .get_screenshot(screenshot_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("screenshot {screenshot_id} not found"))?
+        };
+        let png_bytes =
+            fs::read(&shot.path).map_err(|e| format!("failed to read {}: {e}", shot.path.display()))?;
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| format!("failed to decode PNG header: {e}"))?;
+        let mut buf = vec![
+            0u8;
+            reader
+                .output_buffer_size()
+                .ok_or_else(|| "invalid PNG buffer size".to_string())?
+        ];
+        let info = reader
+            .next_frame(&mut buf)
+            .map_err(|e| format!("failed to decode PNG frame: {e}"))?;
+        let data = &buf[..info.buffer_size()];
+        let rgba = match info.color_type {
+            png::ColorType::Rgba => data.to_vec(),
+            png::ColorType::Rgb => {
+                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                for rgb in data.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+                out
+            }
+            other => {
+                return Err(format!(
+                    "unsupported PNG colour type for clipboard copy: {other:?}"
+                ));
+            }
+        };
+        copy_image_to_clipboard(info.width, info.height, &rgba, &png_bytes)
+            .map_err(|e| format!("clipboard copy failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("clipboard task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_screenshot(
+    state: State<'_, Arc<AppState>>,
+    screenshot_id: i64,
+    delete_files: bool,
+) -> Result<(), String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let removed = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .delete_screenshot(screenshot_id)
+                .map_err(|e| e.to_string())?
+        };
+        if let Some(shot) = removed {
+            if delete_files {
+                let _ = fs::remove_file(&shot.path);
+                if let Some(hdr) = shot.hdr_master_path {
+                    let _ = fs::remove_file(hdr);
+                }
+                let sidecar = shot.path.with_extension("bloop.json");
+                let _ = fs::remove_file(sidecar);
+            }
+            state_clone.emit_event("library-updated", ());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("delete screenshot task failed: {e}"))?
 }

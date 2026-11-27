@@ -5,6 +5,7 @@ pub mod fit;
 pub mod preset;
 pub mod queue;
 pub mod runner;
+pub mod screenshot;
 pub mod tonemap;
 pub mod trim;
 
@@ -14,6 +15,10 @@ pub use queue::{ExportJobKind, ExportQueue, JobId, JobPriority, JobStatus};
 pub use runner::{
     export_clip, export_clip_range, extract_poster, ffmpeg_bin, ffprobe_bin, generate_proxy,
     probe_media, ExportError, ExportResult, MediaProbe,
+};
+pub use screenshot::{
+    encode_hdr_pq_png, f16_to_f32, render_sdr_image, save_screenshot, scrgb_to_hdr_pq_rgb16,
+    scrgb_to_srgb8, write_preview_png, RenderedSdrImage, SavedScreenshot, ScreenshotRegion,
 };
 pub use tonemap::{build_hdr_to_sdr_filter, build_sdr_scale_filter, TonemapConfig, TonemapCurve};
 pub use trim::{

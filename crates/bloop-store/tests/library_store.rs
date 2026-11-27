@@ -4,7 +4,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use bloop_store::{poster_path, proxy_path, ColorFilter, LibraryStore, NewClip, ProxyStatus};
+use bloop_store::{
+    dated_screenshot_dir, poster_path, proxy_path, ColorFilter, LibraryStore, NewClip,
+    NewScreenshot, ProxyStatus,
+};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("bloop-store-{}-{name}", std::process::id()));
@@ -139,4 +142,83 @@ fn ingests_sidecars_scans_folders_and_prunes_stale_entries() {
     assert_eq!(rescan.added, 0);
     assert_eq!(rescan.removed, 1);
     assert_eq!(store.list_clips(ColorFilter::All).unwrap().len(), 1);
+}
+
+#[test]
+fn upserts_scans_filters_and_deletes_screenshots() {
+    let dir = temp_dir("screenshots");
+    let db = dir.join("library.db");
+    let shot_dir = dated_screenshot_dir(&dir, 1_795_737_600);
+    assert_eq!(
+        shot_dir,
+        dir.join("screenshots").join("2026-11-27")
+    );
+    fs::create_dir_all(&shot_dir).unwrap();
+
+    // Fake minimal valid 24-byte PNG headers so IHDR dimensions can be parsed.
+    let mut fake_png = Vec::from(*b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+    fake_png.extend_from_slice(&1920u32.to_be_bytes());
+    fake_png.extend_from_slice(&1080u32.to_be_bytes());
+
+    let hdr_sdr = shot_dir.join("shot-hdr.png");
+    let hdr_master = shot_dir.join("shot-hdr.hdr.png");
+    fs::write(&hdr_sdr, &fake_png).unwrap();
+    fs::write(&hdr_master, &fake_png).unwrap();
+    fs::write(
+        hdr_sdr.with_extension("bloop.json"),
+        r#"{"kind":"screenshot","width":800,"height":450,"is_hdr":true,"peak_nits":1000.0,"sdr_white_nits":203.0,"hdr_master_file":"shot-hdr.hdr.png","region":{"x":10,"y":20,"width":800,"height":450}}"#,
+    )
+    .unwrap();
+
+    let sdr_png = shot_dir.join("shot-sdr.png");
+    fs::write(&sdr_png, &fake_png).unwrap();
+
+    let store = LibraryStore::open(&db).expect("open store");
+    let report = store.scan_dir(&dir).expect("scan screenshots");
+    // `.hdr.png` must be linked to `shot-hdr.png`, not indexed as a duplicate row.
+    assert_eq!(report.added, 2);
+    assert_eq!(report.removed, 0);
+
+    let all = store.list_screenshots(ColorFilter::All).unwrap();
+    assert_eq!(all.len(), 2);
+
+    let hdr_only = store.list_screenshots(ColorFilter::Hdr).unwrap();
+    assert_eq!(hdr_only.len(), 1);
+    assert_eq!(hdr_only[0].width, 800);
+    assert_eq!(hdr_only[0].height, 450);
+    assert!(hdr_only[0].is_region);
+    assert_eq!(hdr_only[0].hdr_master_path.as_ref(), Some(&hdr_master));
+
+    let sdr_only = store.list_screenshots(ColorFilter::Sdr).unwrap();
+    assert_eq!(sdr_only.len(), 1);
+    assert_eq!(sdr_only[0].width, 1920);
+    assert_eq!(sdr_only[0].height, 1080);
+    assert!(!sdr_only[0].is_region);
+
+    // Direct upsert + delete check.
+    let manual = store
+        .upsert_screenshot(&NewScreenshot {
+            path: shot_dir.join("manual.png"),
+            hdr_master_path: None,
+            title: "manual".to_string(),
+            created_at_s: 300,
+            width: 640,
+            height: 360,
+            bytes: 42,
+            hdr_bytes: None,
+            is_hdr: false,
+            peak_nits: None,
+            sdr_white_nits: None,
+            is_region: false,
+        })
+        .unwrap();
+    assert!(store.delete_screenshot(manual.id).unwrap().is_some());
+
+    // Remove SDR file from disk -> pruned on rescan.
+    fs::remove_file(&sdr_png).unwrap();
+    let rescan = store.scan_dir(&dir).unwrap();
+    assert_eq!(rescan.removed, 1);
+    assert_eq!(store.list_screenshots(ColorFilter::All).unwrap().len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }
