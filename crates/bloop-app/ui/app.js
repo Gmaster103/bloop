@@ -1834,8 +1834,19 @@ function eventToBindString(e, mouseBtn = null) {
   }
 
   const key = e.key;
+  const code = e.code || "";
   if (["Control", "Shift", "Alt", "Meta"].includes(key)) return null;
-  if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) {
+  if (/^Numpad[0-9]$/.test(code)) {
+    parts.push(code);
+  } else if (
+    ["NumpadAdd", "NumpadSubtract", "NumpadMultiply", "NumpadDivide", "NumpadDecimal"].includes(
+      code
+    )
+  ) {
+    parts.push(code);
+  } else if (code === "NumpadEnter") {
+    parts.push("Enter");
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) {
     parts.push(key.toUpperCase());
   } else if (key === " ") {
     parts.push("Space");

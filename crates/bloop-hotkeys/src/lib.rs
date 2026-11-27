@@ -124,6 +124,23 @@ pub enum NamedKey {
     CapsLock,
     /// Num Lock.
     NumLock,
+    /// Numpad 0 through 9.
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    /// Numpad arithmetic and decimal keys.
+    NumpadAdd,
+    NumpadSubtract,
+    NumpadMultiply,
+    NumpadDivide,
+    NumpadDecimal,
 }
 
 /// One key in a binding.
@@ -279,6 +296,21 @@ fn format_key(key: &Key) -> String {
             NamedKey::ScrollLock => "ScrollLock",
             NamedKey::CapsLock => "CapsLock",
             NamedKey::NumLock => "NumLock",
+            NamedKey::Numpad0 => "Numpad0",
+            NamedKey::Numpad1 => "Numpad1",
+            NamedKey::Numpad2 => "Numpad2",
+            NamedKey::Numpad3 => "Numpad3",
+            NamedKey::Numpad4 => "Numpad4",
+            NamedKey::Numpad5 => "Numpad5",
+            NamedKey::Numpad6 => "Numpad6",
+            NamedKey::Numpad7 => "Numpad7",
+            NamedKey::Numpad8 => "Numpad8",
+            NamedKey::Numpad9 => "Numpad9",
+            NamedKey::NumpadAdd => "NumpadAdd",
+            NamedKey::NumpadSubtract => "NumpadSubtract",
+            NamedKey::NumpadMultiply => "NumpadMultiply",
+            NamedKey::NumpadDivide => "NumpadDivide",
+            NamedKey::NumpadDecimal => "NumpadDecimal",
         }
         .to_string(),
     }
@@ -406,6 +438,21 @@ fn parse_key(token: &str) -> Option<Key> {
         "scrolllock" => Some(NamedKey::ScrollLock),
         "capslock" => Some(NamedKey::CapsLock),
         "numlock" => Some(NamedKey::NumLock),
+        "numpad0" | "num0" | "kp0" => Some(NamedKey::Numpad0),
+        "numpad1" | "num1" | "kp1" => Some(NamedKey::Numpad1),
+        "numpad2" | "num2" | "kp2" => Some(NamedKey::Numpad2),
+        "numpad3" | "num3" | "kp3" => Some(NamedKey::Numpad3),
+        "numpad4" | "num4" | "kp4" => Some(NamedKey::Numpad4),
+        "numpad5" | "num5" | "kp5" => Some(NamedKey::Numpad5),
+        "numpad6" | "num6" | "kp6" => Some(NamedKey::Numpad6),
+        "numpad7" | "num7" | "kp7" => Some(NamedKey::Numpad7),
+        "numpad8" | "num8" | "kp8" => Some(NamedKey::Numpad8),
+        "numpad9" | "num9" | "kp9" => Some(NamedKey::Numpad9),
+        "numpadadd" | "numadd" | "numpadplus" => Some(NamedKey::NumpadAdd),
+        "numpadsubtract" | "numsub" | "numpadminus" => Some(NamedKey::NumpadSubtract),
+        "numpadmultiply" | "nummul" => Some(NamedKey::NumpadMultiply),
+        "numpaddivide" | "numdiv" => Some(NamedKey::NumpadDivide),
+        "numpaddecimal" | "numdec" => Some(NamedKey::NumpadDecimal),
         _ => None,
     };
     if let Some(named) = named {

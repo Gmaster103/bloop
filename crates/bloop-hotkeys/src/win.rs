@@ -21,8 +21,8 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VkKeyScanW, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VkKeyScanW, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -370,6 +370,72 @@ fn named_vk(named: NamedKey) -> usize {
         NamedKey::ScrollLock => 0x91,
         NamedKey::CapsLock => 0x14,
         NamedKey::NumLock => 0x90,
+        NamedKey::Numpad0 => 0x60,
+        NamedKey::Numpad1 => 0x61,
+        NamedKey::Numpad2 => 0x62,
+        NamedKey::Numpad3 => 0x63,
+        NamedKey::Numpad4 => 0x64,
+        NamedKey::Numpad5 => 0x65,
+        NamedKey::Numpad6 => 0x66,
+        NamedKey::Numpad7 => 0x67,
+        NamedKey::Numpad8 => 0x68,
+        NamedKey::Numpad9 => 0x69,
+        NamedKey::NumpadMultiply => 0x6A,
+        NamedKey::NumpadAdd => 0x6B,
+        NamedKey::NumpadSubtract => 0x6D,
+        NamedKey::NumpadDecimal => 0x6E,
+        NamedKey::NumpadDivide => 0x6F,
+    }
+}
+
+/// Normalize Numpad virtual-key codes when NumLock is off (or Shift alters
+/// Numpad state), leaving extended navigation-cluster keys intact.
+fn normalize_hook_vk(vk: usize, flags: u32) -> usize {
+    const LLKHF_EXTENDED: u32 = 0x01;
+    if (flags & LLKHF_EXTENDED) != 0 {
+        return vk;
+    }
+    match vk {
+        0x2D => 0x60, // VK_INSERT -> VK_NUMPAD0
+        0x23 => 0x61, // VK_END -> VK_NUMPAD1
+        0x28 => 0x62, // VK_DOWN -> VK_NUMPAD2
+        0x22 => 0x63, // VK_NEXT -> VK_NUMPAD3
+        0x25 => 0x64, // VK_LEFT -> VK_NUMPAD4
+        0x0C => 0x65, // VK_CLEAR -> VK_NUMPAD5
+        0x27 => 0x66, // VK_RIGHT -> VK_NUMPAD6
+        0x24 => 0x67, // VK_HOME -> VK_NUMPAD7
+        0x26 => 0x68, // VK_UP -> VK_NUMPAD8
+        0x21 => 0x69, // VK_PRIOR -> VK_NUMPAD9
+        0x2E => 0x6E, // VK_DELETE -> VK_DECIMAL
+        _ => vk,
+    }
+}
+
+const MODIFIER_VKS: [VIRTUAL_KEY; 11] = [
+    VK_LCONTROL,
+    VK_RCONTROL,
+    VK_CONTROL,
+    VK_LSHIFT,
+    VK_RSHIFT,
+    VK_SHIFT,
+    VK_LMENU,
+    VK_RMENU,
+    VK_MENU,
+    VK_LWIN,
+    VK_RWIN,
+];
+
+/// Synchronize modifier slots against live Win32 state so keys held before the
+/// hook installed or released outside the hook never linger as stale state.
+fn sync_modifiers(held: &mut [bool; 256], skip_vk: Option<usize>) {
+    for &key in &MODIFIER_VKS {
+        let idx = key.0 as usize;
+        if Some(idx) == skip_vk || idx >= held.len() {
+            continue;
+        }
+        // SAFETY: `GetAsyncKeyState` queries async virtual-key bitmask with no side effects.
+        let down = (unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000) != 0;
+        held[idx] = down;
     }
 }
 
@@ -412,14 +478,18 @@ fn mask_of(held: &[bool; 256]) -> u8 {
 
 /// Which modifiers are held right now.
 fn modifier_mask() -> u8 {
-    HELD.with(|held| mask_of(&held.borrow()))
+    HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        sync_modifiers(&mut held, None);
+        mask_of(&held)
+    })
 }
 
 /// The low-level keyboard hook.
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let vk = (key.vkCode & 0xFF) as usize;
+        let vk = normalize_hook_vk((key.vkCode & 0xFF) as usize, key.flags.0);
         match wparam.0 as u32 {
             WM_KEYDOWN | WM_SYSKEYDOWN => key_down(vk),
             WM_KEYUP | WM_SYSKEYUP => key_up(vk),
@@ -443,6 +513,7 @@ fn key_down(vk: usize) {
             return;
         }
         held[vk] = true;
+        sync_modifiers(&mut held, Some(vk));
         let modifiers = mask_of(&held);
         let down = |key: usize| held.get(key).copied().unwrap_or(false);
 
@@ -540,4 +611,38 @@ fn mouse_down(button: MouseButton) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_numpad_named_keys_to_windows_virtual_keys() {
+        assert_eq!(named_vk(NamedKey::Numpad0), 0x60);
+        assert_eq!(named_vk(NamedKey::Numpad7), 0x67);
+        assert_eq!(named_vk(NamedKey::Numpad8), 0x68);
+        assert_eq!(named_vk(NamedKey::Numpad9), 0x69);
+        assert_eq!(named_vk(NamedKey::NumpadMultiply), 0x6A);
+        assert_eq!(named_vk(NamedKey::NumpadAdd), 0x6B);
+        assert_eq!(named_vk(NamedKey::NumpadSubtract), 0x6D);
+        assert_eq!(named_vk(NamedKey::NumpadDecimal), 0x6E);
+        assert_eq!(named_vk(NamedKey::NumpadDivide), 0x6F);
+    }
+
+    #[test]
+    fn normalizes_numlock_off_numpad_keys_without_breaking_extended_nav_keys() {
+        // Non-extended (LLKHF_EXTENDED = 0): NumLock-OFF / Shift-Numpad maps to Numpad VK.
+        assert_eq!(normalize_hook_vk(0x24, 0), 0x67); // Home -> Numpad7
+        assert_eq!(normalize_hook_vk(0x26, 0), 0x68); // Up -> Numpad8
+        assert_eq!(normalize_hook_vk(0x21, 0), 0x69); // PageUp -> Numpad9
+        assert_eq!(normalize_hook_vk(0x2D, 0), 0x60); // Insert -> Numpad0
+        assert_eq!(normalize_hook_vk(0x2E, 0), 0x6E); // Delete -> NumpadDecimal
+
+        // Extended (LLKHF_EXTENDED = 1): real Home/Up/PageUp/Delete stay untouched.
+        assert_eq!(normalize_hook_vk(0x24, 1), 0x24);
+        assert_eq!(normalize_hook_vk(0x26, 1), 0x26);
+        assert_eq!(normalize_hook_vk(0x21, 1), 0x21);
+        assert_eq!(normalize_hook_vk(0x2E, 1), 0x2E);
+    }
 }

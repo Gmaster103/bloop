@@ -1014,12 +1014,22 @@ impl AppState {
     pub fn dispatch_hotkey_action(self: &Arc<Self>, action: Action) {
         match action {
             Action::SaveClip => {
-                let capture = self.capture.lock().expect("capture lock");
-                let _ = capture.save_clip();
+                let res = {
+                    let capture = self.capture.lock().expect("capture lock");
+                    capture.save_clip()
+                };
+                if let Err(err) = res {
+                    self.emit_pipeline_notice("Save Clip", &err, true);
+                }
             }
             Action::ToggleRecording => {
-                let capture = self.capture.lock().expect("capture lock");
-                let _ = capture.toggle_recording();
+                let res = {
+                    let capture = self.capture.lock().expect("capture lock");
+                    capture.toggle_recording()
+                };
+                if let Err(err) = res {
+                    self.emit_pipeline_notice("Recording", &err, true);
+                }
             }
             Action::ScreenshotFull => {
                 let display_id = {

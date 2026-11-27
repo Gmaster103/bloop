@@ -127,3 +127,28 @@ fn normalizes_formats_and_detects_conflicts_across_modifier_order() {
         vec![Action::SaveClip, Action::ToggleRecording]
     );
 }
+
+#[test]
+fn parses_and_normalizes_numpad_bindings() {
+    let a = parse_bind("ALT + NumPad7").expect("Alt+Numpad7 parses");
+    let b = parse_bind("ALT + NumPad8").expect("Alt+Numpad8 parses");
+    let c = parse_bind("ALT + NumPad9").expect("Alt+Numpad9 parses");
+    assert_eq!(a.format_display(), "Alt+Numpad7");
+    assert_eq!(b.format_display(), "Alt+Numpad8");
+    assert_eq!(c.format_display(), "Alt+Numpad9");
+
+    assert_eq!(parse_bind("num0").unwrap().format_display(), "Numpad0");
+    assert_eq!(
+        parse_bind("ctrl+numpadadd").unwrap().format_display(),
+        "Ctrl+NumpadAdd"
+    );
+    assert_eq!(
+        parse_bind("shift+numpaddecimal").unwrap().format_display(),
+        "Shift+NumpadDecimal"
+    );
+
+    let dup = parse_bind("numpad7+alt").expect("reverse modifier order parses");
+    let conflicts = detect_conflicts(&[(Action::SaveClip, a), (Action::OpenLibrary, dup)]);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].bind, "Alt+Numpad7");
+}
