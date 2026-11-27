@@ -17,8 +17,14 @@ use bloop_core::pipeline::{
     State, TickOutcome, DEFAULT_SEGMENT_NS,
 };
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
+use bloop_export::fit::DEFAULT_AUDIO_BPS;
+use bloop_export::{
+    compute_fit, export_clip, generate_proxy, probe_media, AudioMixOptions, DiscordPlan,
+    ExportPreset, TonemapConfig, UploadCapTable,
+};
 use bloop_hotkeys::{parse_bind, Action, ActionReceiver, HotkeyListener};
-use bloop_platform::{CaptureSource, D3d11SurfacePool, WasapiAudioSource};
+use bloop_platform::{list_displays, CaptureSource, D3d11SurfacePool, WasapiAudioSource};
+use bloop_store::{poster_path, ColorFilter, LibraryStore, ProxyStatus};
 
 /// One second in nanoseconds.
 const NS_PER_SEC: i64 = 1_000_000_000;
@@ -45,8 +51,72 @@ struct Args {
     audio_apps: Vec<(u32, Option<String>)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportPresetFlag {
+    Discord,
+    YouTube,
+    Proxy,
+}
+
+#[derive(Debug, PartialEq)]
+struct ExportArgs {
+    help: bool,
+    input: PathBuf,
+    output: Option<PathBuf>,
+    preset: ExportPresetFlag,
+    plan: DiscordPlan,
+    sdr_white_nits: f32,
+}
+
+#[derive(Debug, PartialEq)]
+struct LibraryArgs {
+    help: bool,
+    out: PathBuf,
+    filter: ColorFilter,
+}
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    match raw.first().map(String::as_str) {
+        Some("export") => {
+            let args = match parse_export_args(&raw[1..]) {
+                Ok(args) => args,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    eprintln!("run `bloop export --help` for usage");
+                    return ExitCode::from(2);
+                }
+            };
+            if args.help {
+                print_export_help();
+                return ExitCode::SUCCESS;
+            }
+            return match run_export(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => code,
+            };
+        }
+        Some("library") => {
+            let args = match parse_library_args(&raw[1..], default_output_dir()) {
+                Ok(args) => args,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    eprintln!("run `bloop library --help` for usage");
+                    return ExitCode::from(2);
+                }
+            };
+            if args.help {
+                print_library_help();
+                return ExitCode::SUCCESS;
+            }
+            return match run_library(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => code,
+            };
+        }
+        _ => {}
+    }
+
     let args = match parse_args(&raw, default_output_dir()) {
         Ok(args) => args,
         Err(message) => {
@@ -90,6 +160,11 @@ fn run(args: Args) -> Result<(), ExitCode> {
     }
 
     let device = source.device();
+    let sdr_white_nits = list_displays()
+        .into_iter()
+        .find(|d| d.id == args.display_id)
+        .and_then(|d| d.sdr_white_nits)
+        .unwrap_or(203.0);
     let replay_ns = i64::try_from(args.replay_s)
         .ok()
         .and_then(|seconds| seconds.checked_mul(NS_PER_SEC))
@@ -156,12 +231,16 @@ fn run(args: Args) -> Result<(), ExitCode> {
     })?;
 
     let hotkeys = start_hotkeys();
+    let index_out = args.out.clone();
     let (save_tx, save_rx) = mpsc::channel::<(SaveSnapshot, Instant)>();
     let save_worker = std::thread::spawn(move || -> Result<(), ()> {
         let mut ok = true;
         while let Ok((snapshot, queued_at)) = save_rx.recv() {
             match save_clip(&snapshot.ring, snapshot.newest_ns, &snapshot.request) {
-                Ok(saved) => print_saved(&saved, queued_at.elapsed()),
+                Ok(saved) => {
+                    print_saved(&saved, queued_at.elapsed());
+                    index_saved_clip(&index_out, &saved, sdr_white_nits);
+                }
                 Err(error) => {
                     eprintln!("save failed: {error}");
                     ok = false;
@@ -548,6 +627,8 @@ bloop — headless HDR/SDR replay buffer
 
 USAGE:
     bloop --headless [OPTIONS]
+    bloop export --in <file.mkv> --preset <discord|youtube|proxy> [OPTIONS]
+    bloop library [--out <dir>] [--filter <all|hdr|sdr>]
 
 OPTIONS:
     --headless                     Run without a GUI
@@ -567,6 +648,311 @@ NOTES:
     In status output, `captured` includes raw WGC deliveries dropped by the
     pre-conversion rate gate under `dropped_cap`."
     );
+}
+
+fn print_export_help() {
+    println!(
+        "\
+bloop export — convert an MKV master for sharing or preview
+
+USAGE:
+    bloop export --in <file.mkv> --preset <discord|youtube|proxy> [OPTIONS]
+
+OPTIONS:
+    --in <file.mkv>                Input MKV master path
+    --preset <discord|youtube|proxy>
+                                   Export preset (default: discord)
+    --plan <free|nitro-basic|nitro>
+                                   Discord upload plan (default: free)
+    --out <file.mp4>               Destination MP4 path (default: sibling file)
+    --sdr-white <nits>             Desktop SDR white level in nits (default: 203)
+    -h, --help                     Print this help message"
+    );
+}
+
+fn print_library_help() {
+    println!(
+        "\
+bloop library — scan and list clips indexed in SQLite
+
+USAGE:
+    bloop library [OPTIONS]
+
+OPTIONS:
+    --out <dir>                    Library root directory (default: Videos\\bloop)
+    --filter <all|hdr|sdr>         Filter clips by colour mode (default: all)
+    -h, --help                     Print this help message"
+    );
+}
+
+/// Index a newly saved MKV clip into `<out>/library.db` and extract its poster thumbnail.
+fn index_saved_clip(out_dir: &Path, saved: &SavedClip, sdr_white_nits: f32) {
+    let db_path = out_dir.join("library.db");
+    let store = match LibraryStore::open(&db_path) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("warning: could not open library index: {error}");
+            return;
+        }
+    };
+    let record = match store.ingest_clip(&saved.path) {
+        Ok(record) => record,
+        Err(error) => {
+            eprintln!("warning: could not index clip: {error}");
+            return;
+        }
+    };
+    let poster = poster_path(&out_dir.join(".cache"), record.id);
+    let tonemap = TonemapConfig {
+        peak_nits: record.peak_nits.unwrap_or(1000.0),
+        sdr_white_nits,
+        ..TonemapConfig::default()
+    };
+    if let Err(error) = bloop_export::extract_poster(&saved.path, &poster, record.is_hdr, &tonemap)
+    {
+        eprintln!("warning: poster extraction failed: {error}");
+        return;
+    }
+    if let Err(error) = store.set_poster(record.id, &poster) {
+        eprintln!("warning: could not store poster path: {error}");
+    }
+}
+
+fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
+    let mut help = false;
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut preset = ExportPresetFlag::Discord;
+    let mut plan = DiscordPlan::Free;
+    let mut sdr_white_nits = 203.0_f32;
+
+    let mut index = 0;
+    while index < raw.len() {
+        match raw[index].as_str() {
+            "-h" | "--help" => {
+                help = true;
+                index += 1;
+            }
+            "--in" => {
+                input = Some(PathBuf::from(next_value(raw, &mut index, "--in")?));
+            }
+            "--out" => {
+                output = Some(PathBuf::from(next_value(raw, &mut index, "--out")?));
+            }
+            "--preset" => {
+                let value = next_value(raw, &mut index, "--preset")?;
+                preset = match value {
+                    "discord" => ExportPresetFlag::Discord,
+                    "youtube" => ExportPresetFlag::YouTube,
+                    "proxy" => ExportPresetFlag::Proxy,
+                    other => return Err(format!("unknown --preset `{other}`")),
+                };
+            }
+            "--plan" => {
+                let value = next_value(raw, &mut index, "--plan")?;
+                plan = match value {
+                    "free" => DiscordPlan::Free,
+                    "nitro-basic" => DiscordPlan::NitroBasic,
+                    "nitro" => DiscordPlan::Nitro,
+                    other => return Err(format!("unknown --plan `{other}`")),
+                };
+            }
+            "--sdr-white" => {
+                let value = next_value(raw, &mut index, "--sdr-white")?;
+                sdr_white_nits = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --sdr-white value `{value}`"))?;
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+
+    if help {
+        return Ok(ExportArgs {
+            help: true,
+            input: PathBuf::new(),
+            output: None,
+            preset,
+            plan,
+            sdr_white_nits,
+        });
+    }
+
+    let input = input.ok_or_else(|| "missing required `--in <file.mkv>`".to_string())?;
+    Ok(ExportArgs {
+        help: false,
+        input,
+        output,
+        preset,
+        plan,
+        sdr_white_nits,
+    })
+}
+
+fn parse_library_args(raw: &[String], default_out: PathBuf) -> Result<LibraryArgs, String> {
+    let mut args = LibraryArgs {
+        help: false,
+        out: default_out,
+        filter: ColorFilter::All,
+    };
+    let mut index = 0;
+    while index < raw.len() {
+        match raw[index].as_str() {
+            "-h" | "--help" => {
+                args.help = true;
+                index += 1;
+            }
+            "--out" => {
+                args.out = PathBuf::from(next_value(raw, &mut index, "--out")?);
+            }
+            "--filter" => {
+                let value = next_value(raw, &mut index, "--filter")?;
+                args.filter = match value {
+                    "all" => ColorFilter::All,
+                    "hdr" => ColorFilter::Hdr,
+                    "sdr" => ColorFilter::Sdr,
+                    other => return Err(format!("unknown --filter `{other}`")),
+                };
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+    Ok(args)
+}
+
+fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
+    let probe = probe_media(&args.input).map_err(|error| {
+        eprintln!("export failed: {error}");
+        ExitCode::from(1)
+    })?;
+    let suffix = match args.preset {
+        ExportPresetFlag::Discord => "discord",
+        ExportPresetFlag::YouTube => "youtube",
+        ExportPresetFlag::Proxy => "proxy",
+    };
+    let out_path = args.output.unwrap_or_else(|| {
+        let stem = args
+            .input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clip");
+        args.input.with_file_name(format!("{stem}.{suffix}.mp4"))
+    });
+    let tonemap = TonemapConfig {
+        sdr_white_nits: args.sdr_white_nits,
+        ..TonemapConfig::default()
+    };
+
+    match args.preset {
+        ExportPresetFlag::Proxy => {
+            generate_proxy(&args.input, &out_path, probe.is_hdr, &tonemap).map_err(|error| {
+                eprintln!("proxy generation failed: {error}");
+                ExitCode::from(1)
+            })?;
+            let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "exported={} bytes={} duration_s={:.3}",
+                out_path.display(),
+                bytes,
+                probe.duration_s
+            );
+        }
+        ExportPresetFlag::Discord => {
+            let caps = UploadCapTable::default();
+            let audio_bps = if probe.audio_streams == 0 {
+                0
+            } else {
+                DEFAULT_AUDIO_BPS
+            };
+            let fit = compute_fit(probe.duration_s, caps.cap_for(&args.plan), audio_bps);
+            println!(
+                "fit usable_bytes={} native_fit_s={:.1} step_down_fit_s={:.1} floor_fit_s={:.1} fits={}",
+                fit.usable_bytes,
+                fit.native_fit_s,
+                fit.step_down_fit_s,
+                fit.floor_fit_s,
+                fit.fits_whole_clip
+            );
+            let res = export_clip(
+                &args.input,
+                &out_path,
+                &ExportPreset::Discord {
+                    plan: args.plan,
+                    caps,
+                    tonemap,
+                    audio: AudioMixOptions::default(),
+                },
+            )
+            .map_err(|error| {
+                eprintln!("export failed: {error}");
+                ExitCode::from(1)
+            })?;
+            println!(
+                "exported={} bytes={} duration_s={:.3}",
+                res.path.display(),
+                res.bytes,
+                res.duration_s
+            );
+        }
+        ExportPresetFlag::YouTube => {
+            let res = export_clip(
+                &args.input,
+                &out_path,
+                &ExportPreset::YouTube {
+                    passthrough_hdr: true,
+                    tonemap,
+                    audio: AudioMixOptions::default(),
+                },
+            )
+            .map_err(|error| {
+                eprintln!("export failed: {error}");
+                ExitCode::from(1)
+            })?;
+            println!(
+                "exported={} bytes={} duration_s={:.3}",
+                res.path.display(),
+                res.bytes,
+                res.duration_s
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_library(args: LibraryArgs) -> Result<(), ExitCode> {
+    let db_path = args.out.join("library.db");
+    let store = LibraryStore::open(&db_path).map_err(|error| {
+        eprintln!("library failed: {error}");
+        ExitCode::from(1)
+    })?;
+    let report = store.scan_dir(&args.out).map_err(|error| {
+        eprintln!("scan failed: {error}");
+        ExitCode::from(1)
+    })?;
+    println!("scan added={} removed={}", report.added, report.removed);
+
+    let clips = store.list_clips(args.filter).map_err(|error| {
+        eprintln!("list failed: {error}");
+        ExitCode::from(1)
+    })?;
+    for clip in clips {
+        let color = if clip.is_hdr { "hdr" } else { "sdr" };
+        let proxy = match clip.proxy_status {
+            ProxyStatus::Pending => "pending",
+            ProxyStatus::Ready => "ready",
+            ProxyStatus::Failed => "failed",
+        };
+        let duration_s = clip.duration_ns as f64 / 1_000_000_000.0;
+        println!(
+            "id={} color={} duration_s={:.3} proxy={} path={}",
+            clip.id,
+            color,
+            duration_s,
+            proxy,
+            clip.path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -660,5 +1046,32 @@ mod tests {
             conflict.is_err(),
             "system loopback and per-app stems must be mutually exclusive"
         );
+    }
+
+    #[test]
+    fn parses_export_and_library_subcommands() {
+        let exp = parse_export_args(&strings(&[
+            "--in",
+            "D:\\clips\\test.mkv",
+            "--preset",
+            "discord",
+            "--plan",
+            "nitro-basic",
+            "--sdr-white",
+            "240",
+        ]))
+        .expect("export subcommand parses");
+        assert_eq!(exp.input, PathBuf::from("D:\\clips\\test.mkv"));
+        assert_eq!(exp.preset, ExportPresetFlag::Discord);
+        assert_eq!(exp.plan, DiscordPlan::NitroBasic);
+        assert!((exp.sdr_white_nits - 240.0).abs() < 1e-4);
+
+        let lib = parse_library_args(
+            &strings(&["--out", "D:\\clips", "--filter", "hdr"]),
+            PathBuf::from("fallback"),
+        )
+        .expect("library subcommand parses");
+        assert_eq!(lib.out, PathBuf::from("D:\\clips"));
+        assert_eq!(lib.filter, ColorFilter::Hdr);
     }
 }

@@ -3,8 +3,10 @@ resolver = "2"
 members = [
     "crates/bloop-cli",
     "crates/bloop-core",
+    "crates/bloop-export",
     "crates/bloop-hotkeys",
     "crates/bloop-platform",
+    "crates/bloop-store",
 ]
 
 [workspace.package]
