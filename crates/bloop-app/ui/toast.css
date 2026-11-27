@@ -1,0 +1,60 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  color: #edf1f7;
+}
+
+.toast-card {
+  width: 100%;
+  height: 100%;
+  padding: 12px 14px;
+  background: #141923;
+  border: 1px solid #2b3549;
+  border-left: 3px solid #38bdf8;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+}
+
+.toast-card.is-error {
+  border-left-color: #ef4444;
+}
+
+.toast-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.toast-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #38bdf8;
+  flex-shrink: 0;
+}
+
+.toast-card.is-error .toast-dot {
+  background: #ef4444;
+}
+
+.toast-body {
+  font-size: 11px;
+  color: #b4c0d4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

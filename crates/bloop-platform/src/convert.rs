@@ -38,6 +38,9 @@ use crate::PlatformError;
 /// The health sample's size, from the design's §7.1.
 const HEALTH_WIDTH: u32 = 64;
 const HEALTH_HEIGHT: u32 = 36;
+/// Live preview thumbnail dimensions from the design's §7.7.
+pub const PREVIEW_WIDTH: u32 = 480;
+pub const PREVIEW_HEIGHT: u32 = 270;
 
 /// One thread per 2x2 block: four luma texels and one chroma texel.
 const THREADS: u32 = 8;
@@ -174,6 +177,7 @@ pub struct Converter {
     device: DeviceHandle,
     convert: ID3D11ComputeShader,
     health_shader: ID3D11ComputeShader,
+    preview_shader: ID3D11ComputeShader,
     params: ID3D11Buffer,
     input: DxgiInput,
     format: GpuFormat,
@@ -183,6 +187,9 @@ pub struct Converter {
     health: ID3D11Texture2D,
     health_view: ID3D11UnorderedAccessView,
     health_staging: ID3D11Texture2D,
+    preview: Option<ID3D11Texture2D>,
+    preview_view: Option<ID3D11UnorderedAccessView>,
+    preview_staging: Option<ID3D11Texture2D>,
 }
 
 impl Converter {
@@ -204,15 +211,19 @@ impl Converter {
         let d3d = device.d3d_device();
         let convert_bytecode = compile(SHADER_HLSL, "Convert", "cs_5_0")?;
         let health_bytecode = compile(SHADER_HLSL, "Health", "cs_5_0")?;
+        let preview_bytecode = compile(SHADER_HLSL, "Preview", "cs_5_0")?;
 
         let mut convert: Option<ID3D11ComputeShader> = None;
         let mut health_shader: Option<ID3D11ComputeShader> = None;
-        // SAFETY: both blobs are the compiler's output, alive here, and the
+        let mut preview_shader: Option<ID3D11ComputeShader> = None;
+        // SAFETY: all shader blobs are compiler outputs alive here and the
         // out-parameters are valid.
         unsafe {
             d3d.CreateComputeShader(&convert_bytecode, None, Some(&mut convert))
                 .map_err(PlatformError::Win)?;
             d3d.CreateComputeShader(&health_bytecode, None, Some(&mut health_shader))
+                .map_err(PlatformError::Win)?;
+            d3d.CreateComputeShader(&preview_bytecode, None, Some(&mut preview_shader))
                 .map_err(PlatformError::Win)?;
         }
 
@@ -268,6 +279,7 @@ impl Converter {
             device: device.clone(),
             convert: convert.ok_or(PlatformError::ConversionUnavailable)?,
             health_shader: health_shader.ok_or(PlatformError::ConversionUnavailable)?,
+            preview_shader: preview_shader.ok_or(PlatformError::ConversionUnavailable)?,
             params: constant.ok_or(PlatformError::ConversionUnavailable)?,
             input,
             format,
@@ -277,6 +289,9 @@ impl Converter {
             health,
             health_view,
             health_staging,
+            preview: None,
+            preview_view: None,
+            preview_staging: None,
         })
     }
 
@@ -373,6 +388,64 @@ impl Converter {
         )
     }
 
+    /// Downscale and tonemap one frame to 480x270 BGRA for optional live preview.
+    ///
+    /// Preview surfaces are allocated lazily on first call so preview-off runs
+    /// pay zero extra VRAM.
+    pub fn sample_preview(&mut self, source: &ID3D11Texture2D) -> Result<Vec<u8>, PlatformError> {
+        self.check(source)?;
+        if self.preview.is_none() {
+            let tex = create_texture(
+                &self.device,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                PREVIEW_WIDTH,
+                PREVIEW_HEIGHT,
+                D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            )?;
+            let uav = plane_view(&self.device, &tex, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+            let staging = create_staging_bgra(&self.device, PREVIEW_WIDTH, PREVIEW_HEIGHT)?;
+            self.preview = Some(tex);
+            self.preview_view = Some(uav);
+            self.preview_staging = Some(staging);
+        }
+
+        let preview = self.preview.as_ref().expect("preview initialized");
+        let preview_view = self.preview_view.as_ref().expect("preview UAV initialized");
+        let preview_staging = self
+            .preview_staging
+            .as_ref()
+            .expect("preview staging initialized");
+
+        let view = source_view(&self.device, source)?;
+        let context = self.device.context();
+        let target: [Option<ID3D11UnorderedAccessView>; 1] = [Some(preview_view.clone())];
+
+        // SAFETY: all bound resources outlive the dispatch and slots are unbound cleanly.
+        unsafe {
+            context.CSSetShader(&self.preview_shader, None);
+            context.CSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            context.CSSetShaderResources(0, Some(&[Some(view.clone())]));
+            context.CSSetUnorderedAccessViews(3, 1, Some(target.as_ptr()), None);
+            context.Dispatch(
+                PREVIEW_WIDTH.div_ceil(THREADS),
+                PREVIEW_HEIGHT.div_ceil(THREADS),
+                1,
+            );
+            context.CSSetUnorderedAccessViews(3, 1, Some([None].as_ptr()), None);
+            context.CSSetShaderResources(0, Some(&[None]));
+            context.CSSetConstantBuffers(0, Some(&[None]));
+            context.CSSetShader(None, None);
+        }
+
+        read_bgra(
+            &self.device,
+            preview,
+            preview_staging,
+            PREVIEW_WIDTH,
+            PREVIEW_HEIGHT,
+        )
+    }
+
     /// A source of the wrong layout would be recorded with the wrong colour and
     /// no error at all, so it is refused here instead.
     fn check(&self, source: &ID3D11Texture2D) -> Result<(), PlatformError> {
@@ -412,6 +485,7 @@ Texture2D<float4> Source : register(t0);
 RWTexture2D<float> Luma : register(u0);
 RWTexture2D<float2> Chroma : register(u1);
 RWTexture2D<float4> HealthTarget : register(u2);
+RWTexture2D<float4> PreviewTarget : register(u3);
 
 // The luma weights are also the matrix: with Y = dot(rgb, k), the chroma
 // denominators are 2(1 - Kb) and 2(1 - Kr), which is 1.8556 / 1.5748 for
@@ -474,6 +548,45 @@ void Health(uint3 id : SV_DispatchThreadID)
         return;
     uint2 at = uint2((id.x * width) / 64, (id.y * height) / 36);
     HealthTarget[id.xy] = float4(Source.Load(int3(at, 0)).rgb, 1.0);
+}
+
+float3 PqToLinearNits(float3 pq)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(pq, 0.0), 1.0 / m2);
+    float3 num = max(p - c1, 0.0);
+    float3 den = max(c2 - c3 * p, 1e-6);
+    return pow(num / den, 1.0 / m1) * 10000.0;
+}
+
+float3 Bt2020ToBt709(float3 c)
+{
+    return float3(
+        1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+        -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+        -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+    );
+}
+
+[numthreads(8, 8, 1)]
+void Preview(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= 480 || id.y >= 270)
+        return;
+    uint2 at = uint2((id.x * width) / 480, (id.y * height) / 270);
+    float3 rgb = Source.Load(int3(at, 0)).rgb;
+    if (hdr != 0)
+    {
+        float3 nits = PqToLinearNits(rgb);
+        float3 lin709 = max(Bt2020ToBt709(nits) / 203.0, 0.0);
+        float3 tm = lin709 / (1.0 + lin709);
+        rgb = pow(saturate(tm), 1.0 / 2.2);
+    }
+    PreviewTarget[id.xy] = float4(rgb, 1.0);
 }
 "#;
 

@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability for bloop main window","local":true,"windows":["main","region-selector"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Default capability for bloop main window","local":true,"windows":["main","region-selector","bloop-toast"],"permissions":["core:default"]}}

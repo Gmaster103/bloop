@@ -57,6 +57,17 @@ const KEYFRAME_GRACE_NS: i64 = 50_000_000;
 /// Minimum interval between reconnect attempts after an audio endpoint is lost.
 const AUDIO_RECONNECT_INTERVAL_NS: i64 = 1_000_000_000;
 const AUDIO_RECONNECT_WALL_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum consecutive mid-buffer encoder restarts before failing the session.
+const MAX_ENCODER_RECOVERY_ATTEMPTS: u32 = 3;
+
+/// Recoverable status notice surfaced by the capture pipeline (§7.13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineNotice {
+    /// Encoder died mid-buffer and was restarted cleanly, preserving prior segments.
+    EncoderRestarted(String),
+    /// A lock/sleep gap was detected and the buffer restarted cleanly.
+    Suspended,
+}
 
 /// Status notification emitted when an audio stem loses or recovers its device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +123,12 @@ pub trait FrameSource {
     fn capture_still(&self) -> Result<Option<crate::screenshot::CapturedStill>, FrameSourceError> {
         Ok(None)
     }
+
+    /// Downscale and tonemap the newest captured frame to an SDR BGRA thumbnail
+    /// `(width, height, bgra_bytes)` for optional live preview UI.
+    fn preview_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
 }
 
 /// Why a frame source failed.
@@ -162,6 +179,8 @@ pub enum TickOutcome {
     Suspended,
     /// The frame arrived in a new colour space; encoder and segment were rebuilt.
     Rebuilt,
+    /// Encoder failed mid-buffer and was automatically restarted on the next segment.
+    Recovered,
 }
 
 /// Why the pipeline stopped.
@@ -338,6 +357,8 @@ pub struct PipelineConfig {
     pub cap_fps: Option<u32>,
     /// How long one segment covers before it is sealed.
     pub segment_ns: i64,
+    /// Whether starting a manual recording retains the preceding replay buffer (§7.3).
+    pub record_preroll: bool,
 }
 
 /// One encoding session: an encoder, optional audio stem encoders, the segment
@@ -408,6 +429,8 @@ pub struct Pipeline {
     source: Box<dyn FrameSource>,
     audio: Vec<AudioSlot>,
     audio_events: Vec<AudioEvent>,
+    notices: Vec<PipelineNotice>,
+    consecutive_encoder_failures: u32,
     encoder_factory: EncoderFactory,
     segment_factory: SegmentFactory,
     saver: Saver,
@@ -436,6 +459,7 @@ impl Pipeline {
             return Err(PipelineError::InvalidReplay);
         }
         fs::create_dir_all(&cfg.buffer_dir).map_err(PipelineError::Io)?;
+        cleanup_stale_buffer_segments(&cfg.buffer_dir);
 
         let audio = parts
             .audio_sources
@@ -456,6 +480,8 @@ impl Pipeline {
             source: parts.source,
             audio,
             audio_events: Vec::new(),
+            notices: Vec::new(),
+            consecutive_encoder_failures: 0,
             encoder_factory: parts.encoder_factory,
             segment_factory: parts.segment_factory,
             saver: parts.saver,
@@ -478,6 +504,24 @@ impl Pipeline {
     /// Drain pending audio device-loss/recovery notifications.
     pub fn take_audio_events(&mut self) -> Vec<AudioEvent> {
         std::mem::take(&mut self.audio_events)
+    }
+
+    /// Drain pending pipeline recovery/suspend notifications.
+    pub fn take_notices(&mut self) -> Vec<PipelineNotice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// Active colour space of the running session (or source before first frame).
+    pub fn active_color(&self) -> ColorInfo {
+        self.session
+            .as_ref()
+            .map(|s| s.color)
+            .unwrap_or_else(|| self.source.display_color())
+    }
+
+    /// Optional live preview SDR BGRA thumbnail `(width, height, bgra)`.
+    pub fn preview_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.source.preview_frame()
     }
 
     /// Current live status of every configured audio stem.
@@ -529,8 +573,22 @@ impl Pipeline {
                 return Err(error.clone());
             }
             if self.recording_start_ns.is_none() {
-                self.recording_start_ns = Some(self.newest_ns);
-                self.ring.retain_range(self.newest_ns);
+                let start_ns = if self.cfg.record_preroll {
+                    let oldest_ns = self
+                        .ring
+                        .segments()
+                        .first()
+                        .map(|seg| seg.start_ns)
+                        .or_else(|| self.session.as_ref().map(|s| s.start_ns))
+                        .unwrap_or(self.newest_ns);
+                    self.newest_ns
+                        .saturating_sub(self.cfg.replay_ns)
+                        .max(oldest_ns)
+                } else {
+                    self.newest_ns
+                };
+                self.recording_start_ns = Some(start_ns);
+                self.ring.retain_range(start_ns);
                 if matches!(self.state, State::Buffering) {
                     self.state = State::Recording;
                 }
@@ -586,6 +644,52 @@ impl Pipeline {
             ring: self.ring.clone(),
             newest_ns: self.newest_ns,
             request,
+            pinned: Arc::clone(&self.pinned),
+            paths,
+        })
+    }
+
+    /// Snapshot already-sealed buffer segments without sealing or mutating the active buffer.
+    ///
+    /// Used by the live "Peek buffer" preview so peeking never alters ring state (§7.7).
+    pub fn snapshot_buffer_readonly(
+        &self,
+        dest_dir: PathBuf,
+        filename_stem: String,
+    ) -> Result<SaveSnapshot, SaveError> {
+        let newest_sealed_ns = self
+            .ring
+            .segments()
+            .last()
+            .map(|seg| seg.end_ns)
+            .ok_or(SaveError::NothingBuffered)?;
+        let plan = self
+            .ring
+            .plan_window(newest_sealed_ns, self.cfg.replay_ns)
+            .ok_or(SaveError::NothingBuffered)?;
+
+        let mut paths = vec![plan.head.path];
+        for segment in plan.interior {
+            paths.push(segment.path);
+        }
+        if plan.tail.index != plan.head.index {
+            paths.push(plan.tail.path);
+        }
+
+        if let Ok(mut pinned) = self.pinned.lock() {
+            for path in &paths {
+                *pinned.entry(path.clone()).or_insert(0) += 1;
+            }
+        }
+
+        Ok(SaveSnapshot {
+            ring: self.ring.clone(),
+            newest_ns: newest_sealed_ns,
+            request: SaveRequest {
+                replay_ns: self.cfg.replay_ns,
+                dest_dir,
+                filename_stem,
+            },
             pinned: Arc::clone(&self.pinned),
             paths,
         })
@@ -687,13 +791,82 @@ impl Pipeline {
                 Ok(TickOutcome::Dropped)
             }
             Verdict::SuspendDetected => match self.restart_after_suspend(color, frame) {
-                Ok(()) => Ok(TickOutcome::Suspended),
+                Ok(()) => {
+                    self.consecutive_encoder_failures = 0;
+                    self.notices.push(PipelineNotice::Suspended);
+                    Ok(TickOutcome::Suspended)
+                }
                 Err(error) => self.fail(error),
             },
             Verdict::Deliver => match self.deliver(color, &frame) {
-                Ok(()) => Ok(TickOutcome::Delivered),
+                Ok(()) => {
+                    self.consecutive_encoder_failures = 0;
+                    Ok(TickOutcome::Delivered)
+                }
+                Err(PipelineError::Encoder(err))
+                    if self.session.is_some() || self.consecutive_encoder_failures > 0 =>
+                {
+                    self.recover_encoder(color, &frame, err)
+                }
                 Err(error) => self.fail(error),
             },
+        }
+    }
+
+    /// Recover from a mid-buffer encoder crash by sealing already-written
+    /// packets and spinning up a fresh encoder session on the next segment.
+    fn recover_encoder(
+        &mut self,
+        color: ColorInfo,
+        frame: &Frame,
+        err: EncodeError,
+    ) -> Result<TickOutcome, PipelineError> {
+        if matches!(
+            err,
+            EncodeError::NoEncoder
+                | EncodeError::HdrUnsupported(_)
+                | EncodeError::UnsupportedEncoder(_)
+        ) {
+            return self.fail(PipelineError::Encoder(err));
+        }
+
+        self.consecutive_encoder_failures = self.consecutive_encoder_failures.saturating_add(1);
+        if self.consecutive_encoder_failures > MAX_ENCODER_RECOVERY_ATTEMPTS {
+            return self.fail(PipelineError::Encoder(err));
+        }
+
+        let _ = self.seal_current(false);
+        self.session = None;
+
+        match self.deliver(color, frame) {
+            Ok(()) => {
+                self.consecutive_encoder_failures = 0;
+                self.notices.push(PipelineNotice::EncoderRestarted(format!(
+                    "Encoder restarted after error: {err}"
+                )));
+                Ok(TickOutcome::Recovered)
+            }
+            Err(PipelineError::Encoder(rec_err))
+                if matches!(
+                    rec_err,
+                    EncodeError::NoEncoder
+                        | EncodeError::HdrUnsupported(_)
+                        | EncodeError::UnsupportedEncoder(_)
+                ) =>
+            {
+                self.fail(PipelineError::Encoder(rec_err))
+            }
+            Err(recovery_err) => {
+                if self.consecutive_encoder_failures >= MAX_ENCODER_RECOVERY_ATTEMPTS {
+                    self.fail(recovery_err)
+                } else {
+                    self.notices.push(PipelineNotice::EncoderRestarted(format!(
+                        "Encoder recovery attempt {} failed: {recovery_err}",
+                        self.consecutive_encoder_failures
+                    )));
+                    Ok(TickOutcome::Dropped)
+                }
+            }
         }
     }
 
@@ -1191,5 +1364,25 @@ impl SegmentFile for ClosedSegment {
 
     fn finalize(self: Box<Self>) -> Result<u64, MuxError> {
         Ok(0)
+    }
+}
+
+/// Remove orphaned `seg-*.mkv` files left behind by an unclean previous shutdown (§7.13).
+fn cleanup_stale_buffer_segments(buffer_dir: &Path) {
+    let Ok(entries) = fs::read_dir(buffer_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("seg-") && name.ends_with(".mkv") {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }

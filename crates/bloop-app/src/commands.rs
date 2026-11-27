@@ -5,24 +5,30 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use bloop_core::save::save_clip;
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, default_trimmed_path, probe_media, AudioMixOptions, DiscordPlan, ExportPreset,
-    FitEstimate, MediaProbe, ScreenshotRegion, TonemapConfig, TrimRange, UploadCapTable,
+    compute_fit, default_trimmed_path, extract_comparison_frame, extract_poster,
+    generate_hdr_test_pattern, generate_proxy, probe_media, AudioMixOptions, DiscordPlan,
+    ExportPreset, FitEstimate, MediaProbe, ScreenshotRegion, TonemapConfig, TonemapCurve,
+    TrimRange, UploadCapTable,
 };
 use bloop_platform::{
-    copy_image_to_clipboard, list_displays as platform_list_displays, set_launch_at_login,
+    copy_image_to_clipboard, list_displays as platform_list_displays, list_running_processes,
+    set_launch_at_login, supports_process_loopback,
 };
 use bloop_store::{
-    ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport, ScreenshotRecord,
+    poster_path, ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport, ScreenshotRecord,
 };
 use tauri::{AppHandle, Manager, State};
 
+use crate::capture::CaptureCallbacks;
 use crate::settings::{export_hotkeys_json, import_hotkeys_json, save_settings as persist_settings, AppSettings};
 use crate::state::{
-    default_export_path, unix_now_s, AppInfoDto, AppState, CaptureStartConfigDto, CaptureStatusDto,
-    DisplayDto, ExportPresetKindDto, ExportRequestDto, JobRecord, RegionFreezeDto,
-    ScreenshotSavedPayload, SettingsSnapshotDto, TrimRequestDto,
+    default_export_path, unix_now_s, AppInfoDto, AppState, AudioProcessesDto,
+    CaptureStartConfigDto, CaptureStatusDto, DisplayDto, ExportPresetKindDto, ExportRequestDto,
+    JobRecord, RegionFreezeDto, RunningProcessDto, ScreenshotSavedPayload, SettingsSnapshotDto,
+    TonemapCompareDto, TopmostToastPayload, TrimRequestDto,
 };
 
 #[tauri::command]
@@ -559,23 +565,33 @@ pub async fn capture_start(
         let queue = Arc::clone(&state_clone.queue);
         let weak_for_save = Arc::downgrade(&state_clone);
         let weak_for_status = Arc::downgrade(&state_clone);
-
-        let mut capture = state_clone.capture.lock().expect("capture lock");
-        capture.start(
-            config,
-            root,
-            queue,
-            move |saved, sdr_white_nits| {
+        let weak_for_notice = Arc::downgrade(&state_clone);
+        let weak_for_preview = Arc::downgrade(&state_clone);
+        let callbacks = CaptureCallbacks {
+            on_saved: Arc::new(move |saved, sdr_white_nits| {
                 if let Some(st) = weak_for_save.upgrade() {
                     st.ingest_saved_clip(saved, sdr_white_nits);
                 }
-            },
-            move |status| {
+            }),
+            on_status: Arc::new(move |status| {
                 if let Some(st) = weak_for_status.upgrade() {
                     st.emit_event("capture-status", status);
                 }
-            },
-        )
+            }),
+            on_notice: Arc::new(move |title, msg, is_error| {
+                if let Some(st) = weak_for_notice.upgrade() {
+                    st.emit_pipeline_notice(&title, &msg, is_error);
+                }
+            }),
+            on_preview: Arc::new(move |frame| {
+                if let Some(st) = weak_for_preview.upgrade() {
+                    st.emit_event("live-preview-frame", frame);
+                }
+            }),
+        };
+
+        let mut capture = state_clone.capture.lock().expect("capture lock");
+        capture.start(config, root, queue, callbacks)
     })
     .await
     .map_err(|e| format!("capture start failed: {e}"))?
@@ -1044,4 +1060,185 @@ fn apply_settings_update(
     let snapshot = state.settings_snapshot(conflicts);
     state.emit_event("settings-updated", snapshot.clone());
     Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn list_audio_processes() -> Result<AudioProcessesDto, String> {
+    tauri::async_runtime::spawn_blocking(|| AudioProcessesDto {
+        supported: supports_process_loopback(),
+        processes: list_running_processes()
+            .into_iter()
+            .map(RunningProcessDto::from)
+            .collect(),
+    })
+    .await
+    .map_err(|e| format!("process enumeration failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn set_live_preview(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    let capture = state.capture.lock().expect("capture lock");
+    capture.set_live_preview(enabled)
+}
+
+#[tauri::command]
+pub async fn peek_buffer(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache_dir = state_clone.cache_dir();
+        fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("failed to prepare cache dir: {e}"))?;
+
+        if let Ok(entries) = fs::read_dir(&cache_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("peek-") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        let (snapshot, is_hdr, peak_nits, sdr_white_nits) = {
+            let capture = state_clone.capture.lock().expect("capture lock");
+            let status = capture.status();
+            let snap = capture.peek_snapshot()?;
+            (snap, status.is_hdr, status.peak_nits, status.sdr_white_nits)
+        };
+
+        let saved = save_clip(&snapshot.ring, snapshot.newest_ns, &snapshot.request)
+            .map_err(|e| format!("buffer peek save failed: {e}"))?;
+        let mp4_path = saved.path.with_extension("mp4");
+        let tonemap = TonemapConfig {
+            peak_nits: peak_nits.unwrap_or(1000.0),
+            sdr_white_nits,
+            ..TonemapConfig::default()
+        };
+        let res = generate_proxy(&saved.path, &mp4_path, is_hdr, &tonemap);
+        let _ = fs::remove_file(&saved.path);
+        let out = res.map_err(|e| format!("buffer peek proxy failed: {e}"))?;
+        Ok(out.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("peek buffer task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn render_tonemap_compare(
+    state: State<'_, Arc<AppState>>,
+    clip_id: i64,
+    time_s: f64,
+    left_curve: TonemapCurve,
+    left_sdr_white: f32,
+    right_curve: TonemapCurve,
+    right_sdr_white: f32,
+) -> Result<TonemapCompareDto, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .get_clip(clip_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("clip {clip_id} not found"))?
+        };
+        let compare_dir = state_clone.cache_dir().join("compare");
+        fs::create_dir_all(&compare_dir)
+            .map_err(|e| format!("failed to prepare compare dir: {e}"))?;
+        if let Ok(entries) = fs::read_dir(&compare_dir) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let left_path = compare_dir.join(format!("left-{millis}.png"));
+        let right_path = compare_dir.join(format!("right-{millis}.png"));
+
+        let peak_nits = clip.peak_nits.unwrap_or(1000.0);
+        let left_tm = TonemapConfig {
+            peak_nits,
+            sdr_white_nits: left_sdr_white.clamp(80.0, 500.0),
+            desat: 0.0,
+            curve: left_curve,
+        };
+        let right_tm = TonemapConfig {
+            peak_nits,
+            sdr_white_nits: right_sdr_white.clamp(80.0, 500.0),
+            desat: 0.0,
+            curve: right_curve,
+        };
+
+        extract_comparison_frame(&clip.path, &left_path, time_s, clip.is_hdr, &left_tm)
+            .map_err(|e| e.to_string())?;
+        extract_comparison_frame(&clip.path, &right_path, time_s, clip.is_hdr, &right_tm)
+            .map_err(|e| e.to_string())?;
+
+        Ok(TonemapCompareDto {
+            left_path: left_path.to_string_lossy().into_owned(),
+            right_path: right_path.to_string_lossy().into_owned(),
+            is_hdr: clip.is_hdr,
+            time_s: time_s.max(0.0),
+        })
+    })
+    .await
+    .map_err(|e| format!("tonemap compare task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn generate_test_pattern_clip(
+    state: State<'_, Arc<AppState>>,
+) -> Result<ClipRecord, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = state_clone.library_root.lock().expect("root lock").clone();
+        let out_path = root.join("hdr-test-pattern.mkv");
+        generate_hdr_test_pattern(&out_path).map_err(|e| e.to_string())?;
+        let sidecar_path = out_path.with_extension("bloop.json");
+        let _ = fs::write(
+            &sidecar_path,
+            r#"{"color":{"primaries":"bt2020","transfer":"pq","matrix":"bt2020nc","range":"limited","peak_nits":1000.0},"start_ns":0,"duration_ns":1000000000,"truncated":false}"#,
+        );
+        let mut record = {
+            let store = state_clone.store.lock().expect("store lock");
+            store.ingest_clip(&out_path).map_err(|e| e.to_string())?
+        };
+        let poster = poster_path(&state_clone.cache_dir(), record.id);
+        let tonemap = TonemapConfig::default();
+        if extract_poster(&out_path, &poster, true, &tonemap).is_ok() {
+            let store = state_clone.store.lock().expect("store lock");
+            if store.set_poster(record.id, &poster).is_ok() {
+                record.poster_path = Some(poster);
+            }
+        }
+        let _ = state_clone.enqueue_proxy_if_needed(&record);
+        state_clone.emit_event("library-updated", ());
+        Ok(record)
+    })
+    .await
+    .map_err(|e| format!("test pattern generation failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_latest_toast(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<TopmostToastPayload>, String> {
+    Ok(state
+        .latest_toast
+        .lock()
+        .expect("latest_toast lock")
+        .clone())
+}
+
+#[tauri::command]
+pub async fn hide_toast_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("bloop-toast") {
+        let _ = win.hide();
+    }
+    Ok(())
 }

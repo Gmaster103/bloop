@@ -8,10 +8,11 @@ use std::process::Command;
 use bloop_core::color::ColorInfo;
 use bloop_core::screenshot::{CapturedStill, CropRect, StillPixelFormat};
 use bloop_export::{
-    export_clip, export_clip_range, extract_poster, ffmpeg_bin, ffprobe_bin, generate_proxy,
-    probe_keyframes, probe_media, save_screenshot, trim_clip, AudioMixOptions, DiscordPlan,
-    ExportError, ExportJobKind, ExportPreset, ExportQueue, JobPriority, JobStatus, TikTokReframe,
-    TonemapConfig, TrimMode, TrimRange, UploadCapTable,
+    export_clip, export_clip_range, extract_comparison_frame, extract_poster, ffmpeg_bin,
+    ffprobe_bin, generate_hdr_test_pattern, generate_proxy, probe_keyframes, probe_media,
+    save_screenshot, trim_clip, AudioMixOptions, DiscordPlan, ExportError, ExportJobKind,
+    ExportPreset, ExportQueue, JobPriority, JobStatus, TikTokReframe, TonemapConfig, TonemapCurve,
+    TrimMode, TrimRange, UploadCapTable,
 };
 
 fn workdir(name: &str) -> PathBuf {
@@ -545,4 +546,49 @@ fn exports_tiktok_vertical_centre_crop_and_blurred_bars_from_hdr() {
     assert!(bb_info.contains("color_transfer=bt709"));
     assert_eq!(bb_info.matches("codec_type=audio").count(), 1);
     assert_decodes_cleanly(&bb_out);
+}
+
+#[test]
+fn extracts_side_by_side_tonemap_comparison_frames_from_hdr() {
+    let dir = workdir("compare");
+    let pattern = dir.join("hdr_test_pattern.mkv");
+    generate_hdr_test_pattern(&pattern).expect("generate HDR test pattern");
+    let probe = probe_media(&pattern).expect("probe pattern");
+    assert!(probe.is_hdr, "test pattern must carry smpte2084 HDR metadata");
+    assert_eq!(probe.width, 1280);
+    assert_eq!(probe.height, 720);
+
+    let left_png = dir.join("compare_clip.png");
+    let right_png = dir.join("compare_hable.png");
+    extract_comparison_frame(
+        &pattern,
+        &left_png,
+        0.5,
+        true,
+        &TonemapConfig {
+            curve: TonemapCurve::Clip,
+            ..TonemapConfig::default()
+        },
+    )
+    .expect("extract Clip comparison frame");
+    extract_comparison_frame(
+        &pattern,
+        &right_png,
+        0.5,
+        true,
+        &TonemapConfig {
+            curve: TonemapCurve::Hable,
+            ..TonemapConfig::default()
+        },
+    )
+    .expect("extract Hable comparison frame");
+
+    assert_decodes_cleanly(&left_png);
+    assert_decodes_cleanly(&right_png);
+    let left_bytes = fs::read(&left_png).unwrap();
+    let right_bytes = fs::read(&right_png).unwrap();
+    assert_ne!(
+        left_bytes, right_bytes,
+        "Clip and Hable tonemapping must produce distinct comparison PNGs"
+    );
 }

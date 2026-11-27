@@ -136,6 +136,13 @@ pub fn run(initial_root: PathBuf) {
             commands::export_hotkeys_file,
             commands::import_hotkeys_file,
             commands::pick_folder,
+            commands::list_audio_processes,
+            commands::set_live_preview,
+            commands::peek_buffer,
+            commands::render_tonemap_compare,
+            commands::generate_test_pattern_clip,
+            commands::get_latest_toast,
+            commands::hide_toast_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running bloop desktop application");
@@ -323,6 +330,9 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
                 });
             }
             "quit" => {
+                if let Some(toast_win) = app.get_webview_window("bloop-toast") {
+                    let _ = toast_win.close();
+                }
                 let state = app.state::<Arc<AppState>>();
                 {
                     let mut capture = state.capture.lock().expect("capture lock");

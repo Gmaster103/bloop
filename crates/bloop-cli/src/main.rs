@@ -289,6 +289,7 @@ fn run(args: Args) -> Result<(), ExitCode> {
             bitrate_bps: DEFAULT_BITRATE_BPS,
             cap_fps: args.cap_fps,
             segment_ns: DEFAULT_SEGMENT_NS,
+            record_preroll: false,
         },
         parts,
     )

@@ -1,10 +1,14 @@
 //! Windows system helpers for startup registration, battery status, and disk space.
 
+use std::mem::size_of;
 use std::path::Path;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -144,6 +148,84 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> Result<(), Platfor
     Ok(())
 }
 
+/// Running user-space process summary for per-process WASAPI audio stem selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProcessInfo {
+    pub pid: u32,
+    pub name: String,
+}
+
+struct SnapshotHandleGuard(HANDLE);
+
+impl Drop for SnapshotHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: snapshot handle created by `CreateToolhelp32Snapshot`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Enumerate active running Windows processes sorted case-insensitively by stem name.
+pub fn list_running_processes() -> Vec<RunningProcessInfo> {
+    // SAFETY: captures a read-only process snapshot for the current host.
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    if snap == INVALID_HANDLE_VALUE || snap.is_invalid() {
+        return Vec::new();
+    }
+    let _guard = SnapshotHandleGuard(snap);
+
+    let self_pid = std::process::id();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut out = Vec::new();
+    // SAFETY: `entry.dwSize` equals `size_of::<PROCESSENTRY32W>()`.
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_err() {
+        return out;
+    }
+
+    loop {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != 4 && pid != self_pid {
+            let nul = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let raw_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+            let stem = raw_name
+                .strip_suffix(".exe")
+                .or_else(|| raw_name.strip_suffix(".EXE"))
+                .unwrap_or(&raw_name)
+                .trim()
+                .to_string();
+            if !stem.is_empty() {
+                out.push(RunningProcessInfo { pid, name: stem });
+            }
+        }
+
+        // SAFETY: `entry.dwSize` remains valid across `Process32NextW`.
+        if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+            break;
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +245,14 @@ mod tests {
             .expect("free disk bytes query succeeds");
         assert!(free > 0);
         let _power = power_source();
+    }
+
+    #[test]
+    fn enumerates_running_processes_excluding_self_and_kernel_pids() {
+        let procs = list_running_processes();
+        assert!(!procs.is_empty(), "expected at least one user-space process");
+        let self_pid = std::process::id();
+        assert!(procs.iter().all(|p| p.pid != 0 && p.pid != 4 && p.pid != self_pid));
+        assert!(procs.iter().all(|p| !p.name.is_empty()));
     }
 }

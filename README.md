@@ -4,8 +4,10 @@ A small, offline-first Windows 10/11 replay buffer, screen recorder, and screens
 
 - **True HDR masters (MKV):** Captures the composited desktop with `Windows.Graphics.Capture` in native FP16 scRGB (HDR) or BGRA8 (SDR), converts on the GPU to 10-bit PQ BT.2020 `P010` or `NV12`, and hardware-encodes via NVENC without process injection.
 - **Instant replay saves:** Disk-backed ring buffer with NTFS hardlinks + boundary remuxing (`clips/YYYY-MM-DD/`).
-- **Per-source audio stems:** WASAPI system loopback (or Windows 11 per-process loopback) + microphone written as separate Opus stems in the MKV master and rebalanced at export.
-- **Colour-managed exports:** Real PQ/BT.2020 → BT.709/sRGB tonemapping (`zscale` + `tonemap`) with **Discord** upload-cap fitting, **YouTube** HDR passthrough, **TikTok** 9:16 vertical (`centre-crop` / `blurred-bars`), and **Custom** MP4 presets.
+- **Per-source audio stems:** WASAPI system loopback or Windows 11 per-process loopback (`PROCESS_LOOPBACK`, build 20348+, mutually exclusive with system audio) + microphone written as separate Opus stems in the MKV master and rebalanced at export.
+- **Colour-managed exports:** Real PQ/BT.2020 → BT.709/sRGB tonemapping (`zscale` + `tonemap`) with **Discord** upload-cap fitting, **YouTube** HDR passthrough, **TikTok** 9:16 vertical (`centre-crop` / `blurred-bars`), **Custom** MP4 presets, side-by-side tonemap comparison, and a built-in 10-bit PQ HDR test pattern generator.
+- **Live preview & read-only buffer peek:** Optional 480×270 GPU preview strip (off by default) with live colour space & capture counters, plus read-only replay buffer peeking without saving.
+- **Resilient capture & non-intrusive notifications:** Automatic mid-buffer encoder recovery, audio device-loss silence padding and reconnect, sleep/lock suspend gap handling, stale buffer cleanup on startup, state banners, and `WDA_EXCLUDEFROMCAPTURE` topmost save toasts when minimized or unfocused.
 - **Fast & Exact MKV trims:** Unified In/Out window over the 720p SDR preview proxy.
 - **HDR/SDR screenshots:** Full-display and frozen drag-a-region capture saving 8-bit sRGB PNG (also placed on the clipboard as `CF_DIB` + `PNG`) plus 16-bit PQ BT.2020 PNG (`cICP` / `cLLI`) on HDR displays.
 - **Offline & private:** Zero telemetry, zero accounts, zero network calls.
@@ -85,3 +87,6 @@ These descriptions match the in-app tooltips and captions (`crates/bloop-app/src
 - **Free-space floor (`free_space_floor_gib`):** Buffering stops automatically if free disk space drops below this floor so Windows and games stay safe.
 - **Launch at Windows login (`launch_at_login`):** Starts `bloop` automatically when you sign in to Windows via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no admin privileges required).
 - **Pause buffering on battery (`pause_on_battery`):** Protects battery life by stopping background capture whenever AC power is disconnected.
+- **Recording pre-roll (`record_preroll`):** Off by default so manual recordings begin cleanly where you pressed `Record`; turning this on retains the preceding replay buffer as pre-roll.
+- **Audio mixer mode (`audio_mode`):** `Simple` captures System + Mic; `Advanced` captures chosen Windows 11 application processes + Mic instead of system loopback so voice chat is never recorded twice.
+- **Live preview (`live_preview`):** Off by default to avoid periodic GPU readback; turn on to display a 480×270 HDR-tonemapped preview thumbnail and live capture counters.

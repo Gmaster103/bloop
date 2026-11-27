@@ -218,6 +218,82 @@ pub fn extract_poster(
     Ok(output.to_path_buf())
 }
 
+/// Extract a single 720p SDR comparison PNG at `time_s` for side-by-side tonemap review (§8).
+pub fn extract_comparison_frame(
+    input: &Path,
+    output: &Path,
+    time_s: f64,
+    is_hdr: bool,
+    tonemap: &TonemapConfig,
+) -> Result<PathBuf, ExportError> {
+    ensure_parent_dir(output)?;
+    let temp = temp_sibling(output);
+    let clamped_s = if time_s.is_finite() {
+        time_s.max(0.0)
+    } else {
+        0.0
+    };
+    let vf = if is_hdr {
+        build_hdr_to_sdr_filter(tonemap, Some(720))
+    } else {
+        build_sdr_scale_filter(Some(720))
+    };
+
+    let mut cmd = Command::new(ffmpeg_bin());
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        &format!("{clamped_s:.3}"),
+        "-i",
+    ])
+    .arg(input)
+    .args(["-frames:v", "1", "-vf", &vf, "-an"])
+    .arg(&temp);
+
+    run_atomic_ffmpeg(cmd, &temp, output)?;
+    Ok(output.to_path_buf())
+}
+
+/// Generate a 1-second 720p 10-bit PQ/BT.2020 HDR MKV test pattern for visual tonemap calibration (§8).
+pub fn generate_hdr_test_pattern(output: &Path) -> Result<PathBuf, ExportError> {
+    ensure_parent_dir(output)?;
+    let temp = temp_sibling(output);
+    let mut cmd = Command::new(ffmpeg_bin());
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptehdbars=size=1280x720:rate=30:duration=1",
+        "-vf",
+        "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+        "-pix_fmt",
+        "yuv420p10le",
+        "-c:v",
+        "libx265",
+        "-x265-params",
+        "log-level=error:hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "smpte2084",
+        "-colorspace",
+        "bt2020nc",
+        "-color_range",
+        "tv",
+    ])
+    .arg(&temp);
+
+    run_atomic_ffmpeg(cmd, &temp, output)?;
+    Ok(output.to_path_buf())
+}
+
 /// Generate a 720p 8-bit SDR H.264/AAC MP4 preview proxy for WebView2 playback.
 pub fn generate_proxy(
     input: &Path,

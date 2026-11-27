@@ -28,6 +28,8 @@ const state = {
   draftSettings: null,
   editingProfileId: null,
   recordingInputId: null,
+  livePreviewVisible: false,
+  audioProcesses: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -820,9 +822,74 @@ function applyCaptureStatus(status) {
   }
 
   updateTransportColorPill();
+  updateLivePreviewPanelStatus(status);
+  if (status.error) {
+    showStateBanner("Capture", status.error, true);
+  } else if (status.health === "all_black") {
+    showStateBanner(
+      "Capture Health",
+      "Frames appear completely black. Switch your game to Borderless Windowed mode.",
+      true
+    );
+  } else if (status.health === "frozen") {
+    showStateBanner(
+      "Capture Health",
+      "Capture surface has stayed byte-identical for over 15s (paused menu, DRM, or stalled compositor).",
+      false
+    );
+  }
   if (state.selectedClipId !== null) {
     const clip = state.clips.find((c) => c.id === state.selectedClipId);
     if (clip) updateInspectorPreview(clip);
+  }
+}
+
+function showStateBanner(title, message, isError = false) {
+  const banner = el("state-banner");
+  const text = el("state-banner-text");
+  text.textContent = title ? `${title}: ${message}` : message;
+  banner.classList.toggle("is-error", !!isError);
+  banner.classList.remove("hidden");
+}
+
+function hideStateBanner() {
+  el("state-banner").classList.add("hidden");
+}
+
+function updateLivePreviewPanelStatus(status) {
+  const active = status && (status.state === "buffering" || status.state === "recording");
+  el("btn-peek-buffer").disabled = !active;
+  const colorEl = el("live-preview-color");
+  colorEl.textContent = status ? status.color_label : "Idle";
+  colorEl.classList.toggle("is-hdr", !!(status && status.is_hdr));
+  el("live-preview-encoder").textContent = status?.encoder
+    ? `Encoder: ${status.encoder}`
+    : "Encoder: —";
+  if (active) {
+    el("live-preview-counters").textContent =
+      `Captured ${status.captured} · Delivered ${status.delivered} · Cap drop ${status.dropped_cap} · Stall drop ${status.dropped_stall}`;
+  } else {
+    el("live-preview-counters").textContent = "Buffer idle — start buffering to see live preview & counters.";
+    el("live-preview-img").classList.add("hidden");
+    el("live-preview-placeholder").classList.remove("hidden");
+  }
+}
+
+async function setLivePreviewVisible(visible, syncBackend = true) {
+  state.livePreviewVisible = !!visible;
+  el("live-preview-panel").classList.toggle("hidden", !state.livePreviewVisible);
+  el("btn-live-preview").setAttribute("aria-pressed", String(state.livePreviewVisible));
+  el("btn-live-preview").classList.toggle("is-active", state.livePreviewVisible);
+
+  const active =
+    state.captureStatus &&
+    (state.captureStatus.state === "buffering" || state.captureStatus.state === "recording");
+  if (syncBackend && active) {
+    try {
+      await invoke("set_live_preview", { enabled: state.livePreviewVisible });
+    } catch (err) {
+      showToast("Live preview error", String(err), { error: true });
+    }
   }
 }
 
@@ -1131,6 +1198,31 @@ function bindEvents() {
     const clip = state.clips.find((c) => c.id === state.selectedClipId);
     if (!clip) return;
 
+    let outputPath = el("export-output-path").value.trim() || null;
+    if (!state.outputEditedManually) {
+      const destMap = state.settingsSnapshot?.settings?.exports?.destinations;
+      const dontAsk =
+        state.preset === "discord"
+          ? destMap?.discord_dont_ask !== false
+          : state.preset === "youtube"
+            ? !!destMap?.youtube_dont_ask
+            : state.preset === "tiktok"
+              ? !!destMap?.tiktok_dont_ask
+              : !!destMap?.custom_dont_ask;
+      if (!dontAsk) {
+        const current = outputPath || defaultExportPathFor(clip.path, state.preset);
+        const normalized = current.replace(/\//g, "\\");
+        const slash = normalized.lastIndexOf("\\");
+        const defaultDir = slash > 0 ? normalized.slice(0, slash) : null;
+        const defaultName =
+          slash >= 0 ? normalized.slice(slash + 1) : `${clip.title}.${state.preset}.mp4`;
+        const picked = await invoke("pick_export_path", { defaultDir, defaultName });
+        if (!picked) return;
+        outputPath = picked;
+        el("export-output-path").value = picked;
+      }
+    }
+
     const stemGains = Array.from(document.querySelectorAll("#stem-sliders input[type='range']")).map(
       (s) => Number(s.value) / 100
     );
@@ -1139,7 +1231,7 @@ function bindEvents() {
     const request = {
       clip_id: clip.id,
       preset: state.preset,
-      output_path: el("export-output-path").value.trim() || null,
+      output_path: outputPath,
       discord_plan: mode === "custom" ? null : mode,
       custom_cap_mib: mode === "custom" ? Math.max(1, Number(el("discord-custom-mib").value) || 25) : null,
       passthrough_hdr:
@@ -1194,6 +1286,12 @@ function bindEvents() {
           free_space_floor_gib: s?.storage?.free_space_floor_gib ?? 0,
           pause_on_battery: s?.startup?.pause_on_battery ?? false,
           health_warnings: prof?.health_warnings ?? true,
+          codec_preference: prof?.codec_preference ?? "auto",
+          audio_mode: prof?.audio_mode ?? "simple",
+          audio_apps: prof?.audio_apps ?? [],
+          record_preroll: prof?.record_preroll ?? false,
+          live_preview: state.livePreviewVisible,
+          live_preview_fps: prof?.live_preview_fps ?? 4,
         };
         const status = await invoke("capture_start", { config });
         applyCaptureStatus(status);
@@ -1326,6 +1424,7 @@ function applySettingsSnapshot(snapshot) {
       el("transport-audio-system").checked = active.audio_system;
       el("transport-audio-mic").checked = active.audio_mic;
       updateTransportColorPill();
+      setLivePreviewVisible(!!active.live_preview, false);
     }
   }
 
@@ -1359,6 +1458,7 @@ function openSettingsModal() {
   state.draftSettings = JSON.parse(JSON.stringify(state.settingsSnapshot.settings));
   state.editingProfileId = state.draftSettings.active_profile_id;
   populateSettingsModal();
+  refreshAudioProcessesList();
   el("settings-modal").classList.remove("hidden");
 }
 
@@ -1465,11 +1565,17 @@ function loadEditingProfileFields() {
   el("prof-bitrate-mbps").value = String(p.bitrate_mbps);
   el("prof-cap-fps").value = p.cap_fps ? String(p.cap_fps) : "";
   el("prof-codec").value = p.codec_preference || "auto";
+  el("prof-audio-mode").value = p.audio_mode || "simple";
   el("prof-audio-system").checked = !!p.audio_system;
   el("prof-audio-mic").checked = !!p.audio_mic;
   el("prof-system-gain").value = String(Math.round((p.system_gain ?? 1) * 100));
   el("prof-mic-gain").value = String(Math.round((p.mic_gain ?? 1) * 100));
+  el("prof-record-preroll").checked = !!p.record_preroll;
+  el("prof-live-preview").checked = !!p.live_preview;
+  el("prof-live-preview-fps").value = String(p.live_preview_fps ?? 4);
   el("prof-health-warnings").checked = !!p.health_warnings;
+  syncAudioModeUi();
+  renderDraftAudioApps(p);
 }
 
 function commitEditingProfileFields() {
@@ -1484,11 +1590,133 @@ function commitEditingProfileFields() {
   p.bitrate_mbps = Number(el("prof-bitrate-mbps").value) || 40;
   p.cap_fps = el("prof-cap-fps").value ? Number(el("prof-cap-fps").value) : null;
   p.codec_preference = el("prof-codec").value || "auto";
+  p.audio_mode = el("prof-audio-mode").value || "simple";
   p.audio_system = el("prof-audio-system").checked;
   p.audio_mic = el("prof-audio-mic").checked;
   p.system_gain = Math.max(0, Math.min(200, Number(el("prof-system-gain").value) || 100)) / 100;
   p.mic_gain = Math.max(0, Math.min(200, Number(el("prof-mic-gain").value) || 100)) / 100;
+  p.record_preroll = el("prof-record-preroll").checked;
+  p.live_preview = el("prof-live-preview").checked;
+  p.live_preview_fps = Math.max(1, Math.min(10, Number(el("prof-live-preview-fps").value) || 4));
   p.health_warnings = el("prof-health-warnings").checked;
+}
+
+function syncAudioModeUi() {
+  const mode = el("prof-audio-mode").value;
+  el("prof-audio-simple-wrap").classList.toggle("hidden", mode === "advanced");
+  el("prof-audio-advanced-wrap").classList.toggle("hidden", mode !== "advanced");
+}
+
+function renderDraftAudioApps(profile) {
+  const list = el("prof-audio-apps-list");
+  list.innerHTML = "";
+  const apps = profile?.audio_apps || [];
+  if (apps.length === 0) {
+    const empty = document.createElement("span");
+    empty.className = "setting-caption";
+    empty.textContent = "No target apps added yet.";
+    list.appendChild(empty);
+    return;
+  }
+  for (const appName of apps) {
+    const chip = document.createElement("span");
+    chip.className = "app-chip";
+    const label = document.createElement("span");
+    label.textContent = appName;
+    const rem = document.createElement("button");
+    rem.type = "button";
+    rem.textContent = "✕";
+    rem.setAttribute("aria-label", `Remove ${appName}`);
+    rem.addEventListener("click", () => {
+      profile.audio_apps = profile.audio_apps.filter((a) => a !== appName);
+      renderDraftAudioApps(profile);
+    });
+    chip.appendChild(label);
+    chip.appendChild(rem);
+    list.appendChild(chip);
+  }
+}
+
+async function refreshAudioProcessesList() {
+  try {
+    const dto = await invoke("list_audio_processes");
+    state.audioProcesses = dto;
+    const sel = el("prof-audio-app-select");
+    sel.innerHTML = "";
+    const seen = new Set();
+    for (const proc of dto.processes) {
+      const key = proc.name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const opt = document.createElement("option");
+      opt.value = proc.name;
+      opt.textContent = `${proc.name} (PID ${proc.pid})`;
+      sel.appendChild(opt);
+    }
+    el("prof-audio-win11-note").textContent = dto.supported
+      ? "Per-app stems replace system loopback so Discord voice chat is never recorded twice."
+      : "Per-app audio requires Windows 11 build 20348+ — will fall back to System loopback on this OS.";
+  } catch (err) {
+    el("prof-audio-win11-note").textContent = `Could not enumerate processes: ${err}`;
+  }
+}
+
+async function openPeekModal() {
+  try {
+    showToast("Peeking buffer", "Preparing read-only 720p preview from sealed segments…");
+    const mp4Path = await invoke("peek_buffer");
+    const video = el("peek-video");
+    video.src = `${convertFileSrc(mp4Path)}?t=${Date.now()}`;
+    el("peek-modal").classList.remove("hidden");
+  } catch (err) {
+    showToast("Cannot peek buffer", String(err), { error: true });
+  }
+}
+
+function closePeekModal() {
+  const video = el("peek-video");
+  video.pause();
+  video.removeAttribute("src");
+  el("peek-modal").classList.add("hidden");
+}
+
+async function renderTonemapComparison() {
+  if (state.selectedClipId === null) return;
+  const video = el("preview-video");
+  const timeS = !video.classList.contains("hidden") && Number.isFinite(video.currentTime)
+    ? video.currentTime
+    : Math.max(0, state.trimStartS || 0);
+  el("compare-time-label").textContent = `${timeS.toFixed(1)}s`;
+  try {
+    const dto = await invoke("render_tonemap_compare", {
+      clipId: state.selectedClipId,
+      timeS,
+      leftCurve: el("compare-left-curve").value,
+      leftSdrWhite: Number(el("compare-left-white").value) || 203,
+      rightCurve: el("compare-right-curve").value,
+      rightSdrWhite: Number(el("compare-right-white").value) || 203,
+    });
+    const bust = `?t=${Date.now()}`;
+    el("compare-left-img").src = convertFileSrc(dto.left_path) + bust;
+    el("compare-right-img").src = convertFileSrc(dto.right_path) + bust;
+  } catch (err) {
+    showToast("Tonemap comparison failed", String(err), { error: true });
+  }
+}
+
+function openCompareModal() {
+  if (state.selectedClipId === null) return;
+  el("compare-left-curve").value = "clip";
+  el("compare-right-curve").value = el("tonemap-curve").value || "hable";
+  const curWhite = el("tonemap-sdr-white").value || "203";
+  el("compare-left-white").value = curWhite;
+  el("compare-right-white").value = curWhite;
+  el("compare-modal").classList.remove("hidden");
+  renderTonemapComparison();
+}
+
+function closeCompareModal() {
+  el("compare-modal").classList.add("hidden");
 }
 
 function collectDraftSettingsFromDom() {
@@ -1640,12 +1868,58 @@ function bindSettingsEvents() {
 
   document.querySelectorAll(".settings-nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      stopHotkeyRecording();
       const tab = btn.dataset.settingsTab;
       document.querySelectorAll(".settings-nav-btn").forEach((b) => b.classList.toggle("is-active", b === btn));
       document.querySelectorAll(".settings-pane").forEach((pane) => {
         pane.classList.toggle("hidden", pane.id !== `settings-tab-${tab}`);
       });
     });
+  });
+
+  el("btn-banner-dismiss").addEventListener("click", hideStateBanner);
+  el("btn-live-preview").addEventListener("click", () => {
+    setLivePreviewVisible(!state.livePreviewVisible, true);
+  });
+  el("btn-close-live-preview").addEventListener("click", () => {
+    setLivePreviewVisible(false, true);
+  });
+  el("btn-peek-buffer").addEventListener("click", openPeekModal);
+  el("btn-peek-close").addEventListener("click", closePeekModal);
+  el("btn-compare-tonemap").addEventListener("click", openCompareModal);
+  el("btn-compare-close").addEventListener("click", closeCompareModal);
+  el("btn-compare-render").addEventListener("click", renderTonemapComparison);
+  el("btn-compare-apply").addEventListener("click", () => {
+    el("tonemap-curve").value = el("compare-right-curve").value;
+    el("tonemap-sdr-white").value = el("compare-right-white").value;
+    closeCompareModal();
+    showToast("Tonemap updated", `Applied ${el("tonemap-curve").value} curve to export settings.`);
+  });
+
+  el("prof-audio-mode").addEventListener("change", syncAudioModeUi);
+  el("btn-prof-refresh-apps").addEventListener("click", refreshAudioProcessesList);
+  el("btn-prof-add-app").addEventListener("click", () => {
+    const d = state.draftSettings;
+    const p = d?.profiles?.find((item) => item.id === state.editingProfileId);
+    const chosen = el("prof-audio-app-select").value;
+    if (!p || !chosen) return;
+    p.audio_apps = p.audio_apps || [];
+    if (!p.audio_apps.some((a) => a.toLowerCase() === chosen.toLowerCase())) {
+      p.audio_apps.push(chosen);
+      renderDraftAudioApps(p);
+    }
+  });
+
+  el("btn-gen-test-pattern").addEventListener("click", async () => {
+    try {
+      const clip = await invoke("generate_test_pattern_clip");
+      await refreshLibrary();
+      closeSettingsModal();
+      await selectClip(clip.id);
+      showToast("HDR test pattern created", `${clip.title} indexed for tonemap calibration.`);
+    } catch (err) {
+      showToast("Test pattern failed", String(err), { error: true });
+    }
   });
 
   el("set-profile-select").addEventListener("change", (e) => {
@@ -1778,7 +2052,7 @@ function bindSettingsEvents() {
     "mousedown",
     (e) => {
       if (!state.recordingInputId) return;
-      if (e.button >= 2) {
+      if (e.button === 1 || e.button === 3 || e.button === 4) {
         e.preventDefault();
         e.stopPropagation();
         const bind = eventToBindString(e, e.button);
@@ -1788,6 +2062,16 @@ function bindSettingsEvents() {
           refreshHotkeyConflictBanner();
         }
       }
+    },
+    true
+  );
+
+  window.addEventListener(
+    "auxclick",
+    (e) => {
+      if (!state.recordingInputId) return;
+      e.preventDefault();
+      e.stopPropagation();
     },
     true
   );
@@ -1928,6 +2212,19 @@ async function init() {
   await listen("auto-discord-skipped", (event) => {
     const p = event.payload;
     showToast("Auto-Discord skipped", `${p.clip_title}: ${p.reason}`);
+  });
+  await listen("pipeline-notice", (event) => {
+    const p = event.payload;
+    showStateBanner(p.title, p.message, p.is_error);
+    showToast(p.title || "Notice", p.message, { error: !!p.is_error });
+  });
+  await listen("live-preview-frame", (event) => {
+    const p = event.payload;
+    if (!state.livePreviewVisible) return;
+    const img = el("live-preview-img");
+    img.src = `${convertFileSrc(p.path)}?seq=${p.seq}`;
+    img.classList.remove("hidden");
+    el("live-preview-placeholder").classList.add("hidden");
   });
 
   await Promise.all([refreshAppInfo(), refreshDisplays(), refreshJobs()]);

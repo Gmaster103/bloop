@@ -47,9 +47,11 @@ pub struct CaptureProfile {
     pub audio_mode: AudioMixerMode,
     pub audio_system: bool,
     pub audio_mic: bool,
+    pub audio_apps: Vec<String>,
     pub system_gain: f32,
     pub mic_gain: f32,
     pub preserve_stems: bool,
+    pub record_preroll: bool,
 }
 
 impl Default for CaptureProfile {
@@ -71,9 +73,11 @@ impl Default for CaptureProfile {
             audio_mode: AudioMixerMode::Simple,
             audio_system: true,
             audio_mic: false,
+            audio_apps: Vec::new(),
             system_gain: 1.0,
             mic_gain: 1.0,
             preserve_stems: false,
+            record_preroll: false,
         }
     }
 }
@@ -326,6 +330,18 @@ impl AppSettings {
             profile.live_preview_fps = profile.live_preview_fps.clamp(1, 10);
             profile.system_gain = profile.system_gain.clamp(0.0, 2.0);
             profile.mic_gain = profile.mic_gain.clamp(0.0, 2.0);
+            let mut deduped = Vec::new();
+            for raw in profile.audio_apps.drain(..) {
+                let trimmed = raw.trim().to_string();
+                if !trimmed.is_empty()
+                    && !deduped
+                        .iter()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(&trimmed))
+                {
+                    deduped.push(trimmed);
+                }
+            }
+            profile.audio_apps = deduped;
         }
         if !self
             .profiles
@@ -426,6 +442,24 @@ pub const SETTINGS_HELP: &[HelpEntryDto] = &[
         label: "Pause buffering on battery",
         tooltip: "Stops the GPU capture buffer when running on battery so laptop battery life is preserved.",
         caption: "Protects battery life by stopping background capture whenever AC power is disconnected.",
+    },
+    HelpEntryDto {
+        id: "record_preroll",
+        label: "Recording pre-roll",
+        tooltip: "Include the preceding replay buffer when starting a continuous recording.",
+        caption: "Off by default so recordings begin cleanly where you pressed Record; turning this on keeps the replay pre-roll.",
+    },
+    HelpEntryDto {
+        id: "audio_mode",
+        label: "Audio mixer mode",
+        tooltip: "Simple captures System + Mic. Advanced captures chosen Windows 11 app processes + Mic instead of system loopback.",
+        caption: "Simple and Advanced are mutually exclusive so voice chat is never doubled into system audio.",
+    },
+    HelpEntryDto {
+        id: "live_preview",
+        label: "Live preview thumbnail",
+        tooltip: "Downscales the captured frame to 480×270 on GPU a few times per second so you can verify capture and colours.",
+        caption: "Off by default to avoid periodic GPU readback; turn on when checking display HDR/SDR status.",
     },
 ];
 

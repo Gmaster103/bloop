@@ -212,6 +212,27 @@ impl FrameSource for CaptureSource {
             .map(Some)
             .map_err(source_error)
     }
+
+    fn preview_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let mut state = self.state.borrow_mut();
+        let State {
+            ref transform,
+            ref mut converter,
+            ref held,
+            ..
+        } = *state;
+        let converter = converter.as_mut()?;
+        let held = held.as_ref()?;
+        let src_tex = if let Some(t) = transform.as_ref() {
+            t.output()
+        } else {
+            held.texture()
+        };
+        converter
+            .sample_preview(src_tex)
+            .ok()
+            .map(|bytes| (crate::convert::PREVIEW_WIDTH, crate::convert::PREVIEW_HEIGHT, bytes))
+    }
 }
 
 /// Restart the WGC capture session after a display mode or colour change.

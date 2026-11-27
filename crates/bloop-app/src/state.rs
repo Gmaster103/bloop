@@ -15,7 +15,7 @@ use bloop_export::{
 use bloop_hotkeys::Action;
 use bloop_platform::{
     capture_one_shot_still, copy_image_to_clipboard, free_disk_bytes, get_launch_at_login,
-    list_displays, power_source, DisplayInfo, PowerSource,
+    list_displays, power_source, DisplayInfo, PowerSource, RunningProcessInfo,
 };
 use bloop_store::{
     dated_screenshot_dir, poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus,
@@ -24,11 +24,11 @@ use bloop_store::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::capture::CaptureController;
+use crate::capture::{CaptureCallbacks, CaptureController};
 use crate::hotkeys::AppHotkeyManager;
 use crate::settings::{
-    default_settings_path, load_settings, AppSettings, HelpEntryDto, HotkeyConflictDto,
-    SETTINGS_HELP,
+    default_settings_path, load_settings, AppSettings, AudioMixerMode, CodecPreference,
+    HelpEntryDto, HotkeyConflictDto, SETTINGS_HELP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +162,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_live_preview_fps() -> u32 {
+    4
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CaptureStartConfigDto {
     pub display_id: u32,
@@ -179,6 +183,18 @@ pub struct CaptureStartConfigDto {
     pub pause_on_battery: bool,
     #[serde(default = "default_true")]
     pub health_warnings: bool,
+    #[serde(default)]
+    pub codec_preference: CodecPreference,
+    #[serde(default)]
+    pub audio_mode: AudioMixerMode,
+    #[serde(default)]
+    pub audio_apps: Vec<String>,
+    #[serde(default)]
+    pub record_preroll: bool,
+    #[serde(default)]
+    pub live_preview: bool,
+    #[serde(default = "default_live_preview_fps")]
+    pub live_preview_fps: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -287,6 +303,57 @@ pub struct AutoDiscordSkippedPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct LivePreviewFramePayload {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PipelineNoticePayload {
+    pub title: String,
+    pub message: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopmostToastPayload {
+    pub title: String,
+    pub body: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunningProcessDto {
+    pub pid: u32,
+    pub name: String,
+}
+
+impl From<RunningProcessInfo> for RunningProcessDto {
+    fn from(info: RunningProcessInfo) -> Self {
+        Self {
+            pid: info.pid,
+            name: info.name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioProcessesDto {
+    pub supported: bool,
+    pub processes: Vec<RunningProcessDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TonemapCompareDto {
+    pub left_path: String,
+    pub right_path: String,
+    pub is_hdr: bool,
+    pub time_s: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SettingsSnapshotDto {
     pub settings: AppSettings,
     pub conflicts: Vec<HotkeyConflictDto>,
@@ -307,6 +374,7 @@ pub struct AppState {
     pub settings_path: PathBuf,
     pub settings: Mutex<AppSettings>,
     pub hotkeys: Mutex<AppHotkeyManager>,
+    pub latest_toast: Mutex<Option<TopmostToastPayload>>,
 }
 
 impl AppState {
@@ -345,6 +413,7 @@ impl AppState {
             settings_path,
             settings: Mutex::new(settings),
             hotkeys: Mutex::new(AppHotkeyManager::new()),
+            latest_toast: Mutex::new(None),
         })
     }
 
@@ -705,6 +774,8 @@ impl AppState {
 
         let _ = self.enqueue_proxy_if_needed(&record);
         let record_for_auto = record.clone();
+        let title_for_toast = record.title.clone();
+        let hdr_tag = if record.is_hdr { "HDR" } else { "SDR" };
         self.emit_event(
             "clip-saved",
             ClipSavedPayload {
@@ -712,6 +783,11 @@ impl AppState {
             },
         );
         self.emit_event("library-updated", ());
+        self.show_topmost_toast(
+            "Clip saved",
+            format!("{title_for_toast} ({hdr_tag})"),
+            false,
+        );
         self.maybe_enqueue_auto_discord(&record_for_auto, sdr_white_nits);
     }
 
@@ -840,6 +916,13 @@ impl AppState {
                 .map_err(|e| format!("failed to index screenshot: {e}"))?
         };
 
+        let color_tag = if record.is_hdr { "HDR + sRGB" } else { "SDR" };
+        let clip_tag = if clipboard_ok {
+            " · Copied to clipboard"
+        } else {
+            ""
+        };
+        let dims = format!("{}×{} · {color_tag}{clip_tag}", record.width, record.height);
         self.emit_event(
             "screenshot-saved",
             ScreenshotSavedPayload {
@@ -848,6 +931,7 @@ impl AppState {
             },
         );
         self.emit_event("library-updated", ());
+        self.show_topmost_toast("Screenshot saved", dims, false);
         Ok((record, clipboard_ok))
     }
 
@@ -990,6 +1074,81 @@ impl AppState {
         }
     }
 
+    pub fn emit_pipeline_notice(&self, title: &str, message: &str, is_error: bool) {
+        self.emit_event(
+            "pipeline-notice",
+            PipelineNoticePayload {
+                title: title.to_string(),
+                message: message.to_string(),
+                is_error,
+            },
+        );
+        self.show_topmost_toast(title, message, is_error);
+    }
+
+    /// Show a non-focus-stealing, capture-excluded topmost toast when the main
+    /// window is hidden or unfocused (§6.4 / §7.6).
+    pub fn show_topmost_toast(
+        &self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        is_error: bool,
+    ) {
+        let Some(app) = self.app_handle.lock().expect("app_handle lock").clone() else {
+            return;
+        };
+        if let Some(main) = app.get_webview_window("main") {
+            if main.is_visible().unwrap_or(false) && main.is_focused().unwrap_or(false) {
+                return;
+            }
+        }
+
+        let payload = TopmostToastPayload {
+            title: title.into(),
+            body: body.into(),
+            is_error,
+        };
+        {
+            let mut slot = self.latest_toast.lock().expect("latest_toast lock");
+            *slot = Some(payload.clone());
+        }
+
+        let win = match app.get_webview_window("bloop-toast") {
+            Some(existing) => existing,
+            None => match tauri::WebviewWindowBuilder::new(
+                &app,
+                "bloop-toast",
+                tauri::WebviewUrl::App("toast.html".into()),
+            )
+            .title("bloop notification")
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .focused(false)
+            .inner_size(360.0, 88.0)
+            .content_protected(true)
+            .shadow(true)
+            .visible(false)
+            .build()
+            {
+                Ok(w) => w,
+                Err(_) => return,
+            },
+        };
+
+        if let Some(display) = list_displays().into_iter().next() {
+            let scale = win.scale_factor().unwrap_or(1.0);
+            let w_px = (360.0 * scale).round() as i32;
+            let h_px = (88.0 * scale).round() as i32;
+            let x = (display.left + display.width as i32 - w_px - 24).max(display.left);
+            let y = (display.top + display.height as i32 - h_px - 64).max(display.top);
+            let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+        }
+        let _ = app.emit_to("bloop-toast", "toast-show", &payload);
+        let _ = win.show();
+    }
+
     pub fn start_active_profile_capture(self: &Arc<Self>) -> Result<CaptureStatusDto, String> {
         let config = {
             let s = self.settings.lock().expect("settings lock");
@@ -1005,28 +1164,44 @@ impl AppState {
                 free_space_floor_gib: s.storage.free_space_floor_gib,
                 pause_on_battery: s.startup.pause_on_battery,
                 health_warnings: p.health_warnings,
+                codec_preference: p.codec_preference,
+                audio_mode: p.audio_mode,
+                audio_apps: p.audio_apps.clone(),
+                record_preroll: p.record_preroll,
+                live_preview: p.live_preview,
+                live_preview_fps: p.live_preview_fps,
             }
         };
         let root = self.library_root.lock().expect("root lock").clone();
         let queue = Arc::clone(&self.queue);
         let weak_save = Arc::downgrade(self);
         let weak_status = Arc::downgrade(self);
-        let mut capture = self.capture.lock().expect("capture lock");
-        capture.start(
-            config,
-            root,
-            queue,
-            move |saved, sdr_white_nits| {
+        let weak_notice = Arc::downgrade(self);
+        let weak_preview = Arc::downgrade(self);
+        let callbacks = CaptureCallbacks {
+            on_saved: Arc::new(move |saved, sdr_white_nits| {
                 if let Some(st) = weak_save.upgrade() {
                     st.ingest_saved_clip(saved, sdr_white_nits);
                 }
-            },
-            move |status| {
+            }),
+            on_status: Arc::new(move |status| {
                 if let Some(st) = weak_status.upgrade() {
                     st.emit_event("capture-status", status);
                 }
-            },
-        )
+            }),
+            on_notice: Arc::new(move |title, msg, is_error| {
+                if let Some(st) = weak_notice.upgrade() {
+                    st.emit_pipeline_notice(&title, &msg, is_error);
+                }
+            }),
+            on_preview: Arc::new(move |frame| {
+                if let Some(st) = weak_preview.upgrade() {
+                    st.emit_event("live-preview-frame", frame);
+                }
+            }),
+        };
+        let mut capture = self.capture.lock().expect("capture lock");
+        capture.start(config, root, queue, callbacks)
     }
 
     pub fn settings_snapshot(&self, conflicts: Vec<HotkeyConflictDto>) -> SettingsSnapshotDto {

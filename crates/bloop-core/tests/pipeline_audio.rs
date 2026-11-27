@@ -310,6 +310,7 @@ fn pipeline_muxes_multiple_stems_rotates_and_saves_playable_mkv() {
             bitrate_bps: 8_000_000,
             cap_fps: None,
             segment_ns: 2 * SEC, // Forces a mid-run segment rotation at t=2s.
+            record_preroll: false,
         },
         parts,
     )
@@ -457,6 +458,7 @@ fn device_loss_pads_silence_and_restores_without_stopping_capture() {
             bitrate_bps: 8_000_000,
             cap_fps: None,
             segment_ns: 10 * SEC,
+            record_preroll: false,
         },
         parts,
     )

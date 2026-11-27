@@ -387,31 +387,54 @@ pub trait VideoEncoder {
     }
 }
 
+/// User preference order when choosing a hardware video encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncoderPreference {
+    /// Automatic preference: HEVC HDR -> AV1 -> H.264 fallback.
+    #[default]
+    Auto,
+    /// Prefer HEVC hardware encoders first.
+    Hevc,
+    /// Prefer AV1 hardware encoder first (when available).
+    Av1,
+    /// Prefer H.264 encoders on SDR displays (HDR always stays 10-bit).
+    H264,
+}
+
 /// The first encoder that can really produce `color`, in preference order.
 ///
 /// `None` means this machine cannot record this colour space: the caller must
 /// report that instead of falling back to 8-bit.
 pub fn probe_encoder(color: &ColorInfo) -> Option<EncoderKind> {
+    probe_encoder_with_preference(color, EncoderPreference::Auto)
+}
+
+/// Probe hardware/fallback encoders matching `color` while respecting `pref`.
+///
+/// HDR displays never accept 8-bit or software encoders regardless of `pref`.
+pub fn probe_encoder_with_preference(
+    color: &ColorInfo,
+    pref: EncoderPreference,
+) -> Option<EncoderKind> {
     // `ffmpeg::init()` is idempotent and makes the codec table available.
     ffmpeg::init().ok()?;
 
-    candidates(color)
-        .iter()
-        .copied()
+    candidates_for(color, pref)
+        .into_iter()
         .find(|kind| can_open(*kind, color))
 }
 
-/// The candidate list for a colour space, cheapest-to-lose first.
-fn candidates(color: &ColorInfo) -> &'static [EncoderKind] {
+/// The candidate list for a colour space and preference order.
+fn candidates_for(color: &ColorInfo, pref: EncoderPreference) -> Vec<EncoderKind> {
     // HDR never includes an 8-bit or software encoder.
-    const HDR: &[EncoderKind] = &[
+    const HDR_AUTO: &[EncoderKind] = &[
         EncoderKind::HevcNvenc,
         EncoderKind::HevcAmf,
         EncoderKind::HevcQsv,
         EncoderKind::Av1Nvenc,
     ];
     // SDR prefers the same hardware encoders, then adds 8-bit and software ones.
-    const SDR: &[EncoderKind] = &[
+    const SDR_AUTO: &[EncoderKind] = &[
         EncoderKind::HevcNvenc,
         EncoderKind::HevcAmf,
         EncoderKind::HevcQsv,
@@ -421,11 +444,36 @@ fn candidates(color: &ColorInfo) -> &'static [EncoderKind] {
         EncoderKind::H264X264Sdr,
     ];
 
-    if color.is_hdr() {
-        HDR
-    } else {
-        SDR
+    let base = if color.is_hdr() { HDR_AUTO } else { SDR_AUTO };
+    let prioritized: &[EncoderKind] = match (color.is_hdr(), pref) {
+        (_, EncoderPreference::Auto) => return base.to_vec(),
+        (_, EncoderPreference::Hevc) => &[
+            EncoderKind::HevcNvenc,
+            EncoderKind::HevcAmf,
+            EncoderKind::HevcQsv,
+        ],
+        (_, EncoderPreference::Av1) => &[EncoderKind::Av1Nvenc],
+        // HDR refuses 8-bit H.264 even if preferred by the profile.
+        (true, EncoderPreference::H264) => return base.to_vec(),
+        (false, EncoderPreference::H264) => &[
+            EncoderKind::H264Nvenc,
+            EncoderKind::H264Amf,
+            EncoderKind::H264X264Sdr,
+        ],
+    };
+
+    let mut ordered = Vec::with_capacity(base.len());
+    for kind in prioritized {
+        if base.contains(kind) && !ordered.contains(kind) {
+            ordered.push(*kind);
+        }
     }
+    for kind in base {
+        if !ordered.contains(kind) {
+            ordered.push(*kind);
+        }
+    }
+    ordered
 }
 
 /// Open `kind` exactly as the session would, then throw it away.
@@ -528,5 +576,25 @@ mod tests {
     fn the_gpu_formats_map_to_their_ffmpeg_formats() {
         assert_eq!(GpuFormat::Nv12.av_pixel_format(), Pixel::NV12);
         assert_eq!(GpuFormat::P010.av_pixel_format(), Pixel::P010LE);
+    }
+
+    #[test]
+    fn encoder_preference_reorders_candidates_and_never_allows_8bit_for_hdr() {
+        let hdr = ColorInfo::hdr_pq_2020(1000.0);
+        let sdr = ColorInfo::sdr_709();
+
+        let av1_hdr = candidates_for(&hdr, EncoderPreference::Av1);
+        assert_eq!(av1_hdr[0], EncoderKind::Av1Nvenc);
+        assert!(av1_hdr.iter().all(|k| k.supports_hdr()));
+
+        let h264_hdr = candidates_for(&hdr, EncoderPreference::H264);
+        assert!(
+            h264_hdr.iter().all(|k| k.supports_hdr()),
+            "HDR must never pick 8-bit or software H.264: {h264_hdr:?}"
+        );
+
+        let h264_sdr = candidates_for(&sdr, EncoderPreference::H264);
+        assert_eq!(h264_sdr[0], EncoderKind::H264Nvenc);
+        assert_eq!(h264_sdr[1], EncoderKind::H264Amf);
     }
 }

@@ -116,6 +116,11 @@
         </div>
       </header>
 
+      <div id="state-banner" class="state-banner hidden" role="status" aria-live="polite">
+        <span id="state-banner-text"></span>
+        <button id="btn-banner-dismiss" type="button" class="btn btn-ghost btn-xs">Dismiss</button>
+      </div>
+
       <main class="workspace">
         <section class="library-pane" aria-label="Clip library">
           <div id="library-grid" class="library-grid"></div>
@@ -474,7 +479,17 @@
 
             <!-- Tonemap Controls -->
             <div id="tonemap-section" class="sub-section hidden">
-              <div class="sub-heading">HDR → SDR Tonemap</div>
+              <div class="export-heading-row">
+                <div class="sub-heading">HDR → SDR Tonemap</div>
+                <button
+                  id="btn-compare-tonemap"
+                  type="button"
+                  class="btn btn-secondary btn-xs"
+                  data-tooltip="Compare two HDR→SDR tonemap curves side by side at the current video frame."
+                >
+                  Compare Curves
+                </button>
+              </div>
               <div class="field-grid-2">
                 <div class="field-col">
                   <label for="tonemap-curve">Curve</label>
@@ -644,6 +659,42 @@
         <div id="queue-list" class="queue-list"></div>
       </aside>
 
+      <!-- Live Preview & Peek Strip (off by default) -->
+      <section id="live-preview-panel" class="live-preview-panel hidden" aria-label="Live capture preview">
+        <div class="live-preview-stage">
+          <img id="live-preview-img" class="live-preview-img hidden" alt="Live capture thumbnail" />
+          <span id="live-preview-placeholder" class="caption-note">Waiting for captured frame…</span>
+        </div>
+        <div class="live-preview-meta">
+          <div class="live-preview-row">
+            <span id="live-preview-color" class="color-pill">Idle</span>
+            <span id="live-preview-encoder" class="caption-note">Encoder: —</span>
+          </div>
+          <div id="live-preview-counters" class="counters-text">Ready</div>
+          <p class="setting-caption">480×270 GPU thumbnail (~4 fps). Window is excluded from WGC capture.</p>
+        </div>
+        <div class="live-preview-actions">
+          <button
+            id="btn-peek-buffer"
+            type="button"
+            class="btn btn-secondary btn-xs"
+            disabled
+            data-tooltip="Play the last replay_length seconds directly from the ring buffer without saving."
+          >
+            Peek Buffer
+          </button>
+          <button
+            id="btn-close-live-preview"
+            type="button"
+            class="btn-icon"
+            aria-label="Hide live preview"
+            data-tooltip="Hide live preview and stop GPU thumbnail readback."
+          >
+            ✕
+          </button>
+        </div>
+      </section>
+
       <!-- Bottom Transport Bar -->
       <footer class="transport-bar" aria-label="Capture transport and status">
         <div class="transport-left">
@@ -741,6 +792,14 @@
           >
             Region (F16)
           </button>
+          <button
+            id="btn-live-preview"
+            class="btn btn-secondary"
+            aria-pressed="false"
+            data-tooltip="Toggle live 480×270 GPU preview thumbnail and buffer peek (off by default)."
+          >
+            Preview
+          </button>
         </div>
       </footer>
 
@@ -826,16 +885,43 @@
                   </div>
                 </div>
 
-                <div class="field-grid-2">
+                <div class="field-col">
+                  <label for="prof-audio-mode">Audio Mixer Mode</label>
+                  <select
+                    id="prof-audio-mode"
+                    data-tooltip="Simple captures System + Mic. Advanced captures chosen Windows 11 apps + Mic (mutually exclusive with system loopback)."
+                  >
+                    <option value="simple">Simple (System + Mic)</option>
+                    <option value="advanced">Advanced (Per-App + Mic · Win 11)</option>
+                  </select>
+                </div>
+
+                <div id="prof-audio-simple-wrap">
                   <label class="checkbox-row" data-tooltip="Capture desktop render loopback audio stem.">
                     <input type="checkbox" id="prof-audio-system" checked />
                     <span>Capture System Audio</span>
                   </label>
-                  <label class="checkbox-row" data-tooltip="Capture default microphone stem.">
-                    <input type="checkbox" id="prof-audio-mic" />
-                    <span>Capture Microphone</span>
-                  </label>
                 </div>
+
+                <div id="prof-audio-advanced-wrap" class="sub-box hidden">
+                  <div class="field-row">
+                    <span class="sub-heading">Target Applications</span>
+                    <button id="btn-prof-refresh-apps" type="button" class="btn btn-secondary btn-xs">Refresh</button>
+                  </div>
+                  <div class="path-picker-row">
+                    <select id="prof-audio-app-select" data-tooltip="Choose a running application process to capture as its own audio stem."></select>
+                    <button id="btn-prof-add-app" type="button" class="btn btn-secondary btn-xs">Add App</button>
+                  </div>
+                  <div id="prof-audio-apps-list" class="app-chips"></div>
+                  <p id="prof-audio-win11-note" class="setting-caption">
+                    Per-app stems replace system loopback so Discord voice chat is never recorded twice.
+                  </p>
+                </div>
+
+                <label class="checkbox-row" data-tooltip="Capture default microphone stem.">
+                  <input type="checkbox" id="prof-audio-mic" />
+                  <span>Capture Microphone</span>
+                </label>
 
                 <div class="field-grid-2">
                   <div class="field-col">
@@ -845,6 +931,22 @@
                   <div class="field-col">
                     <label for="prof-mic-gain">Default Mic Gain (%)</label>
                     <input id="prof-mic-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default Mic stem gain applied by Auto-Discord exports." />
+                  </div>
+                </div>
+
+                <label class="checkbox-row" data-tooltip="Include the preceding replay buffer when starting a continuous recording.">
+                  <input type="checkbox" id="prof-record-preroll" />
+                  <span>Include replay buffer pre-roll on manual Record</span>
+                </label>
+
+                <div class="field-grid-2">
+                  <label class="checkbox-row" data-tooltip="Show the 480×270 GPU live preview strip automatically when buffering starts.">
+                    <input type="checkbox" id="prof-live-preview" />
+                    <span>Enable Live Preview by default</span>
+                  </label>
+                  <div class="field-col">
+                    <label for="prof-live-preview-fps">Live Preview Rate (fps)</label>
+                    <input id="prof-live-preview-fps" type="number" min="1" max="10" step="1" value="4" data-tooltip="Thumbnail update frequency while Live Preview is enabled (1–10 fps)." />
                   </div>
                 </div>
 
@@ -979,6 +1081,19 @@
                   </div>
                   <label class="checkbox-row"><input type="checkbox" id="set-dontask-custom" /><span>Don't ask destination for Custom</span></label>
                 </div>
+
+                <div class="sub-heading">HDR Calibration</div>
+                <div class="field-row">
+                  <span class="setting-caption">Generate a 1s 10-bit PQ SMPTE HDR test pattern clip in your library for side-by-side tonemap comparison.</span>
+                  <button
+                    id="btn-gen-test-pattern"
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    data-tooltip="Creates hdr-test-pattern.mkv in your library folder."
+                  >
+                    Generate HDR Test Pattern
+                  </button>
+                </div>
               </section>
 
               <!-- Hotkeys -->
@@ -1050,6 +1165,77 @@
           <div class="settings-footer">
             <button id="btn-settings-cancel" type="button" class="btn btn-secondary">Cancel</button>
             <button id="btn-settings-save" type="button" class="btn btn-primary">Save Settings</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Read-Only Buffer Peek Modal -->
+      <div id="peek-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Buffer Peek">
+        <div class="peek-dialog">
+          <div class="settings-header">
+            <div>
+              <h2>Buffer Peek (Read-Only)</h2>
+              <p class="setting-caption">Plays already-sealed ring segments without saving or mutating the buffer.</p>
+            </div>
+            <button id="btn-peek-close" type="button" class="btn-icon" aria-label="Close peek">✕</button>
+          </div>
+          <div class="peek-body">
+            <video id="peek-video" class="peek-video" controls autoplay playsinline></video>
+          </div>
+        </div>
+      </div>
+
+      <!-- Side-by-Side Tonemap Comparison Modal -->
+      <div id="compare-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Tonemap Comparison">
+        <div class="compare-dialog">
+          <div class="settings-header">
+            <div>
+              <h2>Tonemap Comparison <span id="compare-time-label" class="tab-count">0.0s</span></h2>
+              <p class="setting-caption">Compare two HDR → SDR curves side by side on the exact same frame before exporting.</p>
+            </div>
+            <button id="btn-compare-close" type="button" class="btn-icon" aria-label="Close comparison">✕</button>
+          </div>
+          <div class="compare-grid">
+            <div class="compare-col">
+              <div class="field-grid-2">
+                <div class="field-col">
+                  <label for="compare-left-curve">Left Curve</label>
+                  <select id="compare-left-curve">
+                    <option value="clip">Clip (reference)</option>
+                    <option value="hable">Hable (filmic)</option>
+                    <option value="mobius">Mobius</option>
+                    <option value="reinhard">Reinhard</option>
+                  </select>
+                </div>
+                <div class="field-col">
+                  <label for="compare-left-white">SDR White (nits)</label>
+                  <input id="compare-left-white" type="number" min="80" max="500" value="203" />
+                </div>
+              </div>
+              <img id="compare-left-img" class="compare-img" alt="Left tonemap preview" />
+            </div>
+            <div class="compare-col">
+              <div class="field-grid-2">
+                <div class="field-col">
+                  <label for="compare-right-curve">Right Curve</label>
+                  <select id="compare-right-curve">
+                    <option value="hable" selected>Hable (filmic)</option>
+                    <option value="mobius">Mobius</option>
+                    <option value="reinhard">Reinhard</option>
+                    <option value="clip">Clip</option>
+                  </select>
+                </div>
+                <div class="field-col">
+                  <label for="compare-right-white">SDR White (nits)</label>
+                  <input id="compare-right-white" type="number" min="80" max="500" value="203" />
+                </div>
+              </div>
+              <img id="compare-right-img" class="compare-img" alt="Right tonemap preview" />
+            </div>
+          </div>
+          <div class="settings-footer">
+            <button id="btn-compare-render" type="button" class="btn btn-secondary">Re-render</button>
+            <button id="btn-compare-apply" type="button" class="btn btn-primary">Apply Right to Export</button>
           </div>
         </div>
       </div>

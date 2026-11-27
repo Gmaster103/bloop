@@ -51,14 +51,15 @@ body {
 }
 
 .app-shell {
-  display: grid;
-  grid-template-rows: 54px 1fr auto;
+  display: flex;
+  flex-direction: column;
   height: 100vh;
   position: relative;
 }
 
 /* Header */
 .topbar {
+  flex: 0 0 54px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -289,6 +290,7 @@ input:focus-visible,
 
 /* Workspace Split */
 .workspace {
+  flex: 1;
   display: flex;
   min-height: 0;
   overflow: hidden;
@@ -1364,4 +1366,167 @@ input[type="text"] {
   line-height: 1.35;
   pointer-events: none;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
+}
+
+/* State Banner */
+.state-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 16px;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-bottom: 1px solid var(--hdr-border);
+  font-size: 12px;
+}
+
+.state-banner.is-error {
+  background: var(--err-bg);
+  color: var(--err-fg);
+  border-bottom-color: rgba(239, 68, 68, 0.45);
+}
+
+/* Live Preview Strip */
+.live-preview-panel {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 16px;
+  background: var(--bg-1);
+  border-top: 1px solid var(--border);
+}
+
+.live-preview-stage {
+  width: 224px;
+  height: 126px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.live-preview-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.live-preview-meta {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.live-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.live-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Advanced Per-App Audio Box */
+.sub-box {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.app-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.app-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  border: 1px solid var(--border-strong);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.app-chip button {
+  background: transparent;
+  border: none;
+  color: var(--text-2);
+  cursor: pointer;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.app-chip button:hover {
+  color: var(--err-fg);
+}
+
+/* Peek & Tonemap Compare Modals */
+.peek-dialog,
+.compare-dialog {
+  width: min(920px, 94vw);
+  max-height: 90vh;
+  background: var(--bg-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.peek-body {
+  padding: 14px;
+  background: #000;
+  display: flex;
+  justify-content: center;
+}
+
+.peek-video {
+  width: 100%;
+  max-height: 70vh;
+  border-radius: var(--radius-sm);
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.compare-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.compare-img {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: #000;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
 }

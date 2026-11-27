@@ -12,8 +12,8 @@ use bloop_core::encode::{EncodeError, EncoderConfig, Frame, FrameHandle, GpuForm
 use bloop_core::health::{Health, SAMPLE_LEN};
 use bloop_core::mux::{MuxConfig, MuxError};
 use bloop_core::pipeline::{
-    FrameSource, FrameSourceError, Pipeline, PipelineConfig, PipelineError, PipelineParts, Saver,
-    SegmentFile, State, TickOutcome,
+    FrameSource, FrameSourceError, Pipeline, PipelineConfig, PipelineError, PipelineNotice,
+    PipelineParts, Saver, SegmentFile, State, TickOutcome,
 };
 use bloop_core::save::{SaveRequest, SavedClip};
 
@@ -257,6 +257,7 @@ fn config(dir: PathBuf, replay_ns: i64) -> PipelineConfig {
         bitrate_bps: 20_000_000,
         cap_fps: None,
         segment_ns: SEC,
+        record_preroll: false,
     }
 }
 
@@ -786,4 +787,187 @@ fn vfr_slow_frames_still_trigger_timed_keyframes() {
         all_keys.iter().any(|pts| *pts > 0 && *pts <= 1_300 * MS),
         "expected a keyframe near 1 s across ring segments, got {all_keys:?}"
     );
+}
+
+struct PatternEncoder {
+    inner: FakeEncoder,
+    session: u32,
+    submits: u32,
+}
+
+impl VideoEncoder for PatternEncoder {
+    fn submit(&mut self, frame: &Frame) -> Result<(), EncodeError> {
+        self.submits += 1;
+        if self.session == 1 && self.submits >= 3 {
+            return Err(EncodeError::SurfacesExhausted);
+        }
+        if self.session == 2 && self.submits >= 2 {
+            return Err(EncodeError::SurfacesExhausted);
+        }
+        if self.session >= 3 {
+            return Err(EncodeError::SurfacesExhausted);
+        }
+        self.inner.submit(frame)
+    }
+
+    fn drain_into(
+        &mut self,
+        sink: &mut dyn FnMut(&ffmpeg_next::Packet) -> Result<(), MuxError>,
+    ) -> Result<(), EncodeError> {
+        self.inner.drain_into(sink)
+    }
+
+    fn stream_params(&self) -> &ffmpeg_next::codec::Parameters {
+        self.inner.stream_params()
+    }
+}
+
+#[test]
+fn mid_buffer_encoder_failure_restarts_and_fails_only_after_exhausting_retries() {
+    let sdr = ColorInfo::sdr_709();
+    let dir = temp_dir("encoder-recovery");
+    let frames: Vec<(ColorInfo, i64)> = (0..10).map(|step| (sdr, step * 500 * MS)).collect();
+
+    let counter = Rc::new(Cell::new(0_u32));
+    let mut parts = fake_parts(FakeSource::new(frames));
+    parts.encoder_factory = Box::new({
+        let counter = Rc::clone(&counter);
+        move |_cfg: &EncoderConfig| {
+            let n = counter.get() + 1;
+            counter.set(n);
+            Ok(Box::new(PatternEncoder {
+                inner: FakeEncoder::default(),
+                session: n,
+                submits: 0,
+            }) as Box<dyn VideoEncoder>)
+        }
+    });
+
+    let mut pipeline = Pipeline::start(config(dir, 10 * SEC), parts).expect("starts");
+    // Session 1: frames 0, 1 deliver; frame 2 fails and restarts cleanly into session 2 -> Recovered!
+    assert_eq!(pipeline.tick().unwrap(), TickOutcome::Delivered);
+    assert_eq!(pipeline.tick().unwrap(), TickOutcome::Delivered);
+    assert_eq!(pipeline.tick().unwrap(), TickOutcome::Recovered);
+
+    let notices = pipeline.take_notices();
+    assert!(
+        notices
+            .iter()
+            .any(|n| matches!(n, PipelineNotice::EncoderRestarted(_))),
+        "expected EncoderRestarted notice, got {notices:?}"
+    );
+    assert!(!pipeline.ring().segments().is_empty(), "prior segment preserved");
+    assert!(matches!(pipeline.state(), State::Buffering));
+
+    // Session 2 fails on frame 3; retries 1 and 2 drop while retrying, retry 3 fails hard.
+    assert_eq!(pipeline.tick().unwrap(), TickOutcome::Dropped);
+    assert_eq!(pipeline.tick().unwrap(), TickOutcome::Dropped);
+    let err = pipeline.tick().expect_err("persistent failures must fail on attempt 3");
+    assert!(matches!(err, PipelineError::Encoder(_)));
+    assert!(matches!(pipeline.state(), State::Failed(_)));
+}
+
+#[test]
+fn recording_preroll_retains_preceding_buffer_only_when_enabled() {
+    let sdr = ColorInfo::sdr_709();
+    let dir_off = temp_dir("preroll-off");
+    let dir_on = temp_dir("preroll-on");
+    let frames: Vec<(ColorInfo, i64)> = (0..=8).map(|step| (sdr, step * SEC)).collect();
+
+    let captured_off = Rc::new(RefCell::new(None));
+    let mut parts_off = fake_parts_with_saver(
+        FakeSource::new(frames.clone()),
+        Box::new({
+            let slot = Rc::clone(&captured_off);
+            move |_ring, _newest, req| {
+                *slot.borrow_mut() = Some(req.replay_ns);
+                Ok(fake_saved_clip(req))
+            }
+        }),
+    );
+    parts_off.segment_factory = Box::new(|path, _| Ok(Box::new(FakeSegment::with_file(path))));
+    let mut cfg_off = config(dir_off, 10 * SEC);
+    cfg_off.record_preroll = false;
+    let mut p_off = Pipeline::start(cfg_off, parts_off).unwrap();
+    for _ in 0..5 {
+        p_off.tick().unwrap();
+    }
+    p_off.set_recording(true).unwrap();
+    for _ in 5..=8 {
+        p_off.tick().unwrap();
+    }
+    p_off.finish_recording().unwrap();
+    let dur_off = captured_off.borrow().unwrap();
+    assert_eq!(dur_off, 4 * SEC, "without preroll recording starts at newest_ns");
+
+    let captured_on = Rc::new(RefCell::new(None));
+    let mut parts_on = fake_parts_with_saver(
+        FakeSource::new(frames),
+        Box::new({
+            let slot = Rc::clone(&captured_on);
+            move |_ring, _newest, req| {
+                *slot.borrow_mut() = Some(req.replay_ns);
+                Ok(fake_saved_clip(req))
+            }
+        }),
+    );
+    parts_on.segment_factory = Box::new(|path, _| Ok(Box::new(FakeSegment::with_file(path))));
+    let mut cfg_on = config(dir_on, 10 * SEC);
+    cfg_on.record_preroll = true;
+    let mut p_on = Pipeline::start(cfg_on, parts_on).unwrap();
+    for _ in 0..5 {
+        p_on.tick().unwrap();
+    }
+    p_on.set_recording(true).unwrap();
+    for _ in 5..=8 {
+        p_on.tick().unwrap();
+    }
+    p_on.finish_recording().unwrap();
+    let dur_on = captured_on.borrow().unwrap();
+    assert_eq!(dur_on, 8 * SEC, "with preroll recording includes preceding buffer");
+}
+
+#[test]
+fn snapshot_buffer_readonly_does_not_seal_or_mutate_ring() {
+    let sdr = ColorInfo::sdr_709();
+    let dir = temp_dir("peek-readonly");
+    let frames: Vec<(ColorInfo, i64)> = (0..5).map(|step| (sdr, step * SEC)).collect();
+    let mut parts = fake_parts(FakeSource::new(frames));
+    parts.segment_factory = Box::new(|path, _| Ok(Box::new(FakeSegment::with_file(path))));
+
+    let mut pipeline = Pipeline::start(config(dir.clone(), 10 * SEC), parts).unwrap();
+    // Feed 3 frames (0s, 1s, 2s) -> segments 0..1s and 1..2s are sealed in the ring.
+    for _ in 0..3 {
+        pipeline.tick().unwrap();
+    }
+    let count_before = pipeline.ring().segments().len();
+    assert!(count_before >= 1);
+
+    let snap = pipeline
+        .snapshot_buffer_readonly(dir.join(".cache"), "peek".to_string())
+        .expect("readonly peek snapshot");
+    assert_eq!(
+        pipeline.ring().segments().len(),
+        count_before,
+        "readonly peek must not seal or add segments"
+    );
+    assert_eq!(snap.ring.segments().len(), count_before);
+}
+
+#[test]
+fn pipeline_start_cleans_up_stale_segments_but_keeps_other_files() {
+    let dir = temp_dir("stale-cleanup");
+    let stale = dir.join("seg-000099.mkv");
+    let keep = dir.join("notes.txt");
+    std::fs::write(&stale, b"stale").unwrap();
+    std::fs::write(&keep, b"keep").unwrap();
+
+    let _pipeline = Pipeline::start(
+        config(dir.clone(), 10 * SEC),
+        fake_parts(FakeSource::new(vec![(ColorInfo::sdr_709(), 0)])),
+    )
+    .expect("pipeline starts");
+
+    assert!(!stale.exists(), "orphaned seg-*.mkv must be removed on startup");
+    assert!(keep.exists(), "unrelated files in buffer_dir must not be deleted");
 }

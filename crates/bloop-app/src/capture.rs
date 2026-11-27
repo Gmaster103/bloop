@@ -6,34 +6,50 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bloop_core::audio::AudioSource;
+use bloop_core::color::ColorInfo;
 use bloop_core::encode::{
-    probe_encoder, D3d11Encoder, EncodeError, GpuFormat, SurfacePool, VideoEncoder,
+    probe_encoder_with_preference, D3d11Encoder, EncodeError, EncoderPreference, GpuFormat,
+    SurfacePool, VideoEncoder,
 };
 use bloop_core::health::Health;
 use bloop_core::mux::SegmentWriter;
 use bloop_core::pipeline::{
-    FrameSource, Pipeline, PipelineConfig, PipelineParts, SaveSnapshot, SegmentFile, State,
-    TickOutcome, DEFAULT_SEGMENT_NS,
+    AudioEvent, FrameSource, Pipeline, PipelineConfig, PipelineNotice, PipelineParts, SaveSnapshot,
+    SegmentFile, State, TickOutcome, DEFAULT_SEGMENT_NS,
 };
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
 use bloop_core::screenshot::CapturedStill;
 use bloop_export::ExportQueue;
 use bloop_platform::{
-    free_disk_bytes, list_displays, power_source, CaptureSource, D3d11SurfacePool, PowerSource,
-    WasapiAudioSource,
+    free_disk_bytes, list_displays, list_running_processes, power_source,
+    supports_process_loopback, CaptureSource, D3d11SurfacePool, PowerSource, WasapiAudioSource,
 };
 
-use crate::state::{unix_now_s, CaptureStartConfigDto, CaptureStatusDto};
+use crate::settings::{AudioMixerMode, CodecPreference};
+use crate::state::{
+    unix_now_s, CaptureStartConfigDto, CaptureStatusDto, LivePreviewFramePayload,
+};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 
-type OnSavedCallback = Arc<dyn Fn(&SavedClip, f32) + Send + Sync>;
-type OnStatusCallback = Arc<dyn Fn(CaptureStatusDto) + Send + Sync>;
+pub type OnSavedCallback = Arc<dyn Fn(&SavedClip, f32) + Send + Sync>;
+pub type OnStatusCallback = Arc<dyn Fn(CaptureStatusDto) + Send + Sync>;
+pub type OnNoticeCallback = Arc<dyn Fn(String, String, bool) + Send + Sync>;
+pub type OnPreviewCallback = Arc<dyn Fn(LivePreviewFramePayload) + Send + Sync>;
+
+pub struct CaptureCallbacks {
+    pub on_saved: OnSavedCallback,
+    pub on_status: OnStatusCallback,
+    pub on_notice: OnNoticeCallback,
+    pub on_preview: OnPreviewCallback,
+}
 
 enum CaptureCmd {
     SaveClip,
     ToggleRecording,
     CaptureStill(mpsc::Sender<Result<CapturedStill, String>>),
+    SetLivePreview(bool),
+    PeekBuffer(mpsc::Sender<Result<SaveSnapshot, String>>),
     Stop,
 }
 
@@ -60,18 +76,13 @@ impl CaptureController {
         self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
 
-    pub fn start<F, S>(
+    pub fn start(
         &mut self,
         config: CaptureStartConfigDto,
         library_root: PathBuf,
         queue: Arc<ExportQueue>,
-        on_saved: F,
-        on_status: S,
-    ) -> Result<CaptureStatusDto, String>
-    where
-        F: Fn(&SavedClip, f32) + Send + Sync + 'static,
-        S: Fn(CaptureStatusDto) + Send + Sync + 'static,
-    {
+        callbacks: CaptureCallbacks,
+    ) -> Result<CaptureStatusDto, String> {
         self.stop();
 
         if !(10..=600).contains(&config.replay_s) {
@@ -82,8 +93,6 @@ impl CaptureController {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<CaptureStatusDto, String>>();
 
         let status_arc = Arc::clone(&self.status);
-        let on_saved = Arc::new(on_saved);
-        let on_status = Arc::new(on_status);
 
         let handle = thread::Builder::new()
             .name("bloop-capture-loop".to_string())
@@ -95,8 +104,7 @@ impl CaptureController {
                     cmd_rx,
                     ready_tx,
                     status_arc,
-                    on_saved,
-                    on_status,
+                    callbacks,
                 );
             })
             .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
@@ -165,9 +173,37 @@ impl CaptureController {
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| "capture still timed out".to_string())?
     }
+
+    pub fn set_live_preview(&self, enabled: bool) -> Result<(), String> {
+        let Some(tx) = &self.cmd_tx else {
+            return Err("capture buffer is not running".to_string());
+        };
+        tx.send(CaptureCmd::SetLivePreview(enabled))
+            .map_err(|_| "capture worker stopped".to_string())
+    }
+
+    pub fn peek_snapshot(&self) -> Result<SaveSnapshot, String> {
+        let Some(tx) = &self.cmd_tx else {
+            return Err("capture buffer is not running".to_string());
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(CaptureCmd::PeekBuffer(reply_tx))
+            .map_err(|_| "capture worker stopped".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "buffer peek timed out".to_string())?
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn to_encoder_preference(pref: CodecPreference) -> EncoderPreference {
+    match pref {
+        CodecPreference::Auto => EncoderPreference::Auto,
+        CodecPreference::Hevc => EncoderPreference::Hevc,
+        CodecPreference::Av1 => EncoderPreference::Av1,
+        CodecPreference::H264 => EncoderPreference::H264,
+    }
+}
+
 fn run_capture_thread(
     config: CaptureStartConfigDto,
     library_root: PathBuf,
@@ -175,8 +211,7 @@ fn run_capture_thread(
     cmd_rx: mpsc::Receiver<CaptureCmd>,
     ready_tx: mpsc::Sender<Result<CaptureStatusDto, String>>,
     status_arc: Arc<Mutex<CaptureStatusDto>>,
-    on_saved: OnSavedCallback,
-    on_status: OnStatusCallback,
+    callbacks: CaptureCallbacks,
 ) {
     let source = match CaptureSource::start(config.display_id, config.cap_fps) {
         Ok(src) => src,
@@ -187,7 +222,8 @@ fn run_capture_thread(
         }
     };
     let color = source.display_color();
-    let kind = match probe_encoder(&color) {
+    let enc_pref = to_encoder_preference(config.codec_preference);
+    let kind = match probe_encoder_with_preference(&color, enc_pref) {
         Some(k) if k.is_nvenc() => k,
         Some(k) => {
             let _ = ready_tx.send(Err(format!(
@@ -211,15 +247,77 @@ fn run_capture_thread(
         .unwrap_or(203.0);
 
     let mut audio_sources: Vec<Box<dyn AudioSource>> = Vec::new();
-    if config.audio_system {
-        match WasapiAudioSource::open_system() {
-            Ok(sys) => audio_sources.push(Box::new(sys)),
-            Err(err) => {
-                let _ = ready_tx.send(Err(format!("system loopback audio failed: {err}")));
-                return;
+    let mut deferred_notices: Vec<(String, String, bool)> = Vec::new();
+
+    match config.audio_mode {
+        AudioMixerMode::Simple => {
+            if config.audio_system {
+                match WasapiAudioSource::open_system() {
+                    Ok(sys) => audio_sources.push(Box::new(sys)),
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("system loopback audio failed: {err}")));
+                        return;
+                    }
+                }
+            }
+        }
+        AudioMixerMode::Advanced => {
+            if !supports_process_loopback() {
+                deferred_notices.push((
+                    "Per-app audio unavailable".to_string(),
+                    "Windows 11 (build 20348+) is required for per-app audio; falling back to System loopback."
+                        .to_string(),
+                    false,
+                ));
+                if config.audio_system {
+                    if let Ok(sys) = WasapiAudioSource::open_system() {
+                        audio_sources.push(Box::new(sys));
+                    }
+                }
+            } else if config.audio_apps.is_empty() {
+                deferred_notices.push((
+                    "Per-app audio".to_string(),
+                    "Advanced per-app mode enabled with no apps configured; capturing mic only (if enabled)."
+                        .to_string(),
+                    false,
+                ));
+            } else {
+                let running = list_running_processes();
+                let mut opened_pids = Vec::new();
+                let mut missing = Vec::new();
+                for want in &config.audio_apps {
+                    let want_lc = want.to_ascii_lowercase();
+                    let found = running
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(want) && !opened_pids.contains(&p.pid))
+                        .or_else(|| {
+                            running.iter().find(|p| {
+                                p.name.to_ascii_lowercase().contains(&want_lc)
+                                    && !opened_pids.contains(&p.pid)
+                            })
+                        });
+                    match found {
+                        Some(proc) => match WasapiAudioSource::open_app(proc.pid, Some(proc.name.clone())) {
+                            Ok(src) => {
+                                opened_pids.push(proc.pid);
+                                audio_sources.push(Box::new(src));
+                            }
+                            Err(_) => missing.push(format!("{} (open failed)", proc.name)),
+                        },
+                        None => missing.push(format!("{want} (not running)")),
+                    }
+                }
+                if !missing.is_empty() {
+                    deferred_notices.push((
+                        "Per-app audio stems".to_string(),
+                        format!("Skipped unavailable apps: {}", missing.join(", ")),
+                        false,
+                    ));
+                }
             }
         }
     }
+
     if config.audio_mic {
         match WasapiAudioSource::open_mic() {
             Ok(mic) => audio_sources.push(Box::new(mic)),
@@ -237,7 +335,8 @@ fn run_capture_thread(
         encoder_factory: Box::new({
             let device = device.clone();
             move |cfg| {
-                let kind = probe_encoder(&cfg.color).ok_or(EncodeError::NoEncoder)?;
+                let kind = probe_encoder_with_preference(&cfg.color, enc_pref)
+                    .ok_or(EncodeError::NoEncoder)?;
                 if !kind.is_nvenc() {
                     return Err(EncodeError::UnsupportedEncoder(kind));
                 }
@@ -278,6 +377,7 @@ fn run_capture_thread(
             bitrate_bps,
             cap_fps: config.cap_fps,
             segment_ns: DEFAULT_SEGMENT_NS,
+            record_preroll: config.record_preroll,
         },
         parts,
     ) {
@@ -288,14 +388,7 @@ fn run_capture_thread(
         }
     };
 
-    let color_label = if color.is_hdr() {
-        match color.peak_nits {
-            Some(nits) => format!("HDR · PQ · BT.2020 · {nits:.0} nits"),
-            None => "HDR · PQ · BT.2020".to_string(),
-        }
-    } else {
-        "SDR · sRGB · BT.709".to_string()
-    };
+    let color_label = format_color_label(&color);
 
     let initial_status = CaptureStatusDto {
         state: "buffering".to_string(),
@@ -322,10 +415,13 @@ fn run_capture_thread(
     }
     queue.set_buffer_active(true);
     let _ = ready_tx.send(Ok(initial_status.clone()));
-    on_status(initial_status);
+    (callbacks.on_status)(initial_status);
+    for (title, msg, is_error) in deferred_notices {
+        (callbacks.on_notice)(title, msg, is_error);
+    }
 
     let (save_tx, save_rx) = mpsc::channel::<SaveSnapshot>();
-    let on_saved_worker = Arc::clone(&on_saved);
+    let on_saved_worker = Arc::clone(&callbacks.on_saved);
     let save_worker = thread::Builder::new()
         .name("bloop-app-save-worker".to_string())
         .spawn(move || {
@@ -340,6 +436,10 @@ fn run_capture_thread(
 
     let mut last_emit = Instant::now();
     let mut last_guard_check = Instant::now();
+    let mut last_preview = Instant::now();
+    let mut preview_seq: u64 = 0;
+    let mut live_preview_on = config.live_preview;
+    let preview_interval = Duration::from_millis(1000 / u64::from(config.live_preview_fps.clamp(1, 10)));
     let mut last_state = String::from("buffering");
     let mut last_health = String::from("ok");
     let mut final_error: Option<String> = None;
@@ -350,7 +450,44 @@ fn run_capture_thread(
             Ok(_) => {}
             Err(err) => {
                 final_error = Some(err.to_string());
+                (callbacks.on_notice)("Capture stopped".to_string(), err.to_string(), true);
                 break 'capture;
+            }
+        }
+
+        for ev in pipeline.take_audio_events() {
+            let (title, msg, is_err) = match ev {
+                AudioEvent::DeviceLost(stem) => (
+                    "Audio device lost".to_string(),
+                    format!("Audio stem '{}' lost — padding silence", stem.label()),
+                    true,
+                ),
+                AudioEvent::Restored(stem) => (
+                    "Audio device restored".to_string(),
+                    format!("Audio stem '{}' reconnected cleanly", stem.label()),
+                    false,
+                ),
+                AudioEvent::Unavailable(stem) => (
+                    "Audio unavailable".to_string(),
+                    format!("Audio stem '{}' unavailable — padding silence", stem.label()),
+                    true,
+                ),
+            };
+            (callbacks.on_notice)(title, msg, is_err);
+        }
+
+        for notice in pipeline.take_notices() {
+            match notice {
+                PipelineNotice::EncoderRestarted(msg) => {
+                    (callbacks.on_notice)("Encoder recovered".to_string(), msg, false);
+                }
+                PipelineNotice::Suspended => {
+                    (callbacks.on_notice)(
+                        "Capture resumed".to_string(),
+                        "Sleep/lock gap detected — buffer restarted cleanly.".to_string(),
+                        false,
+                    );
+                }
             }
         }
 
@@ -361,7 +498,12 @@ fn run_capture_thread(
                     trigger_save(&mut pipeline, replay_ns, &library_root, &save_tx, &mut final_error);
                 }
                 CaptureCmd::ToggleRecording => {
-                    trigger_toggle_recording(&mut pipeline, &on_saved, sdr_white_nits, &mut final_error);
+                    trigger_toggle_recording(
+                        &mut pipeline,
+                        &callbacks.on_saved,
+                        sdr_white_nits,
+                        &mut final_error,
+                    );
                 }
                 CaptureCmd::CaptureStill(reply_tx) => {
                     let res = match pipeline.capture_still() {
@@ -371,23 +513,61 @@ fn run_capture_thread(
                     };
                     let _ = reply_tx.send(res);
                 }
+                CaptureCmd::SetLivePreview(enabled) => {
+                    live_preview_on = enabled;
+                }
+                CaptureCmd::PeekBuffer(reply_tx) => {
+                    let millis = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let res = pipeline
+                        .snapshot_buffer_readonly(
+                            library_root.join(".cache"),
+                            format!("peek-{millis}"),
+                        )
+                        .map_err(|e| format!("buffer peek unavailable: {e}"));
+                    let _ = reply_tx.send(res);
+                }
+            }
+        }
+
+        if live_preview_on && last_preview.elapsed() >= preview_interval {
+            last_preview = Instant::now();
+            if let Some((w, h, bgra)) = pipeline.preview_frame() {
+                preview_seq = preview_seq.wrapping_add(1);
+                let out_path = library_root
+                    .join(".cache")
+                    .join(format!("live-preview-{}.png", preview_seq % 2));
+                if write_live_preview_png(&out_path, w, h, &bgra).is_ok() {
+                    (callbacks.on_preview)(LivePreviewFramePayload {
+                        path: out_path.to_string_lossy().into_owned(),
+                        width: w,
+                        height: h,
+                        seq: preview_seq,
+                    });
+                }
             }
         }
 
         if last_guard_check.elapsed() >= Duration::from_secs(2) {
             last_guard_check = Instant::now();
             if config.pause_on_battery && power_source() == PowerSource::Battery {
-                final_error = Some("Buffering paused on battery power".to_string());
+                let msg = "Buffering paused on battery power".to_string();
+                (callbacks.on_notice)("Battery power".to_string(), msg.clone(), false);
+                final_error = Some(msg);
                 break 'capture;
             }
             if config.free_space_floor_gib > 0 {
                 let floor_bytes = u64::from(config.free_space_floor_gib) * 1024 * 1024 * 1024;
                 if let Ok(free) = free_disk_bytes(&library_root) {
                     if free < floor_bytes {
-                        final_error = Some(format!(
+                        let msg = format!(
                             "Free space below {} GiB floor — buffering stopped",
                             config.free_space_floor_gib
-                        ));
+                        );
+                        (callbacks.on_notice)("Low disk space".to_string(), msg.clone(), true);
+                        final_error = Some(msg);
                         break 'capture;
                     }
                 }
@@ -408,13 +588,14 @@ fn run_capture_thread(
             last_state = state_str.clone();
             last_health = health_str.clone();
             let counters = pipeline.counters();
+            let live_color = pipeline.active_color();
             let updated = CaptureStatusDto {
                 state: state_str,
                 health: health_str,
                 display_id: config.display_id,
-                color_label: color_label.clone(),
-                is_hdr: color.is_hdr(),
-                peak_nits: color.peak_nits,
+                color_label: format_color_label(&live_color),
+                is_hdr: live_color.is_hdr(),
+                peak_nits: live_color.peak_nits,
                 sdr_white_nits,
                 encoder: Some(kind.codec_name().to_string()),
                 captured: counters.captured,
@@ -430,7 +611,7 @@ fn run_capture_thread(
                 let mut slot = status_arc.lock().expect("status lock");
                 *slot = updated.clone();
             }
-            on_status(updated);
+            (callbacks.on_status)(updated);
         }
     }
 
@@ -471,7 +652,42 @@ fn run_capture_thread(
         let mut slot = status_arc.lock().expect("status lock");
         *slot = end_status.clone();
     }
-    on_status(end_status);
+    (callbacks.on_status)(end_status);
+}
+
+fn format_color_label(color: &ColorInfo) -> String {
+    if color.is_hdr() {
+        match color.peak_nits {
+            Some(nits) => format!("HDR · PQ · BT.2020 · {nits:.0} nits"),
+            None => "HDR · PQ · BT.2020".to_string(),
+        }
+    } else {
+        "SDR · sRGB · BT.709".to_string()
+    }
+}
+
+fn write_live_preview_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for px in bgra.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    let mut buf = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut buf, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("preview PNG header failed: {e}"))?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|e| format!("preview PNG encode failed: {e}"))?;
+    }
+    std::fs::write(path, buf).map_err(|e| format!("preview PNG write failed: {e}"))
 }
 
 fn trigger_save(
