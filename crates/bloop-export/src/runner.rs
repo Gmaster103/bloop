@@ -79,26 +79,68 @@ impl From<io::Error> for ExportError {
     }
 }
 
-/// Resolve `ffmpeg` binary (`FFMPEG_PATH`, `FFMPEG_DIR\bin\ffmpeg.exe`, or `PATH`).
+/// Resolve `ffmpeg` binary (`FFMPEG_PATH`, executable sibling, `FFMPEG_DIR\bin\ffmpeg.exe`, or `PATH`).
 pub fn ffmpeg_bin() -> PathBuf {
     resolve_tool("ffmpeg", "FFMPEG_PATH")
 }
 
-/// Resolve `ffprobe` binary (`FFPROBE_PATH`, `FFMPEG_DIR\bin\ffprobe.exe`, or `PATH`).
+/// Resolve `ffprobe` binary (`FFPROBE_PATH`, executable sibling, `FFMPEG_DIR\bin\ffprobe.exe`, or `PATH`).
 pub fn ffprobe_bin() -> PathBuf {
     resolve_tool("ffprobe", "FFPROBE_PATH")
 }
 
+pub(crate) fn tool_command(bin: PathBuf) -> Command {
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn resolve_tool(name: &str, env_key: &str) -> PathBuf {
-    if let Ok(explicit) = std::env::var(env_key) {
+    let explicit = std::env::var(env_key).ok();
+    let exe = std::env::current_exe().ok();
+    let ffmpeg_dir = std::env::var("FFMPEG_DIR").ok();
+    resolve_tool_with(name, explicit.as_deref(), exe.as_deref(), ffmpeg_dir.as_deref())
+}
+
+fn resolve_tool_with(
+    name: &str,
+    explicit_env: Option<&str>,
+    exe_path: Option<&Path>,
+    ffmpeg_dir: Option<&str>,
+) -> PathBuf {
+    if let Some(explicit) = explicit_env.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(explicit);
     }
-    if let Ok(dir) = std::env::var("FFMPEG_DIR") {
-        let candidate = PathBuf::from(dir).join("bin").join(format!("{name}.exe"));
-        if candidate.exists() {
+
+    let bin_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        let sibling = exe_dir.join(&bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+        let nested = exe_dir.join("bin").join(&bin_name);
+        if nested.is_file() {
+            return nested;
+        }
+    }
+
+    if let Some(dir) = ffmpeg_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(dir).join("bin").join(&bin_name);
+        if candidate.is_file() {
             return candidate;
         }
     }
+
     PathBuf::from(name)
 }
 
@@ -127,7 +169,7 @@ struct FfprobeStream {
 
 /// Inspect a media file's duration, dimensions, HDR transfer, codec, and audio stream count.
 pub fn probe_media(path: &Path) -> Result<MediaProbe, ExportError> {
-    let output = Command::new(ffprobe_bin())
+    let output = tool_command(ffprobe_bin())
         .args([
             "-v",
             "error",
@@ -205,7 +247,7 @@ pub fn extract_poster(
         build_sdr_scale_filter(Some(360))
     };
 
-    let mut cmd = Command::new(ffmpeg_bin());
+    let mut cmd = tool_command(ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(input)
         .args(["-frames:v", "1", "-vf", &vf, "-an"]);
@@ -239,7 +281,7 @@ pub fn extract_comparison_frame(
         build_sdr_scale_filter(Some(720))
     };
 
-    let mut cmd = Command::new(ffmpeg_bin());
+    let mut cmd = tool_command(ffmpeg_bin());
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -261,7 +303,7 @@ pub fn extract_comparison_frame(
 pub fn generate_hdr_test_pattern(output: &Path) -> Result<PathBuf, ExportError> {
     ensure_parent_dir(output)?;
     let temp = temp_sibling(output);
-    let mut cmd = Command::new(ffmpeg_bin());
+    let mut cmd = tool_command(ffmpeg_bin());
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -311,7 +353,7 @@ pub fn generate_proxy(
     };
     let audio_opts = AudioMixOptions::default();
 
-    let mut cmd = Command::new(ffmpeg_bin());
+    let mut cmd = tool_command(ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(input);
     apply_filters_and_audio(
@@ -372,7 +414,7 @@ pub fn export_clip_range(
     let effective_duration_s = clamped_range.map_or(probe.duration_s, |r| r.duration_s());
     let temp = temp_sibling(output);
 
-    let mut cmd = Command::new(ffmpeg_bin());
+    let mut cmd = tool_command(ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
     if let Some(r) = clamped_range {
         cmd.args(["-ss", &format!("{:.6}", r.start_s)]);
@@ -783,5 +825,76 @@ pub(crate) fn run_atomic_ffmpeg(
                 "failed to invoke ffmpeg: {err}"
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_tool_prefers_explicit_then_exe_sibling_then_ffmpeg_dir() {
+        let dir = std::env::temp_dir().join(format!("bloop-resolve-tool-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let exe_dir = dir.join("portable");
+        let bin_dir = exe_dir.join("bin");
+        let env_dir = dir.join("ffmpeg-root");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(env_dir.join("bin")).unwrap();
+
+        let fake_exe = exe_dir.join("bloop-app.exe");
+        let sibling_ffmpeg = exe_dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        let nested_ffprobe = bin_dir.join(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+        let env_ffmpeg = env_dir.join("bin").join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        fs::write(&sibling_ffmpeg, b"").unwrap();
+        fs::write(&nested_ffprobe, b"").unwrap();
+        fs::write(&env_ffmpeg, b"").unwrap();
+
+        // 1. Explicit env wins over everything.
+        assert_eq!(
+            resolve_tool_with(
+                "ffmpeg",
+                Some("C:\\custom\\ffmpeg.exe"),
+                Some(&fake_exe),
+                Some(env_dir.to_str().unwrap()),
+            ),
+            PathBuf::from("C:\\custom\\ffmpeg.exe")
+        );
+
+        // 2. Sibling next to executable wins over FFMPEG_DIR.
+        assert_eq!(
+            resolve_tool_with(
+                "ffmpeg",
+                None,
+                Some(&fake_exe),
+                Some(env_dir.to_str().unwrap()),
+            ),
+            sibling_ffmpeg
+        );
+
+        // 3. `<exe_dir>/bin/<tool>` works when not directly in `<exe_dir>`.
+        assert_eq!(
+            resolve_tool_with("ffprobe", None, Some(&fake_exe), None),
+            nested_ffprobe
+        );
+
+        // 4. `FFMPEG_DIR/bin/<tool>` is used when no sibling exists.
+        let other_exe = dir.join("empty").join("bloop-app.exe");
+        assert_eq!(
+            resolve_tool_with(
+                "ffmpeg",
+                None,
+                Some(&other_exe),
+                Some(env_dir.to_str().unwrap()),
+            ),
+            env_ffmpeg
+        );
+
+        // 5. Fallback to bare tool name (`PATH`) and `tool_command` builds cleanly.
+        let fallback = resolve_tool_with("ffmpeg", Some(""), Some(&other_exe), None);
+        assert_eq!(fallback, PathBuf::from("ffmpeg"));
+        let _cmd = tool_command(fallback);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

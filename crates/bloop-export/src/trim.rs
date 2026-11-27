@@ -5,14 +5,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::runner::{
     ensure_parent_dir, ffmpeg_bin, ffprobe_bin, probe_media, run_atomic_ffmpeg, temp_sibling,
-    ExportError, MediaProbe,
+    tool_command, ExportError, MediaProbe,
 };
 
 const MIN_TRIM_DURATION_S: f64 = 0.05;
@@ -92,7 +91,7 @@ pub struct TrimResult {
 
 /// Probe video keyframe presentation timestamps (in seconds) using `ffprobe`.
 pub fn probe_keyframes(path: &Path) -> Result<Vec<f64>, ExportError> {
-    let output = Command::new(ffprobe_bin())
+    let output = tool_command(ffprobe_bin())
         .args([
             "-v",
             "error",
@@ -195,7 +194,7 @@ pub fn trim_clip(
             let snapped = snap_start_to_keyframe(clamped.start_s, &keyframes);
             let dur = (clamped.end_s - snapped).max(0.1);
 
-            let mut cmd = Command::new(ffmpeg_bin());
+            let mut cmd = tool_command(ffmpeg_bin());
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
@@ -227,7 +226,7 @@ pub fn trim_clip(
             let start = clamped.start_s;
             let dur = clamped.duration_s();
 
-            let mut cmd = Command::new(ffmpeg_bin());
+            let mut cmd = tool_command(ffmpeg_bin());
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
