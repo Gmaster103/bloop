@@ -258,7 +258,9 @@ async function refreshLibrary() {
     }
   } else if (state.view === "screenshots" && state.selectedScreenshotId !== null) {
     const stillExists = allShots.find((s) => s.id === state.selectedScreenshotId);
-    if (!stillExists) {
+    if (stillExists) {
+      updateScreenshotInspectorDetails(stillExists);
+    } else {
       closeInspector();
     }
   }
@@ -481,6 +483,12 @@ function selectScreenshot(shotId) {
     shot.is_hdr ? "HDR + sRGB PNG" : "SDR sRGB PNG"
   } · ${shot.is_region ? "Region" : "Full Display"}`;
   el("shot-preview-img").src = convertFileSrc(shot.path);
+  updateScreenshotInspectorDetails(shot);
+
+  renderLibraryGrid();
+}
+
+function updateScreenshotInspectorDetails(shot) {
   el("btn-shot-reveal-hdr").classList.toggle("hidden", !shot.hdr_master_path);
 
   const details = el("shot-details");
@@ -509,8 +517,6 @@ function selectScreenshot(shotId) {
     addRow("HDR 16-bit PNG", formatBytes(shot.hdr_bytes || 0));
   }
   addRow("Saved", formatDate(shot.created_at_s));
-
-  renderLibraryGrid();
 }
 
 function closeInspector() {

@@ -28,7 +28,10 @@ pub use convert::{ConvertedSurface, Converter, DxgiInput, PREVIEW_HEIGHT, PREVIE
 pub use device::{share_texture, DeviceHandle, DeviceLease};
 pub use display::{color_of_display, list_displays, DisplayInfo};
 pub use hdr::HdrTransform;
-pub use screenshot::{capture_one_shot_still, readback_still};
+pub use screenshot::{
+    capture_one_shot_still, capture_one_shot_still_with_display, readback_still,
+    warm_one_shot_capture,
+};
 pub use source::CaptureSource;
 pub use surface::D3d11SurfacePool;
 pub use system::{

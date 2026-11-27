@@ -18,8 +18,11 @@ pub use runner::{
     ExportResult, MediaProbe,
 };
 pub use screenshot::{
-    encode_hdr_pq_png, f16_to_f32, render_sdr_image, save_screenshot, scrgb_to_hdr_pq_rgb16,
-    scrgb_to_srgb8, write_preview_png, RenderedSdrImage, SavedScreenshot, ScreenshotRegion,
+    crop_rgb, encode_bmp24_from_rgb, encode_hdr_pq_png, encode_sdr_png_from_rgb, f16_to_f32,
+    render_sdr_image, render_sdr_pixels, rgba_from_rgb, save_screenshot,
+    save_screenshot_hdr_master, save_screenshot_sdr, scrgb_to_hdr_pq_rgb16, scrgb_to_srgb8,
+    write_preview_bmp, write_preview_png, RenderedSdrImage, RenderedSdrPixels, SavedScreenshot,
+    ScreenshotRegion,
 };
 pub use tonemap::{
     build_hdr_to_sdr_filter, build_sdr_scale_filter, build_tiktok_blurred_bars_complex,

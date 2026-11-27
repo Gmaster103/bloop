@@ -1,4 +1,5 @@
 const { invoke, convertFileSrc } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
 
 const freezeImg = document.getElementById("freeze-img");
 const veil = document.getElementById("veil");
@@ -6,6 +7,7 @@ const selectionBox = document.getElementById("selection-box");
 const readoutPill = document.getElementById("readout-pill");
 
 let freeze = null;
+let loadedPreviewPath = null;
 let dragging = false;
 let startX = 0;
 let startY = 0;
@@ -78,6 +80,18 @@ function updateSelectionVisual() {
   readoutPill.style.top = `${Math.round(ry)}px`;
 }
 
+function resetOverlayState() {
+  dragging = false;
+  busy = false;
+  startX = 0;
+  startY = 0;
+  curX = 0;
+  curY = 0;
+  selectionBox.classList.add("hidden");
+  readoutPill.classList.add("hidden");
+  veil.classList.remove("hidden");
+}
+
 async function cancel() {
   if (busy) return;
   busy = true;
@@ -85,6 +99,11 @@ async function cancel() {
     await invoke("cancel_region_screenshot");
   } catch (err) {
     console.error(err);
+  } finally {
+    freeze = null;
+    loadedPreviewPath = null;
+    freezeImg.removeAttribute("src");
+    resetOverlayState();
   }
 }
 
@@ -95,6 +114,10 @@ async function commitRegion(region) {
   busy = true;
   try {
     await invoke("commit_region_screenshot", { region });
+    freeze = null;
+    loadedPreviewPath = null;
+    freezeImg.removeAttribute("src");
+    resetOverlayState();
   } catch (err) {
     console.error(err);
     busy = false;
@@ -154,16 +177,43 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-async function init() {
-  freeze = await invoke("get_region_freeze");
-  if (!freeze) {
-    await cancel();
-    return;
+async function loadFreeze(payload) {
+  if (!payload || !payload.preview_path) return;
+  if (loadedPreviewPath === payload.preview_path && freeze) return;
+
+  loadedPreviewPath = payload.preview_path;
+  freeze = payload;
+  resetOverlayState();
+
+  freezeImg.src = convertFileSrc(payload.preview_path);
+  try {
+    if (typeof freezeImg.decode === "function") {
+      await freezeImg.decode();
+    } else if (!freezeImg.complete) {
+      await new Promise((resolve) => {
+        freezeImg.onload = resolve;
+        freezeImg.onerror = resolve;
+      });
+    }
+  } catch {
+    // Show the overlay even if decode() rejects on an already-decoded or fallback frame.
   }
-  freezeImg.src = convertFileSrc(freeze.preview_path);
+
+  if (loadedPreviewPath === payload.preview_path) {
+    await invoke("show_region_selector");
+  }
+}
+
+async function init() {
+  await listen("region-freeze", (event) => {
+    loadFreeze(event.payload).catch((err) => console.error(err));
+  });
+  const existing = await invoke("get_region_freeze");
+  if (existing) {
+    await loadFreeze(existing);
+  }
 }
 
 init().catch((err) => {
   console.error(err);
-  cancel();
 });

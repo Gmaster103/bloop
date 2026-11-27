@@ -66,21 +66,28 @@ pub fn build_dib_v3_from_rgba(
         biClrImportant: 0,
     };
 
-    let mut out = Vec::with_capacity(header_size + expected);
+    let mut out = vec![0u8; header_size + expected];
     // SAFETY: `BITMAPINFOHEADER` is a plain-old-data C struct with no padding invariants.
     let header_bytes = unsafe {
         std::slice::from_raw_parts((&header as *const BITMAPINFOHEADER).cast::<u8>(), header_size)
     };
-    out.extend_from_slice(header_bytes);
+    out[..header_size].copy_from_slice(header_bytes);
 
     let row_bytes = (width as usize) * 4;
-    for y in (0..height as usize).rev() {
-        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
-        for px in row.as_chunks::<4>().0 {
-            out.push(px[2]); // B
-            out.push(px[1]); // G
-            out.push(px[0]); // R
-            out.push(0xFF); // opaque alpha for pasted GDI apps
+    let pixel_dest = &mut out[header_size..];
+    for (dst_idx, dst_row) in pixel_dest.chunks_exact_mut(row_bytes).enumerate() {
+        let src_y = (height as usize) - 1 - dst_idx;
+        let src_row = &rgba[src_y * row_bytes..(src_y + 1) * row_bytes];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst_px[0] = src_px[2]; // B
+            dst_px[1] = src_px[1]; // G
+            dst_px[2] = src_px[0]; // R
+            dst_px[3] = 0xFF; // opaque alpha for pasted GDI apps
         }
     }
 

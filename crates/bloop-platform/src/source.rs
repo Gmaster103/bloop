@@ -16,8 +16,9 @@ use bloop_core::pipeline::{FrameSource, FrameSourceError};
 use crate::capture::{CaptureSession, CapturedFrame};
 use crate::convert::{Converter, DxgiInput};
 use crate::device::DeviceHandle;
-use crate::display::find;
+use crate::display::{find, DisplayInfo};
 use crate::hdr::HdrTransform;
+use crate::screenshot::{readback_still_cached, StagingCache};
 use crate::PlatformError;
 
 /// Default peak luminance when an HDR display does not specify one.
@@ -47,6 +48,8 @@ struct State {
     /// Previous captured frame kept alive so WGC does not recycle its texture
     /// before the GPU finishes reading it, and sampled by `health_sample`.
     held: Option<CapturedFrame>,
+    /// Reusable staging texture for zero-allocation still readbacks.
+    readback_staging: StagingCache,
 }
 
 impl CaptureSource {
@@ -76,6 +79,7 @@ impl CaptureSource {
                 last_pts_ns: None,
                 pre_dropped: 0,
                 held: None,
+                readback_staging: StagingCache::default(),
             }),
         })
     }
@@ -83,6 +87,11 @@ impl CaptureSource {
     /// The D3D11 device shared by capture, conversion and encoding.
     pub fn device(&self) -> DeviceHandle {
         self.device.clone()
+    }
+
+    /// Resolved display metadata for the active capture session.
+    pub fn display_info(&self) -> DisplayInfo {
+        self.state.borrow().session.display().clone()
     }
 
     /// Width and height of the frames this source produces.
@@ -204,11 +213,18 @@ impl FrameSource for CaptureSource {
     fn capture_still(
         &self,
     ) -> Result<Option<bloop_core::screenshot::CapturedStill>, FrameSourceError> {
-        let state = self.state.borrow();
-        let Some(held) = state.held.as_ref() else {
+        let mut state = self.state.borrow_mut();
+        let State {
+            ref held,
+            color,
+            sdr_white_nits,
+            ref mut readback_staging,
+            ..
+        } = *state;
+        let Some(held) = held.as_ref() else {
             return Ok(None);
         };
-        crate::screenshot::readback_still(&self.device, held, state.color, state.sdr_white_nits)
+        readback_still_cached(&self.device, held, color, sdr_white_nits, readback_staging)
             .map(Some)
             .map_err(source_error)
     }
@@ -252,6 +268,7 @@ fn restart_session(
     state.size = None;
     state.last_pts_ns = None;
     state.held = None;
+    state.readback_staging.clear();
     Ok(())
 }
 

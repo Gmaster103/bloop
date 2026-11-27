@@ -14,15 +14,15 @@ use bloop_core::encode::{
 use bloop_core::health::Health;
 use bloop_core::mux::SegmentWriter;
 use bloop_core::pipeline::{
-    AudioEvent, FrameSource, Pipeline, PipelineConfig, PipelineNotice, PipelineParts, SaveSnapshot,
-    SegmentFile, State, TickOutcome, DEFAULT_SEGMENT_NS,
+    AudioEvent, Pipeline, PipelineConfig, PipelineNotice, PipelineParts, SaveSnapshot, SegmentFile,
+    State, TickOutcome, DEFAULT_SEGMENT_NS,
 };
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
 use bloop_core::screenshot::CapturedStill;
 use bloop_export::ExportQueue;
 use bloop_platform::{
-    free_disk_bytes, list_displays, list_running_processes, power_source,
-    supports_process_loopback, CaptureSource, D3d11SurfacePool, PowerSource, WasapiAudioSource,
+    free_disk_bytes, list_running_processes, power_source, supports_process_loopback,
+    CaptureSource, D3d11SurfacePool, DisplayInfo, PowerSource, WasapiAudioSource,
 };
 
 use crate::settings::{AudioMixerMode, CodecPreference};
@@ -57,6 +57,7 @@ pub struct CaptureController {
     cmd_tx: Option<mpsc::Sender<CaptureCmd>>,
     worker: Option<JoinHandle<()>>,
     status: Arc<Mutex<CaptureStatusDto>>,
+    display_info: Arc<Mutex<Option<DisplayInfo>>>,
 }
 
 impl CaptureController {
@@ -65,11 +66,16 @@ impl CaptureController {
             cmd_tx: None,
             worker: None,
             status: Arc::new(Mutex::new(CaptureStatusDto::default())),
+            display_info: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn status(&self) -> CaptureStatusDto {
         self.status.lock().expect("capture status lock").clone()
+    }
+
+    pub fn display_info(&self) -> Option<DisplayInfo> {
+        self.display_info.lock().expect("capture display lock").clone()
     }
 
     pub fn is_active(&self) -> bool {
@@ -93,6 +99,7 @@ impl CaptureController {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<CaptureStatusDto, String>>();
 
         let status_arc = Arc::clone(&self.status);
+        let display_info_arc = Arc::clone(&self.display_info);
 
         let handle = thread::Builder::new()
             .name("bloop-capture-loop".to_string())
@@ -104,6 +111,7 @@ impl CaptureController {
                     cmd_rx,
                     ready_tx,
                     status_arc,
+                    display_info_arc,
                     callbacks,
                 );
             })
@@ -132,6 +140,10 @@ impl CaptureController {
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        {
+            let mut slot = self.display_info.lock().expect("capture display lock");
+            *slot = None;
         }
         let mut status = self.status.lock().expect("capture status lock");
         if status.state != "failed" {
@@ -204,6 +216,7 @@ fn to_encoder_preference(pref: CodecPreference) -> EncoderPreference {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_capture_thread(
     config: CaptureStartConfigDto,
     library_root: PathBuf,
@@ -211,6 +224,7 @@ fn run_capture_thread(
     cmd_rx: mpsc::Receiver<CaptureCmd>,
     ready_tx: mpsc::Sender<Result<CaptureStatusDto, String>>,
     status_arc: Arc<Mutex<CaptureStatusDto>>,
+    display_info_arc: Arc<Mutex<Option<DisplayInfo>>>,
     callbacks: CaptureCallbacks,
 ) {
     let source = match CaptureSource::start(config.display_id, config.cap_fps) {
@@ -221,7 +235,12 @@ fn run_capture_thread(
             return;
         }
     };
-    let color = source.display_color();
+    let display = source.display_info();
+    {
+        let mut slot = display_info_arc.lock().expect("capture display lock");
+        *slot = Some(display.clone());
+    }
+    let color = display.color;
     let enc_pref = to_encoder_preference(config.codec_preference);
     let kind = match probe_encoder_with_preference(&color, enc_pref) {
         Some(k) if k.is_nvenc() => k,
@@ -240,11 +259,7 @@ fn run_capture_thread(
     };
 
     let device = source.device();
-    let sdr_white_nits = list_displays()
-        .into_iter()
-        .find(|d| d.id == config.display_id)
-        .and_then(|d| d.sdr_white_nits)
-        .unwrap_or(203.0);
+    let sdr_white_nits = display.sdr_white_nits.unwrap_or(203.0);
 
     let mut audio_sources: Vec<Box<dyn AudioSource>> = Vec::new();
     let mut deferred_notices: Vec<(String, String, bool)> = Vec::new();

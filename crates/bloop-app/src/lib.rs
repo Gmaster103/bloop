@@ -68,6 +68,8 @@ pub fn run(initial_root: PathBuf) {
 
             build_tray(&handle, &startup_settings)?;
 
+            state.prewarm_windows();
+
             if startup_settings.startup.start_minimized_to_tray {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
@@ -82,6 +84,11 @@ pub fn run(initial_root: PathBuf) {
                 std::thread::spawn(move || {
                     let _ = state_bg.start_active_profile_capture();
                 });
+            } else {
+                let display_id = startup_settings.active_profile().display_id;
+                std::thread::spawn(move || {
+                    bloop_platform::warm_one_shot_capture(display_id);
+                });
             }
 
             Ok(())
@@ -91,11 +98,19 @@ pub fn run(initial_root: PathBuf) {
                 api.prevent_close();
                 let _ = window.hide();
             }
-            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
-                if window.label() == "region-selector" =>
-            {
+            WindowEvent::CloseRequested { api, .. } if window.label() == "region-selector" => {
+                api.prevent_close();
+                let _ = window.hide();
                 let state = window.app_handle().state::<Arc<AppState>>();
                 state.clear_pending_region();
+            }
+            WindowEvent::Destroyed if window.label() == "region-selector" => {
+                let state = window.app_handle().state::<Arc<AppState>>();
+                state.clear_pending_region();
+            }
+            WindowEvent::CloseRequested { api, .. } if window.label() == "bloop-toast" => {
+                api.prevent_close();
+                let _ = window.hide();
             }
             _ => {}
         })
@@ -126,6 +141,7 @@ pub fn run(initial_root: PathBuf) {
             commands::take_screenshot_full,
             commands::start_region_screenshot,
             commands::get_region_freeze,
+            commands::show_region_selector,
             commands::commit_region_screenshot,
             commands::cancel_region_screenshot,
             commands::copy_screenshot_to_clipboard,
@@ -286,7 +302,7 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
                         .display_id;
                     match state.grab_still_for_display(display_id) {
                         Ok((still, _)) => {
-                            if let Err(err) = state.finalize_screenshot(still, None) {
+                            if let Err(err) = state.finalize_screenshot(still, None, None) {
                                 state.emit_event(
                                     "screenshot-failed",
                                     ScreenshotFailedPayload { error: err },

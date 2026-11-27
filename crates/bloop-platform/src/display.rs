@@ -77,10 +77,17 @@ pub fn color_of_display(id: u32) -> Result<ColorInfo, PlatformError> {
 
 /// The raw DXGI description of one display.
 pub(crate) fn output_desc(id: u32) -> Option<DXGI_OUTPUT_DESC1> {
-    outputs()
-        .into_iter()
-        .find(|(candidate, _)| *candidate == id)
-        .map(|(_, desc)| desc)
+    let adapter_index = id >> ADAPTER_SHIFT;
+    let output_index = id & ((1 << ADAPTER_SHIFT) - 1);
+
+    // SAFETY: factory, adapter, and output are live COM objects queried within this call.
+    unsafe {
+        let factory = CreateDXGIFactory1::<windows::Win32::Graphics::Dxgi::IDXGIFactory1>().ok()?;
+        let adapter = factory.EnumAdapters1(adapter_index).ok()?;
+        let output = adapter.EnumOutputs(output_index).ok()?;
+        let output6 = output.cast::<IDXGIOutput6>().ok()?;
+        output6.GetDesc1().ok()
+    }
 }
 
 /// One display's DXGI description together with what bloop reports about it.

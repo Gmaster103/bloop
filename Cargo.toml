@@ -20,3 +20,18 @@ license = "GPL-3.0-or-later"
 # reports the dependency as unused.
 [workspace.lints.cargo]
 unused_dependencies = "allow"
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.bloop-export]
+opt-level = 3

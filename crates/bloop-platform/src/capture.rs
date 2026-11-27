@@ -8,11 +8,12 @@
 //! encoder can live on different threads without the session needing its own
 //! thread and message pump.
 
+use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::core::{factory, Interface};
-use windows::Foundation::TimeSpan;
+use windows::core::{factory, IInspectable, Interface};
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -141,6 +142,87 @@ impl CaptureSession {
     /// The display this session is capturing, colour space included.
     pub fn display(&self) -> &DisplayInfo {
         &self.display
+    }
+
+    /// Start a temporary capture session, wait on `FrameArrived` for one frame,
+    /// and return both the captured frame and its resolved `DisplayInfo`.
+    pub fn start_and_capture_one_frame(
+        device: &DeviceHandle,
+        display_id: u32,
+        timeout: Duration,
+    ) -> Result<(CapturedFrame, DisplayInfo), PlatformError> {
+        let session = Self::start_without_capturing(device, display_id, 2)?;
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+            move |_, _| {
+                let _ = tx.try_send(());
+                Ok(())
+            },
+        );
+        let token = session.pool.FrameArrived(&handler).map_err(capture_error)?;
+        let result = (|| {
+            session.session.StartCapture().map_err(capture_error)?;
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(frame) = session.try_next_frame()? {
+                    return Ok((frame, session.display.clone()));
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(PlatformError::CaptureUnavailable);
+                };
+                match rx.recv_timeout(remaining) {
+                    Ok(()) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        return session
+                            .try_next_frame()?
+                            .map(|frame| (frame, session.display.clone()))
+                            .ok_or(PlatformError::CaptureUnavailable);
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(PlatformError::CaptureUnavailable);
+                    }
+                }
+            }
+        })();
+        let _ = session.pool.RemoveFrameArrived(token);
+        result
+    }
+
+    fn start_without_capturing(
+        device: &DeviceHandle,
+        display_id: u32,
+        pool_frames: i32,
+    ) -> Result<Self, PlatformError> {
+        let (desc, display) = match crate::display::find(display_id) {
+            Some(found) => found,
+            None if output_desc(display_id).is_some() => {
+                return Err(PlatformError::ColourUnreadable)
+            }
+            None => return Err(PlatformError::NoSuchDisplay),
+        };
+
+        let item = capture_item(desc.Monitor)?;
+        let size = SizeInt32 {
+            Width: display.width as i32,
+            Height: display.height as i32,
+        };
+
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            device.rt_device(),
+            crate::source::pool_format(&display.color),
+            pool_frames.max(2),
+            size,
+        )
+        .map_err(capture_error)?;
+
+        let session = pool.CreateCaptureSession(&item).map_err(capture_error)?;
+        Ok(Self {
+            _item: item,
+            _device: device.d3d_device().clone(),
+            pool,
+            session,
+            display,
+        })
     }
 
     /// Turn a captured frame into our own description of it.

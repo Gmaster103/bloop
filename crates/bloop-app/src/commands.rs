@@ -653,7 +653,7 @@ pub async fn take_screenshot_full(
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let (still, _) = state_clone.grab_still_for_display(display_id)?;
-        let (screenshot, clipboard_ok) = state_clone.finalize_screenshot(still, None)?;
+        let (screenshot, clipboard_ok) = state_clone.finalize_screenshot(still, None, None)?;
         Ok(ScreenshotSavedPayload {
             screenshot,
             clipboard_ok,
@@ -687,8 +687,35 @@ pub async fn get_region_freeze(
         width: pending.still.width,
         height: pending.still.height,
         is_hdr: pending.still.color.is_hdr(),
-        display_id: pending.display_id,
+        display_id: pending.display.id,
     }))
+}
+
+#[tauri::command]
+pub async fn show_region_selector(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let display = {
+        let slot = state.pending_region.lock().expect("pending_region lock");
+        slot.as_ref().map(|p| p.display.clone())
+    };
+    let Some(display) = display else {
+        return Ok(());
+    };
+    if let Some(win) = app.get_webview_window("region-selector") {
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            display.left,
+            display.top,
+        )));
+        let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+            display.width,
+            display.height,
+        )));
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -698,7 +725,7 @@ pub async fn commit_region_screenshot(
     region: ScreenshotRegion,
 ) -> Result<ScreenshotSavedPayload, String> {
     if let Some(win) = app.get_webview_window("region-selector") {
-        let _ = win.close();
+        let _ = win.hide();
     }
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
@@ -709,8 +736,11 @@ pub async fn commit_region_screenshot(
             .take()
             .ok_or_else(|| "no pending region capture".to_string())?;
         let _ = fs::remove_file(&pending.preview_path);
-        let (screenshot, clipboard_ok) =
-            state_clone.finalize_screenshot(pending.still, Some(region.into()))?;
+        let (screenshot, clipboard_ok) = state_clone.finalize_screenshot(
+            pending.still,
+            Some(region.into()),
+            Some(&pending.cached_sdr),
+        )?;
         Ok(ScreenshotSavedPayload {
             screenshot,
             clipboard_ok,
@@ -726,7 +756,7 @@ pub async fn cancel_region_screenshot(
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("region-selector") {
-        let _ = win.close();
+        let _ = win.hide();
     }
     state.clear_pending_region();
     Ok(())

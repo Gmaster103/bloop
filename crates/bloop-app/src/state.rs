@@ -5,17 +5,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bloop_core::save::SavedClip;
-use bloop_core::screenshot::{CapturedStill, CropRect};
+use bloop_core::screenshot::{CapturedStill, CropRect, StillPixelFormat};
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, extract_poster, save_screenshot, write_preview_png, AudioMixOptions, DiscordPlan,
-    ExportJobKind, ExportPreset, ExportQueue, JobId, JobPriority, JobStatus, TikTokReframe,
-    TonemapConfig, TonemapCurve, TrimMode, TrimRange,
+    compute_fit, extract_poster, save_screenshot_hdr_master, save_screenshot_sdr,
+    write_preview_bmp, AudioMixOptions, DiscordPlan, ExportJobKind, ExportPreset, ExportQueue,
+    JobId, JobPriority, JobStatus, RenderedSdrPixels, TikTokReframe, TonemapConfig, TonemapCurve,
+    TrimMode, TrimRange,
 };
 use bloop_hotkeys::Action;
 use bloop_platform::{
-    capture_one_shot_still, copy_image_to_clipboard, free_disk_bytes, get_launch_at_login,
-    list_displays, power_source, DisplayInfo, PowerSource, RunningProcessInfo,
+    capture_one_shot_still_with_display, copy_image_to_clipboard, free_disk_bytes,
+    get_launch_at_login, list_displays, power_source, DisplayInfo, PowerSource, RunningProcessInfo,
 };
 use bloop_store::{
     dated_screenshot_dir, poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus,
@@ -272,8 +273,9 @@ pub struct ClipSavedPayload {
 
 pub struct PendingRegionCapture {
     pub still: CapturedStill,
-    pub display_id: u32,
+    pub display: DisplayInfo,
     pub preview_path: PathBuf,
+    pub cached_sdr: RenderedSdrPixels,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -860,27 +862,29 @@ impl AppState {
             let capture = self.capture.lock().expect("capture lock");
             if capture.is_active() {
                 let active_id = capture.status().display_id;
+                let cached_display = capture.display_info();
                 let still = capture.capture_still()?;
-                Some((still, active_id))
+                Some((still, active_id, cached_display))
             } else {
                 None
             }
         };
-        let (still, resolved_id) = match active_capture {
-            Some(pair) => pair,
-            None => (
-                capture_one_shot_still(display_id).map_err(|e| format!("screenshot capture failed: {e}"))?,
-                display_id,
-            ),
-        };
-        let display = resolve_display_info(resolved_id, &still);
-        Ok((still, display))
+        match active_capture {
+            Some((still, _resolved_id, Some(display))) => Ok((still, display)),
+            Some((still, resolved_id, None)) => {
+                let display = resolve_display_info(resolved_id, &still);
+                Ok((still, display))
+            }
+            None => capture_one_shot_still_with_display(display_id)
+                .map_err(|e| format!("screenshot capture failed: {e}")),
+        }
     }
 
     pub fn finalize_screenshot(
-        &self,
+        self: &Arc<Self>,
         still: CapturedStill,
         region: Option<CropRect>,
+        cached_full_rgb: Option<&RenderedSdrPixels>,
     ) -> Result<(ScreenshotRecord, bool), String> {
         let root = self.library_root.lock().expect("root lock").clone();
         let custom_shot_dir = {
@@ -898,8 +902,9 @@ impl AppState {
         };
         let stem = format!("shot-{millis}");
 
-        let (saved, rendered) = save_screenshot(&still, &dest_dir, &stem, region, None)
-            .map_err(|e| format!("failed to save screenshot: {e}"))?;
+        let (saved, rendered) =
+            save_screenshot_sdr(&still, &dest_dir, &stem, region, cached_full_rgb, None)
+                .map_err(|e| format!("failed to save screenshot: {e}"))?;
 
         let clipboard_ok = copy_image_to_clipboard(
             rendered.width,
@@ -932,7 +937,36 @@ impl AppState {
         );
         self.emit_event("library-updated", ());
         self.show_topmost_toast("Screenshot saved", dims, false);
+
+        if still.color.is_hdr() && still.format == StillPixelFormat::Rgba16FloatScrgb {
+            let state_bg = Arc::clone(self);
+            let sdr_path = saved.sdr_path;
+            let _ = std::thread::Builder::new()
+                .name("bloop-hdr-shot".to_string())
+                .spawn(move || {
+                    if save_screenshot_hdr_master(&still, &dest_dir, &stem, region).is_ok()
+                        && sdr_path.exists()
+                    {
+                        let ingested = {
+                            let store = state_bg.store.lock().expect("store lock");
+                            store.ingest_screenshot(&sdr_path).is_ok()
+                        };
+                        if ingested {
+                            state_bg.emit_event("library-updated", ());
+                        }
+                    }
+                });
+        }
+
         Ok((record, clipboard_ok))
+    }
+
+    pub fn prewarm_windows(&self) {
+        let Some(app) = self.app_handle.lock().expect("app_handle lock").clone() else {
+            return;
+        };
+        let _ = ensure_region_selector_window(&app);
+        let _ = ensure_toast_window(&app);
     }
 
     pub fn begin_region_screenshot(
@@ -944,16 +978,25 @@ impl AppState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let preview_path = self.cache_dir().join(format!("region-freeze-{millis}.png"));
-        write_preview_png(&still, &preview_path, None)
+        let preview_path = self.cache_dir().join(format!("region-freeze-{millis}.bmp"));
+        let cached_sdr = write_preview_bmp(&still, &preview_path, None)
             .map_err(|e| format!("failed to prepare region preview: {e}"))?;
+
+        let dto = RegionFreezeDto {
+            preview_path: preview_path.to_string_lossy().into_owned(),
+            width: still.width,
+            height: still.height,
+            is_hdr: still.color.is_hdr(),
+            display_id: display.id,
+        };
 
         let prev = {
             let mut slot = self.pending_region.lock().expect("pending_region lock");
             slot.replace(PendingRegionCapture {
                 still,
-                display_id: display.id,
+                display: display.clone(),
                 preview_path,
+                cached_sdr,
             })
         };
         if let Some(old) = prev {
@@ -967,25 +1010,7 @@ impl AppState {
             .clone()
             .ok_or_else(|| "application window is not ready".to_string())?;
 
-        if let Some(existing) = app.get_webview_window("region-selector") {
-            let _ = existing.close();
-        }
-
-        let win = tauri::WebviewWindowBuilder::new(
-            &app,
-            "region-selector",
-            tauri::WebviewUrl::App("region.html".into()),
-        )
-        .title("bloop region screenshot")
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .shadow(false)
-        .resizable(false)
-        .visible(false)
-        .content_protected(true)
-        .build()
-        .map_err(|e| format!("failed to open region selector: {e}"))?;
+        let win = ensure_region_selector_window(&app)?;
 
         let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
             display.left,
@@ -995,8 +1020,7 @@ impl AppState {
             display.width,
             display.height,
         )));
-        let _ = win.show();
-        let _ = win.set_focus();
+        let _ = app.emit_to("region-selector", "region-freeze", &dto);
         Ok(())
     }
 
@@ -1039,7 +1063,7 @@ impl AppState {
                 let state = Arc::clone(self);
                 std::thread::spawn(move || match state.grab_still_for_display(display_id) {
                     Ok((still, _)) => {
-                        if let Err(err) = state.finalize_screenshot(still, None) {
+                        if let Err(err) = state.finalize_screenshot(still, None, None) {
                             state.emit_event(
                                 "screenshot-failed",
                                 ScreenshotFailedPayload { error: err },
@@ -1123,36 +1147,32 @@ impl AppState {
             *slot = Some(payload.clone());
         }
 
-        let win = match app.get_webview_window("bloop-toast") {
-            Some(existing) => existing,
-            None => match tauri::WebviewWindowBuilder::new(
-                &app,
-                "bloop-toast",
-                tauri::WebviewUrl::App("toast.html".into()),
-            )
-            .title("bloop notification")
-            .decorations(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .focused(false)
-            .inner_size(360.0, 88.0)
-            .content_protected(true)
-            .shadow(true)
-            .visible(false)
-            .build()
-            {
-                Ok(w) => w,
-                Err(_) => return,
-            },
+        let Ok(win) = ensure_toast_window(&app) else {
+            return;
         };
 
-        if let Some(display) = list_displays().into_iter().next() {
+        let bounds = win
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|mon| {
+                let pos = mon.position();
+                let size = mon.size();
+                (pos.x, pos.y, size.width, size.height)
+            })
+            .or_else(|| {
+                list_displays()
+                    .into_iter()
+                    .next()
+                    .map(|d| (d.left, d.top, d.width, d.height))
+            });
+
+        if let Some((left, top, width, height)) = bounds {
             let scale = win.scale_factor().unwrap_or(1.0);
             let w_px = (360.0 * scale).round() as i32;
             let h_px = (88.0 * scale).round() as i32;
-            let x = (display.left + display.width as i32 - w_px - 24).max(display.left);
-            let y = (display.top + display.height as i32 - h_px - 64).max(display.top);
+            let x = (left + width as i32 - w_px - 24).max(left);
+            let y = (top + height as i32 - h_px - 64).max(top);
             let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
         }
         let _ = app.emit_to("bloop-toast", "toast-show", &payload);
@@ -1233,6 +1253,50 @@ impl AppState {
             help: SETTINGS_HELP.to_vec(),
         }
     }
+}
+
+pub fn ensure_region_selector_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window("region-selector") {
+        return Ok(existing);
+    }
+    tauri::WebviewWindowBuilder::new(
+        app,
+        "region-selector",
+        tauri::WebviewUrl::App("region.html".into()),
+    )
+    .title("bloop region screenshot")
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .resizable(false)
+    .visible(false)
+    .content_protected(true)
+    .build()
+    .map_err(|e| format!("failed to open region selector: {e}"))
+}
+
+pub fn ensure_toast_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window("bloop-toast") {
+        return Ok(existing);
+    }
+    tauri::WebviewWindowBuilder::new(
+        app,
+        "bloop-toast",
+        tauri::WebviewUrl::App("toast.html".into()),
+    )
+    .title("bloop notification")
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .focused(false)
+    .inner_size(360.0, 88.0)
+    .content_protected(true)
+    .shadow(true)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("failed to open toast window: {e}"))
 }
 
 pub fn resolve_display_info(display_id: u32, still: &CapturedStill) -> DisplayInfo {
@@ -1376,8 +1440,10 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("bloop-app-shot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let state = AppState::new_with_settings_path(root.clone(), root.join("settings.json"))
-            .expect("init app state");
+        let state = Arc::new(
+            AppState::new_with_settings_path(root.clone(), root.join("settings.json"))
+                .expect("init app state"),
+        );
 
         let still = CapturedStill {
             width: 4,
@@ -1396,6 +1462,7 @@ mod tests {
                     width: 2,
                     height: 2,
                 }),
+                None,
             )
             .expect("finalize screenshot");
         assert!(record.path.exists());
@@ -1412,6 +1479,63 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, record.id);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_hdr_screenshot_indexes_immediately_and_writes_hdr_master_async() {
+        use bloop_core::screenshot::StillPixelFormat;
+        use bloop_store::ColorFilter;
+
+        let root = std::env::temp_dir().join(format!("bloop-app-hdr-shot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = Arc::new(
+            AppState::new_with_settings_path(root.clone(), root.join("settings.json"))
+                .expect("init app state"),
+        );
+
+        let mut pixels = Vec::with_capacity(4 * 2 * 8);
+        for _ in 0..(4 * 2) {
+            pixels.extend_from_slice(&0x4100u16.to_le_bytes()); // 2.5
+            pixels.extend_from_slice(&0x3c00u16.to_le_bytes()); // 1.0
+            pixels.extend_from_slice(&0x3c00u16.to_le_bytes()); // 1.0
+            pixels.extend_from_slice(&0x3c00u16.to_le_bytes()); // 1.0
+        }
+        let still = CapturedStill {
+            width: 4,
+            height: 2,
+            format: StillPixelFormat::Rgba16FloatScrgb,
+            color: ColorInfo::hdr_pq_2020(1000.0),
+            sdr_white_nits: Some(200.0),
+            pixels,
+        };
+        let (record, _clipboard_ok) = state
+            .finalize_screenshot(still, None, None)
+            .expect("finalize HDR screenshot");
+        assert!(record.path.exists());
+        assert!(record.is_hdr);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut hdr_indexed = false;
+        while std::time::Instant::now() < deadline {
+            let listed = state
+                .store
+                .lock()
+                .unwrap()
+                .list_screenshots(ColorFilter::All)
+                .unwrap();
+            if let Some(found) = listed.iter().find(|s| s.id == record.id) {
+                if let Some(master) = &found.hdr_master_path {
+                    if master.exists() {
+                        hdr_indexed = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(hdr_indexed, "async HDR master was not written and indexed");
 
         let _ = std::fs::remove_dir_all(&root);
     }
