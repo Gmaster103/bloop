@@ -6,12 +6,17 @@ pub mod preset;
 pub mod queue;
 pub mod runner;
 pub mod tonemap;
+pub mod trim;
 
 pub use fit::{compute_fit, DiscordPlan, FitEstimate, UploadCapTable};
 pub use preset::{AudioMixOptions, ExportPreset};
 pub use queue::{ExportJobKind, ExportQueue, JobId, JobPriority, JobStatus};
 pub use runner::{
-    export_clip, extract_poster, ffmpeg_bin, ffprobe_bin, generate_proxy, probe_media, ExportError,
-    ExportResult, MediaProbe,
+    export_clip, export_clip_range, extract_poster, ffmpeg_bin, ffprobe_bin, generate_proxy,
+    probe_media, ExportError, ExportResult, MediaProbe,
 };
 pub use tonemap::{build_hdr_to_sdr_filter, build_sdr_scale_filter, TonemapConfig, TonemapCurve};
+pub use trim::{
+    default_trimmed_path, probe_keyframes, snap_start_to_keyframe, trim_clip, TrimMode, TrimRange,
+    TrimResult,
+};

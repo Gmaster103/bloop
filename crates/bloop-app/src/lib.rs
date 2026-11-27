@@ -66,6 +66,7 @@ pub fn run(initial_root: PathBuf) {
             commands::ensure_proxy,
             commands::compute_discord_fit,
             commands::start_export,
+            commands::trim_clip,
             commands::pick_export_path,
             commands::list_jobs,
             commands::set_allow_while_buffering,

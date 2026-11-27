@@ -7,8 +7,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::preset::ExportPreset;
-use crate::runner::{export_clip, extract_poster, generate_proxy};
+use crate::runner::{export_clip_range, extract_poster, generate_proxy};
 use crate::tonemap::TonemapConfig;
+use crate::trim::{trim_clip, TrimMode, TrimRange};
 
 /// Unique identifier for a queued background job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,6 +51,13 @@ pub enum ExportJobKind {
         input: PathBuf,
         output: PathBuf,
         preset: ExportPreset,
+        range: Option<TrimRange>,
+    },
+    Trim {
+        input: PathBuf,
+        output: PathBuf,
+        range: TrimRange,
+        mode: TrimMode,
     },
 }
 
@@ -316,7 +324,16 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
                 input,
                 output,
                 preset,
-            } => export_clip(&input, &output, &preset)
+                range,
+            } => export_clip_range(&input, &output, &preset, range)
+                .map(|r| JobStatus::Done(r.path))
+                .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
+            ExportJobKind::Trim {
+                input,
+                output,
+                range,
+                mode,
+            } => trim_clip(&input, &output, range, mode)
                 .map(|r| JobStatus::Done(r.path))
                 .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
         };

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, probe_media, AudioMixOptions, DiscordPlan, ExportPreset, FitEstimate, MediaProbe,
-    TonemapConfig, UploadCapTable,
+    compute_fit, default_trimmed_path, probe_media, AudioMixOptions, DiscordPlan, ExportPreset,
+    FitEstimate, MediaProbe, TonemapConfig, TrimRange, UploadCapTable,
 };
 use bloop_platform::list_displays as platform_list_displays;
 use bloop_store::{ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport};
@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::state::{
     default_export_path, AppInfoDto, AppState, CaptureStartConfigDto, CaptureStatusDto,
-    DisplayDto, ExportPresetKindDto, ExportRequestDto, JobRecord,
+    DisplayDto, ExportPresetKindDto, ExportRequestDto, JobRecord, TrimRequestDto,
 };
 
 #[tauri::command]
@@ -227,6 +227,7 @@ pub async fn compute_discord_fit(
     plan: DiscordPlan,
     audio_bps: Option<u64>,
     custom_caps: Option<UploadCapTable>,
+    range: Option<TrimRange>,
 ) -> Result<FitEstimate, String> {
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
@@ -237,12 +238,19 @@ pub async fn compute_discord_fit(
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("clip {clip_id} not found"))?
         };
-        let duration_s = if clip.duration_ns > 0 {
+        let total_duration_s = if clip.duration_ns > 0 {
             (clip.duration_ns as f64) / 1_000_000_000.0
         } else {
             probe_media(&clip.path)
                 .map(|p| p.duration_s)
                 .unwrap_or(0.1)
+        };
+        let duration_s = match range {
+            Some(r) => r
+                .clamped_to(total_duration_s)
+                .map_err(|e| e.to_string())?
+                .duration_s(),
+            None => total_duration_s,
         };
         let caps = custom_caps.unwrap_or_default();
         let cap_bytes = caps.cap_for(&plan);
@@ -271,6 +279,17 @@ pub async fn start_export(
                 .ok_or_else(|| format!("clip {} not found", request.clip_id))?
         };
 
+        let total_duration_s = if clip.duration_ns > 0 {
+            (clip.duration_ns as f64) / 1_000_000_000.0
+        } else {
+            probe_media(&clip.path).map_or(0.1, |p| p.duration_s)
+        };
+        let range = match request.range {
+            Some(r) => Some(r.clamped_to(total_duration_s).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let effective_duration_s = range.map_or(total_duration_s, |r| r.duration_s());
+
         let tonemap = TonemapConfig {
             peak_nits: clip.peak_nits.unwrap_or(1000.0),
             sdr_white_nits: request
@@ -293,15 +312,10 @@ pub async fn start_export(
                     plan = DiscordPlan::Custom(mib.max(1) * 1024 * 1024);
                 }
                 let caps = UploadCapTable::default();
-                let duration_s = if clip.duration_ns > 0 {
-                    (clip.duration_ns as f64) / 1_000_000_000.0
-                } else {
-                    probe_media(&clip.path).map_or(0.1, |p| p.duration_s)
-                };
-                let fit = compute_fit(duration_s, caps.cap_for(&plan), DEFAULT_AUDIO_BPS);
+                let fit = compute_fit(effective_duration_s, caps.cap_for(&plan), DEFAULT_AUDIO_BPS);
                 if !fit.fits_whole_clip {
                     return Err(format!(
-                        "Clip ({:.1}s) exceeds the selected Discord upload limit (max {:.1}s at quality floor). Pick a larger plan.",
+                        "Selected window ({:.1}s) exceeds the Discord upload limit (max {:.1}s at quality floor). Narrow the In/Out window or pick a larger plan.",
                         fit.clip_duration_s, fit.floor_fit_s
                     ));
                 }
@@ -364,10 +378,48 @@ pub async fn start_export(
             .map(PathBuf::from)
             .unwrap_or_else(|| default_export_path(&clip.path, default_suffix));
 
-        Ok(state_clone.enqueue_export(&clip, output_path, preset, label))
+        Ok(state_clone.enqueue_export(&clip, output_path, preset, range, label))
     })
     .await
     .map_err(|e| format!("export start failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn trim_clip(
+    state: State<'_, Arc<AppState>>,
+    request: TrimRequestDto,
+) -> Result<JobRecord, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .get_clip(request.clip_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("clip {} not found", request.clip_id))?
+        };
+        let total_duration_s = if clip.duration_ns > 0 {
+            (clip.duration_ns as f64) / 1_000_000_000.0
+        } else {
+            probe_media(&clip.path).map_or(0.0, |p| p.duration_s)
+        };
+        let range = TrimRange::new(request.start_s, request.end_s)
+            .and_then(|r| r.clamped_to(total_duration_s))
+            .map_err(|e| e.to_string())?;
+        let output_path = request
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_trimmed_path(&clip.path));
+        if output_path == clip.path {
+            return Err("trimmed output path must differ from the original master".to_string());
+        }
+        Ok(state_clone.enqueue_trim(&clip, output_path, range, request.mode))
+    })
+    .await
+    .map_err(|e| format!("trim start failed: {e}"))?
 }
 
 #[tauri::command]

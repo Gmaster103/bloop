@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::fit::{compute_fit, FitEstimate, DEFAULT_AUDIO_BPS};
 use crate::preset::{AudioMixOptions, ExportPreset};
 use crate::tonemap::{build_hdr_to_sdr_filter, build_sdr_scale_filter, TonemapConfig};
+use crate::trim::TrimRange;
 
 /// Probed properties of an MKV master or MP4 clip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -268,13 +269,34 @@ pub fn export_clip(
     output: &Path,
     preset: &ExportPreset,
 ) -> Result<ExportResult, ExportError> {
+    export_clip_range(input, output, preset, None)
+}
+
+/// Export `input` (or an optional `[start_s, end_s]` window) to `output` according to `preset`.
+pub fn export_clip_range(
+    input: &Path,
+    output: &Path,
+    preset: &ExportPreset,
+    range: Option<TrimRange>,
+) -> Result<ExportResult, ExportError> {
     ensure_parent_dir(output)?;
     let probe = probe_media(input)?;
+    let clamped_range = match range {
+        Some(r) => Some(r.clamped_to(probe.duration_s)?),
+        None => None,
+    };
+    let effective_duration_s = clamped_range.map_or(probe.duration_s, |r| r.duration_s());
     let temp = temp_sibling(output);
 
     let mut cmd = Command::new(ffmpeg_bin());
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(input);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if let Some(r) = clamped_range {
+        cmd.args(["-ss", &format!("{:.6}", r.start_s)]);
+    }
+    cmd.arg("-i").arg(input);
+    if let Some(r) = clamped_range {
+        cmd.args(["-t", &format!("{:.6}", r.duration_s())]);
+    }
 
     let fit = match preset {
         ExportPreset::Discord {
@@ -291,7 +313,7 @@ pub fn export_clip(
             } else {
                 audio.audio_bitrate_bps.max(DEFAULT_AUDIO_BPS)
             };
-            let estimate = compute_fit(probe.duration_s, cap_bytes, audio_bps);
+            let estimate = compute_fit(effective_duration_s, cap_bytes, audio_bps);
             if !estimate.fits_whole_clip {
                 return Err(ExportError::ExceedsUploadCap(estimate));
             }
@@ -304,8 +326,8 @@ pub fn export_clip(
             apply_filters_and_audio(&mut cmd, Some(&vf), probe.audio_streams, audio);
 
             let vb = estimate.recommended_video_bps.to_string();
-            let maxrate = (estimate.recommended_video_bps * 12 / 10).to_string();
-            let bufsize = (estimate.recommended_video_bps * 2).to_string();
+            let maxrate = (estimate.recommended_video_bps * 105 / 100).to_string();
+            let bufsize = estimate.recommended_video_bps.to_string();
             cmd.args([
                 "-c:v",
                 "libx264",
@@ -340,6 +362,9 @@ pub fn export_clip(
             if *passthrough_hdr && probe.is_hdr && probe.video_codec == "hevc" {
                 apply_filters_and_audio(&mut cmd, None, probe.audio_streams, audio);
                 cmd.args(["-c:v", "copy", "-tag:v", "hvc1", "-movflags", "+faststart"]);
+                if clamped_range.is_some() {
+                    cmd.args(["-avoid_negative_ts", "make_zero"]);
+                }
             } else {
                 let vf = if probe.is_hdr {
                     build_hdr_to_sdr_filter(tonemap, None)
@@ -385,6 +410,9 @@ pub fn export_clip(
                 }
                 apply_filters_and_audio(&mut cmd, None, probe.audio_streams, audio);
                 cmd.args(["-c:v", "copy", "-tag:v", "hvc1", "-movflags", "+faststart"]);
+                if clamped_range.is_some() {
+                    cmd.args(["-avoid_negative_ts", "make_zero"]);
+                }
             } else {
                 let vf = if probe.is_hdr {
                     build_hdr_to_sdr_filter(tonemap, *max_height)
@@ -423,7 +451,7 @@ pub fn export_clip(
 
     let bytes = fs::metadata(output)?.len();
     let final_probe = probe_media(output).ok();
-    let duration_s = final_probe.map_or(probe.duration_s, |p| p.duration_s);
+    let duration_s = final_probe.map_or(effective_duration_s, |p| p.duration_s);
 
     Ok(ExportResult {
         path: output.to_path_buf(),
@@ -508,7 +536,7 @@ fn apply_filters_and_audio(
     }
 }
 
-fn ensure_parent_dir(output: &Path) -> io::Result<()> {
+pub(crate) fn ensure_parent_dir(output: &Path) -> io::Result<()> {
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -518,7 +546,7 @@ fn ensure_parent_dir(output: &Path) -> io::Result<()> {
 }
 
 /// Temporary file keeping the original extension so FFmpeg infers the container.
-fn temp_sibling(output: &Path) -> PathBuf {
+pub(crate) fn temp_sibling(output: &Path) -> PathBuf {
     let stem = output
         .file_stem()
         .and_then(|s| s.to_str())
@@ -527,7 +555,11 @@ fn temp_sibling(output: &Path) -> PathBuf {
     output.with_file_name(format!("{stem}.bloop-tmp.{ext}"))
 }
 
-fn run_atomic_ffmpeg(mut cmd: Command, temp: &Path, output: &Path) -> Result<(), ExportError> {
+pub(crate) fn run_atomic_ffmpeg(
+    mut cmd: Command,
+    temp: &Path,
+    output: &Path,
+) -> Result<(), ExportError> {
     let result = cmd.output();
     match result {
         Ok(out) if out.status.success() => {

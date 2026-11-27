@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use bloop_export::{
-    export_clip, extract_poster, ffmpeg_bin, ffprobe_bin, generate_proxy, probe_media,
-    AudioMixOptions, DiscordPlan, ExportError, ExportJobKind, ExportPreset, ExportQueue,
-    JobPriority, JobStatus, TonemapConfig, UploadCapTable,
+    export_clip, export_clip_range, extract_poster, ffmpeg_bin, ffprobe_bin, generate_proxy,
+    probe_keyframes, probe_media, trim_clip, AudioMixOptions, DiscordPlan, ExportError,
+    ExportJobKind, ExportPreset, ExportQueue, JobPriority, JobStatus, TonemapConfig, TrimMode,
+    TrimRange, UploadCapTable,
 };
 
 fn workdir(name: &str) -> PathBuf {
@@ -290,4 +291,164 @@ fn export_queue_emits_status_transitions_via_listener() {
         .map(|(_, s)| s.clone())
         .collect();
     assert_eq!(events, vec!["paused", "queued", "running", "done"]);
+}
+
+/// Generate a 4-second 10-bit HEVC HDR MKV with 1s keyframes and titled `System` + `Mic` stems.
+fn generate_4s_hdr_master_with_sidecar(path: &Path) {
+    let output = Command::new(ffmpeg_bin())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=4",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:a:0",
+            "-metadata:s:a:0",
+            "title=System",
+            "-metadata:s:a:1",
+            "title=Mic",
+            "-vf",
+            "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "log-level=error:keyint=30:min-keyint=30:scenecut=0:bframes=0",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            "-c:a",
+            "libopus",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+        ])
+        .arg(path)
+        .output()
+        .expect("invoke ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg 4s fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    fs::write(
+        path.with_extension("bloop.json"),
+        r#"{"color":{"primaries":"bt2020","transfer":"pq","matrix":"bt2020nc","range":"limited","peak_nits":1000.0},"start_ns":5000000000,"duration_ns":4000000000,"truncated":false}"#,
+    )
+    .expect("write sidecar");
+}
+
+#[test]
+fn trims_hdr_master_fast_and_exact_and_exports_discord_subrange() {
+    let dir = workdir("trim");
+    let master = dir.join("master.mkv");
+    generate_4s_hdr_master_with_sidecar(&master);
+    let orig_bytes = fs::metadata(&master).unwrap().len();
+
+    let keyframes = probe_keyframes(&master).expect("probe keyframes");
+    assert!(
+        keyframes.len() >= 3,
+        "expected >=3 keyframes in 4s 1s-GOP fixture, got {keyframes:?}"
+    );
+
+    // Refuses overwriting the original master.
+    let overwrite = trim_clip(
+        &master,
+        &master,
+        TrimRange::new(1.0, 2.5).unwrap(),
+        TrimMode::Fast,
+    );
+    assert!(matches!(overwrite, Err(ExportError::Unsupported(_))));
+
+    // 1. Fast keyframe-snapped stream-copy trim.
+    let fast_out = dir.join("master.fast.mkv");
+    let fast_res = trim_clip(
+        &master,
+        &fast_out,
+        TrimRange::new(1.4, 3.4).unwrap(),
+        TrimMode::Fast,
+    )
+    .expect("fast trim succeeds");
+    assert!(fast_res.actual_start_s <= 1.4 + 0.001);
+    assert_decodes_cleanly(&fast_out);
+    let fast_probe = probe_media(&fast_out).expect("probe fast trim");
+    assert!(fast_probe.is_hdr);
+    assert_eq!(fast_probe.video_codec, "hevc");
+    assert_eq!(fast_probe.audio_streams, 2);
+    assert_eq!(fast_probe.audio_stream_titles, vec!["System", "Mic"]);
+    assert!(fast_out.with_extension("bloop.json").exists());
+
+    // 2. Exact frame-accurate re-encode trim preserving 10-bit PQ HDR + stems.
+    let exact_out = dir.join("master.exact.mkv");
+    let exact_res = trim_clip(
+        &master,
+        &exact_out,
+        TrimRange::new(1.4, 2.9).unwrap(),
+        TrimMode::Exact,
+    )
+    .expect("exact trim succeeds");
+    assert!((exact_res.duration_s - 1.5).abs() < 0.35);
+    assert_decodes_cleanly(&exact_out);
+    let exact_info = ffprobe_summary(&exact_out);
+    assert!(exact_info.contains("pix_fmt=yuv420p10le"));
+    assert!(exact_info.contains("color_transfer=smpte2084"));
+    assert!(exact_info.contains("color_primaries=bt2020"));
+    assert_eq!(exact_info.matches("codec_type=audio").count(), 2);
+    assert!(exact_out.with_extension("bloop.json").exists());
+
+    // Original master remains completely untouched.
+    assert_eq!(fs::metadata(&master).unwrap().len(), orig_bytes);
+
+    // 3. Range-aware Discord export: a 600 KiB cap rejects the 4s clip (max ~3.6s at floor)
+    // but fits a 1.5s window cleanly.
+    let tight_preset = ExportPreset::Discord {
+        plan: DiscordPlan::Custom(600 * 1024),
+        caps: UploadCapTable::default(),
+        tonemap: TonemapConfig::default(),
+        audio: AudioMixOptions::default(),
+    };
+    assert!(matches!(
+        export_clip(&master, &dir.join("discord_full.mp4"), &tight_preset),
+        Err(ExportError::ExceedsUploadCap(_))
+    ));
+
+    let subrange_out = dir.join("discord_subrange.mp4");
+    let subrange_res = export_clip_range(
+        &master,
+        &subrange_out,
+        &tight_preset,
+        Some(TrimRange::new(1.0, 2.5).unwrap()),
+    )
+    .expect("1.5s subrange fits tight Discord cap");
+    assert!(
+        subrange_res.bytes <= 600 * 1024,
+        "expected <= {} bytes, got {}",
+        600 * 1024,
+        subrange_res.bytes
+    );
+    assert_decodes_cleanly(&subrange_out);
 }

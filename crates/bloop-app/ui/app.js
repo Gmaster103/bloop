@@ -14,6 +14,11 @@ const state = {
   captureStatus: null,
   allowWhileBuffering: false,
   libraryRoot: "",
+  trimDurationS: 0,
+  trimStartS: 0,
+  trimEndS: 0,
+  lastFitEstimate: null,
+  previewBoundStop: false,
 };
 
 const el = (id) => document.getElementById(id);
@@ -24,6 +29,73 @@ function formatDuration(ns, fallbackS = 0) {
   const m = Math.floor(secs / 60);
   const s = secs % 60;
   return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function formatTimestamp(secs) {
+  const s = Math.max(0, secs || 0);
+  const m = Math.floor(s / 60);
+  const rem = (s % 60).toFixed(1).padStart(4, "0");
+  return `${m}:${rem}`;
+}
+
+function isWindowNarrowed() {
+  if (state.trimDurationS <= 0.1) return false;
+  return state.trimStartS > 0.05 || state.trimEndS < state.trimDurationS - 0.05;
+}
+
+function activeTrimRangePayload() {
+  if (!isWindowNarrowed()) return null;
+  return {
+    start_s: Number(state.trimStartS.toFixed(3)),
+    end_s: Number(state.trimEndS.toFixed(3)),
+  };
+}
+
+function initTrimBounds(durationS) {
+  const safeDur = Math.max(0.1, durationS || 0.1);
+  state.trimDurationS = safeDur;
+  state.trimStartS = 0;
+  state.trimEndS = safeDur;
+  state.previewBoundStop = false;
+
+  const inSlider = el("trim-in-slider");
+  const outSlider = el("trim-out-slider");
+  inSlider.max = String(safeDur);
+  outSlider.max = String(safeDur);
+  inSlider.value = "0";
+  outSlider.value = String(safeDur);
+  updateTrimUI();
+}
+
+function updateTrimUI() {
+  const dur = Math.max(0.1, state.trimDurationS || 0.1);
+  const inPct = Math.max(0, Math.min(100, (state.trimStartS / dur) * 100));
+  const outPct = Math.max(inPct, Math.min(100, (state.trimEndS / dur) * 100));
+  const fill = el("trim-track-fill");
+  fill.style.left = `${inPct}%`;
+  fill.style.width = `${Math.max(0, outPct - inPct)}%`;
+
+  const winDur = Math.max(0, state.trimEndS - state.trimStartS);
+  const narrowed = isWindowNarrowed();
+  el("trim-window-readout").textContent = narrowed
+    ? `${formatTimestamp(state.trimStartS)} → ${formatTimestamp(state.trimEndS)} (${winDur.toFixed(1)}s)`
+    : `Full clip (${dur.toFixed(1)}s)`;
+
+  el("btn-save-trim").disabled = !narrowed || winDur <= 0.1;
+
+  const badge = el("export-window-badge");
+  badge.classList.toggle("hidden", !narrowed);
+  if (narrowed) {
+    el("export-window-text").textContent = `Window (${winDur.toFixed(1)}s)`;
+  }
+}
+
+let fitDebounceTimer = null;
+function scheduleRefreshFit() {
+  clearTimeout(fitDebounceTimer);
+  fitDebounceTimer = setTimeout(() => {
+    refreshDiscordFit();
+  }, 80);
 }
 
 function formatBytes(bytes) {
@@ -271,6 +343,7 @@ async function selectClip(clipId) {
   updateInspectorPreview(clip);
   updateOutputPathDefault(clip);
   updatePresetVisibility(clip);
+  initTrimBounds(clip.duration_ns > 0 ? clip.duration_ns / 1e9 : 1);
 
   // Trigger async proxy generation if needed and probe media stems.
   invoke("ensure_proxy", { clipId: clip.id }).catch((e) => console.error(e));
@@ -278,6 +351,9 @@ async function selectClip(clipId) {
     const probe = await invoke("probe_clip", { clipId: clip.id });
     if (state.selectedClipId !== clip.id) return;
     state.selectedProbe = probe;
+    if (probe.duration_s > 0.1) {
+      initTrimBounds(probe.duration_s);
+    }
     el("inspector-meta").textContent = `${probe.width}×${probe.height} · ${probe.video_codec.toUpperCase()} · ${
       probe.is_hdr ? "HDR PQ" : "SDR"
     } · ${formatDuration(0, probe.duration_s)} · ${probe.audio_streams} audio`;
@@ -433,26 +509,29 @@ async function refreshDiscordFit() {
       plan: currentDiscordPlanPayload(),
       audioBps: null,
       customCaps: null,
+      range: activeTrimRangePayload(),
     });
+    state.lastFitEstimate = fit;
     el("fit-native").textContent = `${fit.native_fit_s.toFixed(1)}s`;
     el("fit-step").textContent = `${fit.step_down_fit_s.toFixed(1)}s`;
     el("fit-floor").textContent = `${fit.floor_fit_s.toFixed(1)}s`;
 
     const warning = el("fit-warning");
+    const warningText = el("fit-warning-text");
     const summary = el("fit-summary");
     if (fit.fits_whole_clip) {
       warning.classList.add("hidden");
-      summary.textContent = `Fits whole ${fit.clip_duration_s.toFixed(
+      summary.textContent = `Fits ${fit.clip_duration_s.toFixed(
         1
-      )}s clip at ${fit.recommended_height}p · ${(fit.recommended_video_bps / 1e6).toFixed(2)} Mbps.`;
+      )}s selection at ${fit.recommended_height}p · ${(fit.recommended_video_bps / 1e6).toFixed(2)} Mbps.`;
       el("btn-run-export").disabled = false;
     } else {
       warning.classList.remove("hidden");
-      warning.textContent = `This clip is ${fit.clip_duration_s.toFixed(
+      warningText.textContent = `Selected window is ${fit.clip_duration_s.toFixed(
         1
-      )}s, which exceeds the plan limit (max ${fit.floor_fit_s.toFixed(
+      )}s, exceeding the plan limit (max ${fit.floor_fit_s.toFixed(
         1
-      )}s at the 1.2 Mbps quality floor). Choose a higher plan; trim-to-fit arrives in M4.`;
+      )}s at the 1.2 Mbps floor). Slide the In/Out handles or snap the window to fit.`;
       summary.textContent = "Export blocked so bloop never silently degrades video below the quality floor.";
       el("btn-run-export").disabled = true;
     }
@@ -765,6 +844,110 @@ function bindEvents() {
     }
   });
 
+  el("trim-in-slider").addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    state.trimStartS = Math.min(val, Math.max(0, state.trimEndS - 0.1));
+    e.target.value = String(state.trimStartS);
+    const video = el("preview-video");
+    if (!video.classList.contains("hidden") && Number.isFinite(video.duration)) {
+      video.currentTime = state.trimStartS;
+    }
+    updateTrimUI();
+    scheduleRefreshFit();
+  });
+
+  el("trim-out-slider").addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    state.trimEndS = Math.max(val, Math.min(state.trimDurationS, state.trimStartS + 0.1));
+    e.target.value = String(state.trimEndS);
+    const video = el("preview-video");
+    if (!video.classList.contains("hidden") && Number.isFinite(video.duration)) {
+      video.currentTime = state.trimEndS;
+    }
+    updateTrimUI();
+    scheduleRefreshFit();
+  });
+
+  el("btn-set-in").addEventListener("click", () => {
+    const video = el("preview-video");
+    const t = !video.classList.contains("hidden") ? video.currentTime : 0;
+    state.trimStartS = Math.max(0, Math.min(t, state.trimEndS - 0.1));
+    el("trim-in-slider").value = String(state.trimStartS);
+    updateTrimUI();
+    scheduleRefreshFit();
+  });
+
+  el("btn-set-out").addEventListener("click", () => {
+    const video = el("preview-video");
+    const t = !video.classList.contains("hidden") ? video.currentTime : state.trimDurationS;
+    state.trimEndS = Math.min(state.trimDurationS, Math.max(t, state.trimStartS + 0.1));
+    el("trim-out-slider").value = String(state.trimEndS);
+    updateTrimUI();
+    scheduleRefreshFit();
+  });
+
+  el("btn-preview-window").addEventListener("click", () => {
+    const video = el("preview-video");
+    if (video.classList.contains("hidden")) {
+      showToast("Preview proxy not ready", "Wait for the 720p proxy before scrubbing.");
+      return;
+    }
+    state.previewBoundStop = true;
+    video.currentTime = state.trimStartS;
+    video.play().catch(() => {});
+  });
+
+  el("preview-video").addEventListener("timeupdate", () => {
+    const video = el("preview-video");
+    if (state.previewBoundStop && video.currentTime >= state.trimEndS) {
+      video.pause();
+      state.previewBoundStop = false;
+    }
+  });
+
+  const resetTrimWindow = () => {
+    initTrimBounds(state.trimDurationS);
+    refreshDiscordFit();
+  };
+  el("btn-reset-window").addEventListener("click", resetTrimWindow);
+  el("btn-export-full-clip").addEventListener("click", resetTrimWindow);
+
+  el("btn-snap-fit").addEventListener("click", () => {
+    const fit = state.lastFitEstimate;
+    if (!fit || fit.floor_fit_s <= 0.2) return;
+    const maxWindow = Math.max(0.2, fit.floor_fit_s - 0.2);
+    let newEnd = state.trimStartS + maxWindow;
+    if (newEnd > state.trimDurationS) {
+      newEnd = state.trimDurationS;
+      state.trimStartS = Math.max(0, newEnd - maxWindow);
+      el("trim-in-slider").value = String(state.trimStartS);
+    }
+    state.trimEndS = newEnd;
+    el("trim-out-slider").value = String(state.trimEndS);
+    updateTrimUI();
+    refreshDiscordFit();
+  });
+
+  el("btn-save-trim").addEventListener("click", async () => {
+    if (state.selectedClipId === null || !isWindowNarrowed()) return;
+    const modeEl = document.querySelector("input[name='trim-mode']:checked");
+    const mode = modeEl ? modeEl.value : "fast";
+    try {
+      const job = await invoke("trim_clip", {
+        request: {
+          clip_id: state.selectedClipId,
+          start_s: Number(state.trimStartS.toFixed(3)),
+          end_s: Number(state.trimEndS.toFixed(3)),
+          mode,
+          output_path: null,
+        },
+      });
+      showToast("Trim queued", `${job.label} → ${job.output_path}`);
+    } catch (err) {
+      showToast("Trim failed", String(err), { error: true });
+    }
+  });
+
   el("btn-run-export").addEventListener("click", async () => {
     const clip = state.clips.find((c) => c.id === state.selectedClipId);
     if (!clip) return;
@@ -796,6 +979,7 @@ function bindEvents() {
       sdr_white_nits: Number(el("tonemap-sdr-white").value) || 203,
       stem_gains: stemGains,
       preserve_stems: el("audio-preserve-stems").checked,
+      range: activeTrimRangePayload(),
     };
 
     try {
@@ -868,6 +1052,18 @@ async function init() {
       actionLabel: "Inspect",
       onAction: () => selectClip(clip.id),
     });
+  });
+  await listen("clip-trimmed", async (event) => {
+    const clip = event.payload.clip;
+    await refreshLibrary();
+    showToast("Trimmed master saved", `${clip.title} (${clip.is_hdr ? "HDR" : "SDR"})`, {
+      actionLabel: "Inspect",
+      onAction: () => selectClip(clip.id),
+    });
+  });
+  await listen("trim-failed", (event) => {
+    const p = event.payload;
+    showToast("Trim failed", `${p.clip_title}: ${p.error}`, { error: true });
   });
   await listen("export-finished", (event) => {
     const p = event.payload;

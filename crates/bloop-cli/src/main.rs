@@ -19,8 +19,8 @@ use bloop_core::pipeline::{
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, export_clip, generate_proxy, probe_media, AudioMixOptions, DiscordPlan,
-    ExportPreset, TonemapConfig, UploadCapTable,
+    compute_fit, default_trimmed_path, export_clip_range, generate_proxy, probe_media, trim_clip,
+    AudioMixOptions, DiscordPlan, ExportPreset, TonemapConfig, TrimMode, TrimRange, UploadCapTable,
 };
 use bloop_hotkeys::{parse_bind, Action, ActionReceiver, HotkeyListener};
 use bloop_platform::{list_displays, CaptureSource, D3d11SurfacePool, WasapiAudioSource};
@@ -66,6 +66,18 @@ struct ExportArgs {
     preset: ExportPresetFlag,
     plan: DiscordPlan,
     sdr_white_nits: f32,
+    start_s: Option<f64>,
+    end_s: Option<f64>,
+}
+
+#[derive(Debug, PartialEq)]
+struct TrimArgs {
+    help: bool,
+    input: PathBuf,
+    output: Option<PathBuf>,
+    start_s: f64,
+    end_s: f64,
+    mode: TrimMode,
 }
 
 #[derive(Debug, PartialEq)]
@@ -92,6 +104,24 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             return match run_export(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => code,
+            };
+        }
+        Some("trim") => {
+            let args = match parse_trim_args(&raw[1..]) {
+                Ok(args) => args,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    eprintln!("run `bloop trim --help` for usage");
+                    return ExitCode::from(2);
+                }
+            };
+            if args.help {
+                print_trim_help();
+                return ExitCode::SUCCESS;
+            }
+            return match run_trim(args) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(code) => code,
             };
@@ -628,6 +658,7 @@ bloop — headless HDR/SDR replay buffer
 USAGE:
     bloop --headless [OPTIONS]
     bloop export --in <file.mkv> --preset <discord|youtube|proxy> [OPTIONS]
+    bloop trim --in <file.mkv> --start <secs> --end <secs> [--mode fast|exact] [--out <file.mkv>]
     bloop library [--out <dir>] [--filter <all|hdr|sdr>]
 
 OPTIONS:
@@ -665,7 +696,27 @@ OPTIONS:
     --plan <free|nitro-basic|nitro>
                                    Discord upload plan (default: free)
     --out <file.mp4>               Destination MP4 path (default: sibling file)
+    --start <secs>                 Optional start timestamp in seconds
+    --end <secs>                   Optional end timestamp in seconds
     --sdr-white <nits>             Desktop SDR white level in nits (default: 203)
+    -h, --help                     Print this help message"
+    );
+}
+
+fn print_trim_help() {
+    println!(
+        "\
+bloop trim — cut an MKV master into a new MKV clip without modifying the original
+
+USAGE:
+    bloop trim --in <file.mkv> --start <secs> --end <secs> [OPTIONS]
+
+OPTIONS:
+    --in <file.mkv>                Input MKV master path
+    --start <secs>                 Window start timestamp in seconds
+    --end <secs>                   Window end timestamp in seconds
+    --mode <fast|exact>            fast = keyframe-snapped stream copy (default); exact = re-encode
+    --out <file.mkv>               Destination MKV path (default: sibling .trim.mkv)
     -h, --help                     Print this help message"
     );
 }
@@ -725,6 +776,8 @@ fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
     let mut preset = ExportPresetFlag::Discord;
     let mut plan = DiscordPlan::Free;
     let mut sdr_white_nits = 203.0_f32;
+    let mut start_s: Option<f64> = None;
+    let mut end_s: Option<f64> = None;
 
     let mut index = 0;
     while index < raw.len() {
@@ -763,6 +816,22 @@ fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
                     .parse::<f32>()
                     .map_err(|_| format!("invalid --sdr-white value `{value}`"))?;
             }
+            "--start" => {
+                let value = next_value(raw, &mut index, "--start")?;
+                start_s = Some(
+                    value
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid --start value `{value}`"))?,
+                );
+            }
+            "--end" => {
+                let value = next_value(raw, &mut index, "--end")?;
+                end_s = Some(
+                    value
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid --end value `{value}`"))?,
+                );
+            }
             other => return Err(format!("unknown flag `{other}`")),
         }
     }
@@ -775,6 +844,8 @@ fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
             preset,
             plan,
             sdr_white_nits,
+            start_s,
+            end_s,
         });
     }
 
@@ -786,6 +857,81 @@ fn parse_export_args(raw: &[String]) -> Result<ExportArgs, String> {
         preset,
         plan,
         sdr_white_nits,
+        start_s,
+        end_s,
+    })
+}
+
+fn parse_trim_args(raw: &[String]) -> Result<TrimArgs, String> {
+    let mut help = false;
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut start_s: Option<f64> = None;
+    let mut end_s: Option<f64> = None;
+    let mut mode = TrimMode::Fast;
+
+    let mut index = 0;
+    while index < raw.len() {
+        match raw[index].as_str() {
+            "-h" | "--help" => {
+                help = true;
+                index += 1;
+            }
+            "--in" => {
+                input = Some(PathBuf::from(next_value(raw, &mut index, "--in")?));
+            }
+            "--out" => {
+                output = Some(PathBuf::from(next_value(raw, &mut index, "--out")?));
+            }
+            "--start" => {
+                let value = next_value(raw, &mut index, "--start")?;
+                start_s = Some(
+                    value
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid --start value `{value}`"))?,
+                );
+            }
+            "--end" => {
+                let value = next_value(raw, &mut index, "--end")?;
+                end_s = Some(
+                    value
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid --end value `{value}`"))?,
+                );
+            }
+            "--mode" => {
+                let value = next_value(raw, &mut index, "--mode")?;
+                mode = match value {
+                    "fast" => TrimMode::Fast,
+                    "exact" => TrimMode::Exact,
+                    other => return Err(format!("unknown --mode `{other}`")),
+                };
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+
+    if help {
+        return Ok(TrimArgs {
+            help: true,
+            input: PathBuf::new(),
+            output: None,
+            start_s: 0.0,
+            end_s: 0.0,
+            mode,
+        });
+    }
+
+    let input = input.ok_or_else(|| "missing required `--in <file.mkv>`".to_string())?;
+    let start_s = start_s.ok_or_else(|| "missing required `--start <secs>`".to_string())?;
+    let end_s = end_s.ok_or_else(|| "missing required `--end <secs>`".to_string())?;
+    Ok(TrimArgs {
+        help: false,
+        input,
+        output,
+        start_s,
+        end_s,
+        mode,
     })
 }
 
@@ -843,6 +989,21 @@ fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
         ..TonemapConfig::default()
     };
 
+    let range = if args.start_s.is_some() || args.end_s.is_some() {
+        let start = args.start_s.unwrap_or(0.0);
+        let end = args.end_s.unwrap_or(probe.duration_s);
+        let parsed = TrimRange::new(start, end)
+            .and_then(|r| r.clamped_to(probe.duration_s))
+            .map_err(|error| {
+                eprintln!("export failed: {error}");
+                ExitCode::from(2)
+            })?;
+        Some(parsed)
+    } else {
+        None
+    };
+    let effective_duration_s = range.map_or(probe.duration_s, |r| r.duration_s());
+
     match args.preset {
         ExportPresetFlag::Proxy => {
             generate_proxy(&args.input, &out_path, probe.is_hdr, &tonemap).map_err(|error| {
@@ -864,7 +1025,7 @@ fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
             } else {
                 DEFAULT_AUDIO_BPS
             };
-            let fit = compute_fit(probe.duration_s, caps.cap_for(&args.plan), audio_bps);
+            let fit = compute_fit(effective_duration_s, caps.cap_for(&args.plan), audio_bps);
             println!(
                 "fit usable_bytes={} native_fit_s={:.1} step_down_fit_s={:.1} floor_fit_s={:.1} fits={}",
                 fit.usable_bytes,
@@ -873,7 +1034,7 @@ fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
                 fit.floor_fit_s,
                 fit.fits_whole_clip
             );
-            let res = export_clip(
+            let res = export_clip_range(
                 &args.input,
                 &out_path,
                 &ExportPreset::Discord {
@@ -882,6 +1043,7 @@ fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
                     tonemap,
                     audio: AudioMixOptions::default(),
                 },
+                range,
             )
             .map_err(|error| {
                 eprintln!("export failed: {error}");
@@ -895,7 +1057,7 @@ fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
             );
         }
         ExportPresetFlag::YouTube => {
-            let res = export_clip(
+            let res = export_clip_range(
                 &args.input,
                 &out_path,
                 &ExportPreset::YouTube {
@@ -903,6 +1065,7 @@ fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
                     tonemap,
                     audio: AudioMixOptions::default(),
                 },
+                range,
             )
             .map_err(|error| {
                 eprintln!("export failed: {error}");
@@ -916,6 +1079,29 @@ fn run_export(args: ExportArgs) -> Result<(), ExitCode> {
             );
         }
     }
+    Ok(())
+}
+
+fn run_trim(args: TrimArgs) -> Result<(), ExitCode> {
+    let range = TrimRange::new(args.start_s, args.end_s).map_err(|error| {
+        eprintln!("trim failed: {error}");
+        ExitCode::from(2)
+    })?;
+    let out_path = args
+        .output
+        .unwrap_or_else(|| default_trimmed_path(&args.input));
+    let res = trim_clip(&args.input, &out_path, range, args.mode).map_err(|error| {
+        eprintln!("trim failed: {error}");
+        ExitCode::from(1)
+    })?;
+    println!(
+        "trimmed={} mode={} start_s={:.3} duration_s={:.3} bytes={}",
+        res.path.display(),
+        res.mode.as_str(),
+        res.actual_start_s,
+        res.duration_s,
+        res.bytes
+    );
     Ok(())
 }
 
@@ -1059,12 +1245,34 @@ mod tests {
             "nitro-basic",
             "--sdr-white",
             "240",
+            "--start",
+            "1.5",
+            "--end",
+            "11.5",
         ]))
         .expect("export subcommand parses");
         assert_eq!(exp.input, PathBuf::from("D:\\clips\\test.mkv"));
         assert_eq!(exp.preset, ExportPresetFlag::Discord);
         assert_eq!(exp.plan, DiscordPlan::NitroBasic);
         assert!((exp.sdr_white_nits - 240.0).abs() < 1e-4);
+        assert_eq!(exp.start_s, Some(1.5));
+        assert_eq!(exp.end_s, Some(11.5));
+
+        let trim = parse_trim_args(&strings(&[
+            "--in",
+            "D:\\clips\\test.mkv",
+            "--start",
+            "2.0",
+            "--end",
+            "9.5",
+            "--mode",
+            "exact",
+        ]))
+        .expect("trim subcommand parses");
+        assert_eq!(trim.input, PathBuf::from("D:\\clips\\test.mkv"));
+        assert_eq!(trim.start_s, 2.0);
+        assert_eq!(trim.end_s, 9.5);
+        assert_eq!(trim.mode, TrimMode::Exact);
 
         let lib = parse_library_args(
             &strings(&["--out", "D:\\clips", "--filter", "hdr"]),

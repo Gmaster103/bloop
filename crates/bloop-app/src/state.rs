@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bloop_core::save::SavedClip;
 use bloop_export::{
     extract_poster, DiscordPlan, ExportJobKind, ExportPreset, ExportQueue, JobId, JobPriority,
-    JobStatus, TonemapConfig, TonemapCurve,
+    JobStatus, TonemapConfig, TonemapCurve, TrimMode, TrimRange,
 };
 use bloop_platform::DisplayInfo;
 use bloop_store::{poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus};
@@ -22,6 +22,7 @@ pub enum JobKindDto {
     Poster,
     Proxy,
     Export,
+    Trim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +164,29 @@ pub struct ExportRequestDto {
     pub stem_gains: Vec<f32>,
     #[serde(default)]
     pub preserve_stems: bool,
+    #[serde(default)]
+    pub range: Option<TrimRange>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrimRequestDto {
+    pub clip_id: i64,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub mode: TrimMode,
+    pub output_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipTrimmedPayload {
+    pub clip: ClipRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrimFailedPayload {
+    pub job_id: u64,
+    pub clip_title: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -300,6 +324,45 @@ impl AppState {
                         },
                     );
                 }
+                (JobKindDto::Trim, JobStatusDto::Done, _) => {
+                    let trimmed_path = PathBuf::from(&job.output_path);
+                    let ingested = {
+                        let store = self.store.lock().expect("store lock");
+                        store.ingest_clip(&trimmed_path).ok()
+                    };
+                    if let Some(mut new_clip) = ingested {
+                        let poster = poster_path(&self.cache_dir(), new_clip.id);
+                        let tonemap = TonemapConfig {
+                            peak_nits: new_clip.peak_nits.unwrap_or(1000.0),
+                            sdr_white_nits: new_clip.sdr_white_nits.unwrap_or(203.0),
+                            ..TonemapConfig::default()
+                        };
+                        if extract_poster(&trimmed_path, &poster, new_clip.is_hdr, &tonemap)
+                            .is_ok()
+                        {
+                            let store = self.store.lock().expect("store lock");
+                            if store.set_poster(new_clip.id, &poster).is_ok() {
+                                new_clip.poster_path = Some(poster);
+                            }
+                        }
+                        let _ = self.enqueue_proxy_if_needed(&new_clip);
+                        self.emit_event("clip-trimmed", ClipTrimmedPayload { clip: new_clip });
+                    }
+                    library_changed = true;
+                }
+                (JobKindDto::Trim, JobStatusDto::Failed, _) => {
+                    self.emit_event(
+                        "trim-failed",
+                        TrimFailedPayload {
+                            job_id: job.id,
+                            clip_title: job.clip_title.clone(),
+                            error: job
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "trim failed".to_string()),
+                        },
+                    );
+                }
                 _ => {}
             }
         }
@@ -400,12 +463,14 @@ impl AppState {
         clip: &ClipRecord,
         output: PathBuf,
         preset: ExportPreset,
+        range: Option<TrimRange>,
         label: String,
     ) -> JobRecord {
         let kind = ExportJobKind::Export {
             input: clip.path.clone(),
             output: output.clone(),
             preset,
+            range,
         };
         self.register_and_enqueue(
             JobPriority::Export,
@@ -413,6 +478,34 @@ impl AppState {
             Some(clip.id),
             clip.title.clone(),
             JobKindDto::Export,
+            label,
+            output,
+        )
+    }
+
+    pub fn enqueue_trim(
+        &self,
+        clip: &ClipRecord,
+        output: PathBuf,
+        range: TrimRange,
+        mode: TrimMode,
+    ) -> JobRecord {
+        let label = match mode {
+            TrimMode::Fast => "Trim MKV (Fast keyframe)".to_string(),
+            TrimMode::Exact => "Trim MKV (Exact re-encode)".to_string(),
+        };
+        let kind = ExportJobKind::Trim {
+            input: clip.path.clone(),
+            output: output.clone(),
+            range,
+            mode,
+        };
+        self.register_and_enqueue(
+            JobPriority::Export,
+            kind,
+            Some(clip.id),
+            clip.title.clone(),
+            JobKindDto::Trim,
             label,
             output,
         )
@@ -612,6 +705,15 @@ mod tests {
         let x1 = state.enqueue_proxy_if_needed(&clip).expect("first proxy");
         let x2 = state.enqueue_proxy_if_needed(&clip).expect("dedup proxy");
         assert_eq!(x1.id, x2.id);
+
+        let trim_job = state.enqueue_trim(
+            &clip,
+            root.join("clip-1.trim.mkv"),
+            TrimRange::new(1.0, 3.0).unwrap(),
+            TrimMode::Fast,
+        );
+        assert_eq!(trim_job.kind, JobKindDto::Trim);
+        assert_eq!(trim_job.status, JobStatusDto::PausedForBuffer);
 
         let _ = std::fs::remove_dir_all(&root);
     }

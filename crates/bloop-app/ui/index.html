@@ -162,9 +162,111 @@
             </div>
           </section>
 
+          <section class="trim-box" aria-label="In and Out window">
+            <div class="trim-header">
+              <span class="sub-heading">Trim / Segment Window</span>
+              <span id="trim-window-readout" class="trim-readout">Full clip</span>
+            </div>
+            <div class="trim-track-wrap">
+              <div class="trim-track-bg"></div>
+              <div id="trim-track-fill" class="trim-track-fill"></div>
+              <input
+                id="trim-in-slider"
+                class="trim-range-input"
+                type="range"
+                min="0"
+                max="10"
+                step="0.05"
+                value="0"
+                aria-label="In point"
+                data-tooltip="Set where the trimmed clip or exported segment starts."
+              />
+              <input
+                id="trim-out-slider"
+                class="trim-range-input"
+                type="range"
+                min="0"
+                max="10"
+                step="0.05"
+                value="10"
+                aria-label="Out point"
+                data-tooltip="Set where the trimmed clip or exported segment ends."
+              />
+            </div>
+            <div class="trim-actions-row">
+              <button
+                id="btn-set-in"
+                class="btn btn-secondary btn-xs"
+                data-tooltip="Snap the In handle to the video player's current playback time."
+              >
+                Set In
+              </button>
+              <button
+                id="btn-set-out"
+                class="btn btn-secondary btn-xs"
+                data-tooltip="Snap the Out handle to the video player's current playback time."
+              >
+                Set Out
+              </button>
+              <button
+                id="btn-preview-window"
+                class="btn btn-secondary btn-xs"
+                data-tooltip="Play only the selected In/Out segment in the preview player."
+              >
+                Preview Window
+              </button>
+              <button
+                id="btn-reset-window"
+                class="btn btn-ghost btn-xs"
+                data-tooltip="Reset In and Out handles back to the full clip."
+              >
+                Reset
+              </button>
+            </div>
+
+            <div class="trim-save-box">
+              <div class="trim-mode-grid" role="radiogroup" aria-label="Trim mode">
+                <label
+                  class="trim-mode-card"
+                  data-tooltip="Millisecond-fast stream copy snapped to the nearest keyframe; zero quality loss."
+                >
+                  <input type="radio" name="trim-mode" value="fast" checked />
+                  <div>
+                    <strong>Fast (keyframe)</strong>
+                    <span>Stream copy · instant · zero loss</span>
+                  </div>
+                </label>
+                <label
+                  class="trim-mode-card"
+                  data-tooltip="Frame-accurate re-encode at exact In/Out points; preserves 10-bit HDR and all audio stems."
+                >
+                  <input type="radio" name="trim-mode" value="exact" />
+                  <div>
+                    <strong>Exact (re-encode)</strong>
+                    <span>Frame-accurate · slower · keeps HDR</span>
+                  </div>
+                </label>
+              </div>
+              <button
+                id="btn-save-trim"
+                class="btn btn-secondary btn-trim-cta"
+                disabled
+                data-tooltip="Save the selected In/Out window as a new MKV master in the library (original stays untouched)."
+              >
+                Save Trimmed Master (MKV)
+              </button>
+            </div>
+          </section>
+
           <section class="export-panel">
-            <div class="section-heading">
+            <div class="section-heading export-heading-row">
               <h3>Export MP4</h3>
+              <span id="export-window-badge" class="window-badge hidden">
+                <span id="export-window-text">Window</span>
+                <button id="btn-export-full-clip" class="window-reset-link" type="button">
+                  Full clip
+                </button>
+              </span>
             </div>
 
             <div class="preset-tabs" role="tablist" aria-label="Export preset">
@@ -244,7 +346,17 @@
                 </div>
               </div>
               <p id="fit-summary" class="setting-caption"></p>
-              <div id="fit-warning" class="warning-banner hidden"></div>
+              <div id="fit-warning" class="warning-banner hidden">
+                <span id="fit-warning-text"></span>
+                <button
+                  id="btn-snap-fit"
+                  type="button"
+                  class="btn btn-secondary btn-xs"
+                  data-tooltip="Shorten the Out handle so the selected segment fits under your Discord upload cap."
+                >
+                  Snap window to fit
+                </button>
+              </div>
             </div>
 
             <!-- YouTube Options -->
