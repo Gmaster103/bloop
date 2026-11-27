@@ -236,6 +236,7 @@ fn fake_saved_clip(request: &SaveRequest) -> SavedClip {
 fn fake_parts_with_saver(source: FakeSource, saver: Saver) -> PipelineParts {
     PipelineParts {
         source: Box::new(source),
+        audio_sources: Vec::new(),
         encoder_factory: Box::new(|_cfg: &EncoderConfig| {
             Ok(Box::new(FakeEncoder::default()) as Box<dyn VideoEncoder>)
         }),

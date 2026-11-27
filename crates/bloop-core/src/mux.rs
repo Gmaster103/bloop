@@ -24,6 +24,17 @@ use crate::color::{ColorInfo, ColorMatrix, ColorPrimaries, ColorRange, TransferC
 /// How long one nanosecond is, as an ffmpeg time base.
 const NS_TIME_BASE: Rational = Rational(1, 1_000_000_000);
 
+/// Configuration for one audio stem multiplexed alongside the video stream.
+#[derive(Clone)]
+pub struct AudioStreamConfig {
+    /// Matroska stream title (e.g. `"System"`, `"Mic"`).
+    pub title: String,
+    /// Audio encoder parameters (codec, sample rate, channel layout, extradata).
+    pub params: Parameters,
+    /// Time base of packets written to this stream.
+    pub time_base: Rational,
+}
+
 /// What the muxer needs besides the destination path.
 #[derive(Clone)]
 pub struct MuxConfig {
@@ -33,18 +44,17 @@ pub struct MuxConfig {
     pub params: Parameters,
     /// The time base of the packets that will be written.
     pub time_base: Rational,
+    /// Audio stems muxed on streams `1..=audio.len()`.
+    pub audio: Vec<AudioStreamConfig>,
 }
 
 /// One segment file being written.
 pub struct SegmentWriter {
     output: Option<Output>,
     path: PathBuf,
-    stream_index: usize,
-    time_base: Rational,
-    /// The time base the muxer settled on for the output stream. Matroska
-    /// stores milliseconds whatever the caller asked for, so packets have to be
-    /// rescaled from `time_base` before they are written.
-    stream_time_base: Rational,
+    video_stream_index: usize,
+    /// Per-stream `(input_time_base, muxer_stream_time_base)`, indexed by stream index.
+    stream_time_bases: Vec<(Rational, Rational)>,
     keyframes_ns: Vec<i64>,
     poisoned: bool,
     finished: bool,
@@ -112,22 +122,42 @@ impl SegmentWriter {
         let mut output = ffmpeg::format::output_as(&path, "matroska").map_err(MuxError::Ffmpeg)?;
 
         // Any failure from here leaves a file that must not survive.
-        let setup = (|| -> Result<(usize, Rational), MuxError> {
+        let setup = (|| -> Result<(usize, Vec<(Rational, Rational)>), MuxError> {
             let mut params = cfg.params.clone();
             stamp_color(&mut params, color);
             let context = Context::from_parameters(params).map_err(MuxError::Ffmpeg)?;
 
-            let index = {
+            let mut input_tbs = Vec::with_capacity(1 + cfg.audio.len());
+            let video_index = {
                 let mut stream = output.add_stream_with(&context).map_err(MuxError::Ffmpeg)?;
                 stream.set_time_base(cfg.time_base);
                 stream.index()
             };
+            input_tbs.push(cfg.time_base);
+
+            for audio in &cfg.audio {
+                let audio_ctx =
+                    Context::from_parameters(audio.params.clone()).map_err(MuxError::Ffmpeg)?;
+                let mut stream = output
+                    .add_stream_with(&audio_ctx)
+                    .map_err(MuxError::Ffmpeg)?;
+                stream.set_time_base(audio.time_base);
+                let mut dict = ffmpeg::Dictionary::new();
+                dict.set("title", &audio.title);
+                stream.set_metadata(dict);
+                input_tbs.push(audio.time_base);
+            }
 
             output.write_header().map_err(MuxError::Ffmpeg)?;
-            Ok((index, stream_time_base(&output, index)))
+            let time_bases = input_tbs
+                .into_iter()
+                .enumerate()
+                .map(|(index, in_tb)| (in_tb, stream_time_base(&output, index)))
+                .collect();
+            Ok((video_index, time_bases))
         })();
 
-        let (stream_index, stream_time_base) = match setup {
+        let (video_stream_index, stream_time_bases) = match setup {
             Ok(setup) => setup,
             Err(error) => {
                 drop(output);
@@ -139,27 +169,25 @@ impl SegmentWriter {
         Ok(Self {
             output: Some(output),
             path,
-            stream_index,
-            time_base: cfg.time_base,
-            stream_time_base,
+            video_stream_index,
+            stream_time_bases,
             keyframes_ns: Vec::new(),
             poisoned: false,
             finished: false,
         })
     }
 
-    /// Write one encoded packet, remembering keyframes and poisoning on failure.
+    /// Write one encoded packet, remembering video keyframes and poisoning on failure.
     pub fn write_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), MuxError> {
         if self.poisoned {
             return Err(poisoned());
         }
-        if packet.stream() != self.stream_index {
+        let Some(&(input_tb, output_tb)) = self.stream_time_bases.get(packet.stream()) else {
             return Err(MuxError::Ffmpeg(ffmpeg::Error::InvalidData));
-        }
-        if packet.is_key() {
+        };
+        if packet.stream() == self.video_stream_index && packet.is_key() {
             if let Some(pts) = packet.pts() {
-                self.keyframes_ns
-                    .push(pts.rescale(self.time_base, NS_TIME_BASE));
+                self.keyframes_ns.push(pts.rescale(input_tb, NS_TIME_BASE));
             }
         }
 
@@ -172,7 +200,7 @@ impl SegmentWriter {
         // the capture clock would otherwise be written a thousand times too long
         // in a Matroska file.
         let mut packet = packet.clone();
-        packet.rescale_ts(self.time_base, self.stream_time_base);
+        packet.rescale_ts(input_tb, output_tb);
         let result = packet.write_interleaved(output);
         // libavformat records an I/O failure on the AVIO context, and some muxers
         // still report the packet write as a success. Flushing here makes the

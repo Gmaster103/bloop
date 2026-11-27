@@ -93,6 +93,7 @@ fn remux(src: &Path, dst: &Path) -> u64 {
         color: ColorInfo::hdr_pq_2020(1000.0),
         params,
         time_base,
+        audio: Vec::new(),
     };
     let mut writer = SegmentWriter::create(dst.to_path_buf(), config).expect("create segment");
 
@@ -194,6 +195,7 @@ fn write_error_poisons_the_segment() {
         color: ColorInfo::hdr_pq_2020(1000.0),
         params,
         time_base,
+        audio: Vec::new(),
     };
     let mut writer = SegmentWriter::create(dst.to_path_buf(), config).expect("create segment");
 
@@ -252,6 +254,7 @@ fn encoder_that_claims_another_colour_space_is_rejected() {
             color: ColorInfo::hdr_pq_2020(1000.0),
             params,
             time_base,
+            audio: Vec::new(),
         },
     )
     .err()
@@ -338,4 +341,104 @@ fn lock_whole_file(path: &Path) -> std::fs::File {
         std::io::Error::last_os_error()
     );
     file
+}
+
+#[test]
+fn segment_preserves_multiple_audio_stems() {
+    use bloop_core::audio::{AudioChunk, AudioStemEncoder, StemKind, MASTER_SAMPLE_RATE};
+    use bloop_core::mux::AudioStreamConfig;
+
+    let dir = workdir("audio-stems");
+    let src = dir.join("src.mkv");
+    let dst = dir.join("dst.mkv");
+    generate_hdr_source(&src);
+
+    let _ = ffmpeg_next::init();
+    let mut input = ffmpeg_next::format::input(&src).expect("open source");
+    let (v_index, v_params, v_tb) = {
+        let stream = input.stream(0).expect("video stream");
+        (stream.index(), stream.parameters(), stream.time_base())
+    };
+
+    let mut sys = AudioStemEncoder::new(StemKind::System, 1).expect("system opus");
+    let mut mic = AudioStemEncoder::new(StemKind::Mic, 2).expect("mic opus");
+    sys.start_session(0);
+    mic.start_session(0);
+
+    let config = MuxConfig {
+        color: ColorInfo::hdr_pq_2020(1000.0),
+        params: v_params,
+        time_base: v_tb,
+        audio: vec![
+            AudioStreamConfig {
+                title: "System".to_string(),
+                params: sys.stream_params().clone(),
+                time_base: sys.time_base(),
+            },
+            AudioStreamConfig {
+                title: "Mic".to_string(),
+                params: mic.stream_params().clone(),
+                time_base: mic.time_base(),
+            },
+        ],
+    };
+
+    let mut writer =
+        SegmentWriter::create(dst.clone(), config).expect("create multi-track segment");
+    for (stream, packet) in input.packets() {
+        if stream.index() == v_index {
+            writer.write_packet(&packet).expect("write video packet");
+        }
+    }
+
+    let one_sec = vec![0.1_f32; MASTER_SAMPLE_RATE as usize * 2];
+    sys.push_chunk(&AudioChunk {
+        pts_ns: 0,
+        samples: one_sec.clone(),
+        sample_rate: MASTER_SAMPLE_RATE,
+        channels: 2,
+    })
+    .unwrap();
+    mic.push_chunk(&AudioChunk {
+        pts_ns: 0,
+        samples: one_sec,
+        sample_rate: MASTER_SAMPLE_RATE,
+        channels: 2,
+    })
+    .unwrap();
+    sys.flush().unwrap();
+    mic.flush().unwrap();
+    sys.drain_into(&mut |pkt| writer.write_packet(pkt))
+        .expect("write system audio");
+    mic.drain_into(&mut |pkt| writer.write_packet(pkt))
+        .expect("write mic audio");
+
+    let bytes = writer.finalize().expect("finalize multi-track segment");
+    assert!(bytes > 0);
+
+    let output = Command::new(ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_streams",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(&dst)
+        .output()
+        .expect("run ffprobe");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let audio_codecs: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("codec_name="))
+        .collect();
+    assert_eq!(audio_codecs, vec!["hevc", "opus", "opus"]);
+    assert!(
+        text.contains("TAG:title=System"),
+        "missing System title in:\n{text}"
+    );
+    assert!(
+        text.contains("TAG:title=Mic"),
+        "missing Mic title in:\n{text}"
+    );
 }

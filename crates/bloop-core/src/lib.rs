@@ -1,5 +1,6 @@
 //! bloop core types and pipeline.
 
+pub mod audio;
 pub mod clock;
 pub mod color;
 pub mod encode;

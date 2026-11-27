@@ -23,7 +23,7 @@ use ffmpeg::Rescale;
 use ffmpeg_next as ffmpeg;
 
 use crate::color::ColorInfo;
-use crate::mux::{MuxConfig, MuxError, SegmentWriter};
+use crate::mux::{AudioStreamConfig, MuxConfig, MuxError, SegmentWriter};
 use crate::ring::{ClipPlan, RingIndex, Segment};
 
 /// The time base every packet handed to a [`SegmentWriter`] carries.
@@ -150,19 +150,20 @@ pub fn save_clip(
 
     // The head segment supplies the stream parameters for the clip, so its
     // extradata and pixel format are exactly what every packet was built for.
-    let params = segment_params(&plan.head.path)?;
+    let (params, audio_streams) = segment_streams(&plan.head.path)?;
     let mut writer = SegmentWriter::create(
         path.clone(),
         MuxConfig {
             color: plan.head.color,
             params,
             time_base: NS_TIME_BASE,
+            audio: audio_streams.clone(),
         },
     )
     .map_err(SaveError::Remux)?;
 
     // The clip's own timeline starts at zero, whatever the capture clock said.
-    let mut timeline = Timeline::default();
+    let mut timeline = Timeline::new(audio_streams.len());
     for part in plan_parts(&plan) {
         let lo_ns = plan.start_ns.max(part.start_ns);
         let hi_ns = plan.end_ns.min(part.end_ns);
@@ -212,31 +213,61 @@ fn check_color(plan: &ClipPlan) -> Result<(), SaveError> {
     Ok(())
 }
 
-/// Read the video stream parameters from the head segment.
-fn segment_params(path: &std::path::Path) -> Result<ffmpeg::codec::Parameters, SaveError> {
+/// Read the video stream parameters and all audio stem configurations from the head segment.
+fn segment_streams(
+    path: &std::path::Path,
+) -> Result<(ffmpeg::codec::Parameters, Vec<AudioStreamConfig>), SaveError> {
     let input =
         ffmpeg::format::input(path).map_err(|error| SaveError::Remux(MuxError::Ffmpeg(error)))?;
-    let stream = input
+    let video = input
         .streams()
         .best(media::Type::Video)
         .ok_or(SaveError::Remux(MuxError::Ffmpeg(
             ffmpeg::Error::InvalidData,
         )))?;
-    Ok(stream.parameters())
+    let video_params = video.parameters();
+
+    let mut audio = Vec::new();
+    for stream in input.streams() {
+        if stream.parameters().medium() == media::Type::Audio {
+            let title = stream
+                .metadata()
+                .get("title")
+                .unwrap_or("Audio")
+                .to_string();
+            audio.push(AudioStreamConfig {
+                title,
+                params: stream.parameters(),
+                time_base: NS_TIME_BASE,
+            });
+        }
+    }
+    Ok((video_params, audio))
 }
 
 /// Where the clip's timeline is, while packets are being copied.
-#[derive(Default)]
 struct Timeline {
     /// Capture timestamp that the clip's zero is, taken from the first packet.
     base_ns: Option<i64>,
-    /// Decode timestamp of the last packet written, so a missing one can be
-    /// filled in without going backwards.
+    /// Decode timestamp of the last video packet written, so a missing one can
+    /// be filled in without going backwards.
     last_dts_ns: Option<i64>,
+    /// Last decode timestamp per audio stem stream.
+    last_audio_dts_ns: Vec<Option<i64>>,
 }
 
-/// Stream-copy the packets of one segment whose timestamps fall inside
-/// `[lo_ns, hi_ns]` into the clip.
+impl Timeline {
+    fn new(audio_streams: usize) -> Self {
+        Self {
+            base_ns: None,
+            last_dts_ns: None,
+            last_audio_dts_ns: vec![None; audio_streams],
+        }
+    }
+}
+
+/// Stream-copy the video and audio packets of one segment whose timestamps fall
+/// inside `[lo_ns, hi_ns]` into the clip.
 ///
 /// Decode timestamps are derived from the presentation timestamps instead of
 /// being copied from the segment. A Matroska demuxer only stores presentation
@@ -255,36 +286,49 @@ fn copy_segment(
 ) -> Result<(), SaveError> {
     let mut input = open_segment(&segment.path)?;
     let (video_index, time_base) = video_stream(&input)?;
+    let audio_map = audio_streams(&input);
 
     // One segment is at most a few seconds, so holding its packets while the
     // decode order is computed is cheap. The clip as a whole is not buffered.
-    let mut kept: Vec<(ffmpeg::Packet, i64)> = Vec::new();
+    let mut kept_video: Vec<(ffmpeg::Packet, i64)> = Vec::new();
+    let mut kept_audio: Vec<(ffmpeg::Packet, i64, usize)> = Vec::new();
     for (stream, packet) in input.packets() {
-        if stream.index() != video_index {
-            continue;
+        let s_idx = stream.index();
+        if s_idx == video_index {
+            let Some(pts_ns) = packet.pts().map(|pts| pts.rescale(time_base, NS_TIME_BASE)) else {
+                continue;
+            };
+            if pts_ns + SEEK_TOLERANCE_NS < lo_ns || pts_ns > hi_ns + SEEK_TOLERANCE_NS {
+                continue;
+            }
+            kept_video.push((packet, pts_ns));
+        } else if let Some(&(out_stream, audio_tb, _)) =
+            audio_map.iter().find(|entry| entry.2 == s_idx)
+        {
+            let Some(pts_ns) = packet.pts().map(|pts| pts.rescale(audio_tb, NS_TIME_BASE)) else {
+                continue;
+            };
+            if pts_ns + SEEK_TOLERANCE_NS < lo_ns || pts_ns > hi_ns + SEEK_TOLERANCE_NS {
+                continue;
+            }
+            kept_audio.push((packet, pts_ns, out_stream));
         }
-        let Some(pts_ns) = packet.pts().map(|pts| pts.rescale(time_base, NS_TIME_BASE)) else {
-            continue;
-        };
-        if pts_ns + SEEK_TOLERANCE_NS < lo_ns || pts_ns > hi_ns + SEEK_TOLERANCE_NS {
-            continue;
-        }
-        kept.push((packet, pts_ns));
     }
 
     // `dts[i]` is the smallest presentation timestamp from `i` to the end.
-    let mut suffix_min = vec![0; kept.len()];
+    let mut suffix_min = vec![0; kept_video.len()];
     let mut smallest = i64::MAX;
-    for (index, (_, pts_ns)) in kept.iter().enumerate().rev() {
+    for (index, (_, pts_ns)) in kept_video.iter().enumerate().rev() {
         smallest = smallest.min(*pts_ns);
         suffix_min[index] = smallest;
     }
 
     let base = *timeline
         .base_ns
-        .get_or_insert_with(|| kept.first().map(|(_, pts)| *pts).unwrap_or(0));
+        .get_or_insert_with(|| kept_video.first().map(|(_, pts)| *pts).unwrap_or(0));
 
-    for ((mut packet, pts_ns), dts_ns) in kept.into_iter().zip(suffix_min) {
+    let mut prepared_video: Vec<(ffmpeg::Packet, i64)> = Vec::with_capacity(kept_video.len());
+    for ((mut packet, pts_ns), dts_ns) in kept_video.into_iter().zip(suffix_min) {
         let mut dts = dts_ns - base;
         if let Some(last) = timeline.last_dts_ns {
             dts = dts.max(last);
@@ -296,6 +340,54 @@ fn copy_segment(
         packet.set_duration(packet.duration().rescale(time_base, NS_TIME_BASE));
         packet.set_time_base(NS_TIME_BASE);
         packet.set_stream(0);
+        prepared_video.push((packet, dts));
+    }
+
+    let mut prepared_audio: Vec<(ffmpeg::Packet, i64)> = Vec::with_capacity(kept_audio.len());
+    for (mut packet, pts_ns, out_stream) in kept_audio {
+        if out_stream == 0 || out_stream > timeline.last_audio_dts_ns.len() {
+            continue;
+        }
+        let rel_pts = pts_ns - base;
+        if rel_pts < 0 {
+            continue;
+        }
+        let slot = &mut timeline.last_audio_dts_ns[out_stream - 1];
+        let dts = if let Some(last) = *slot {
+            rel_pts.max(last + 1)
+        } else {
+            rel_pts
+        };
+        *slot = Some(dts);
+
+        let audio_tb = audio_map
+            .iter()
+            .find(|entry| entry.0 == out_stream)
+            .map(|entry| entry.1)
+            .unwrap_or(NS_TIME_BASE);
+        packet.set_pts(Some(dts));
+        packet.set_dts(Some(dts));
+        packet.set_duration(packet.duration().rescale(audio_tb, NS_TIME_BASE));
+        packet.set_time_base(NS_TIME_BASE);
+        packet.set_stream(out_stream);
+        prepared_audio.push((packet, dts));
+    }
+
+    // Interleave video and audio packets by DTS before handing to the muxer.
+    let mut v_iter = prepared_video.into_iter().peekable();
+    let mut a_iter = prepared_audio.into_iter().peekable();
+    loop {
+        let take_video = match (v_iter.peek(), a_iter.peek()) {
+            (Some((_, v_dts)), Some((_, a_dts))) => *v_dts <= *a_dts,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let packet = if take_video {
+            v_iter.next().expect("peeked").0
+        } else {
+            a_iter.next().expect("peeked").0
+        };
         writer.write_packet(&packet).map_err(SaveError::Remux)?;
     }
     Ok(())
@@ -315,6 +407,19 @@ fn video_stream(input: &Input) -> Result<(usize, Rational), SaveError> {
             ffmpeg::Error::InvalidData,
         )))?;
     Ok((stream.index(), stream.time_base()))
+}
+
+/// `(output_stream_index, input_time_base, input_stream_index)` for each audio stem.
+fn audio_streams(input: &Input) -> Vec<(usize, Rational, usize)> {
+    let mut out_index = 1usize;
+    let mut mapped = Vec::new();
+    for stream in input.streams() {
+        if stream.parameters().medium() == media::Type::Audio {
+            mapped.push((out_index, stream.time_base(), stream.index()));
+            out_index += 1;
+        }
+    }
+    mapped
 }
 
 /// Write the sidecar that records what the clip is, next to the clip.

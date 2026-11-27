@@ -5,6 +5,7 @@
 //! guessed, and a display whose colour space cannot be read is reported as an
 //! error instead of being recorded with a plausible-looking default.
 
+pub mod audio_capture;
 pub mod capture;
 pub mod convert;
 pub mod device;
@@ -15,6 +16,8 @@ pub mod surface;
 
 use std::error::Error as StdError;
 use std::fmt;
+
+pub use audio_capture::{available_audio_sources, supports_process_loopback, WasapiAudioSource};
 
 pub use capture::{CaptureSession, CapturedFrame};
 pub use convert::{ConvertedSurface, Converter, DxgiInput};

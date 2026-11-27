@@ -18,15 +18,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ffmpeg::Rational;
 use ffmpeg_next as ffmpeg;
 
+use crate::audio::{AudioSource, AudioSourceError, AudioStemEncoder, StemKind};
 use crate::clock::{Counters, FrameClock, Verdict};
 use crate::color::ColorInfo;
 use crate::encode::{EncodeError, EncoderConfig, Frame, VideoEncoder};
 use crate::health::{Health, HealthMonitor};
-use crate::mux::{MuxConfig, MuxError, SegmentWriter};
+use crate::mux::{AudioStreamConfig, MuxConfig, MuxError, SegmentWriter};
 use crate::ring::{ClipPlan, RingIndex, Segment};
 use crate::save::{SaveError, SaveRequest, SavedClip};
 
@@ -51,6 +53,30 @@ pub const DEFAULT_SEGMENT_NS: i64 = 10 * 1_000_000_000;
 /// Extra slack beyond `keyframe_interval_s` before forcing a timed IDR, so
 /// steady-rate periodic GOPs are not double-triggered at exact boundaries.
 const KEYFRAME_GRACE_NS: i64 = 50_000_000;
+
+/// Minimum interval between reconnect attempts after an audio endpoint is lost.
+const AUDIO_RECONNECT_INTERVAL_NS: i64 = 1_000_000_000;
+const AUDIO_RECONNECT_WALL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Status notification emitted when an audio stem loses or recovers its device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioEvent {
+    /// Endpoint was unplugged or invalidated; the stem is padding silence.
+    DeviceLost(StemKind),
+    /// Previously lost endpoint was reopened and is supplying audio again.
+    Restored(StemKind),
+    /// Endpoint is unavailable right now; the stem is padding silence.
+    Unavailable(StemKind),
+}
+
+/// Live status of one configured audio stem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStemStatus {
+    /// Logical stem identity.
+    pub kind: StemKind,
+    /// `true` while live audio is flowing, `false` while padding silence due to device loss.
+    pub active: bool,
+}
 
 /// Encoded packets are timestamped in nanoseconds, so the muxer's time base is
 /// fixed here rather than guessed per encoder.
@@ -270,11 +296,13 @@ pub type SegmentFactory = Box<dyn Fn(&Path, &MuxConfig) -> Result<Box<dyn Segmen
 /// Turns a window of the ring into one clip file.
 pub type Saver = Box<dyn Fn(&RingIndex, i64, &SaveRequest) -> Result<SavedClip, SaveError>>;
 
-/// What the caller supplies: a frame source and the factories that touch
-/// hardware and disk.
+/// What the caller supplies: a frame source, optional audio sources, and the
+/// factories that touch hardware and disk.
 pub struct PipelineParts {
     /// Where frames come from.
     pub source: Box<dyn FrameSource>,
+    /// Optional audio stem sources multiplexed alongside video.
+    pub audio_sources: Vec<Box<dyn AudioSource>>,
     /// Builds the encoder for each colour space.
     pub encoder_factory: EncoderFactory,
     /// Opens each segment file.
@@ -304,10 +332,13 @@ pub struct PipelineConfig {
     pub segment_ns: i64,
 }
 
-/// One encoding session: an encoder, the segment it is writing, and the colour
-/// space and dimensions both were built for.
+/// One encoding session: an encoder, optional audio stem encoders, the segment
+/// it is writing, and the colour space and dimensions both were built for.
 struct Session {
     encoder: Box<dyn VideoEncoder>,
+    audio_encoders: Vec<AudioStemEncoder>,
+    audio_configs: Vec<AudioStreamConfig>,
+    pending_audio: Vec<ffmpeg::Packet>,
     writer: Box<dyn SegmentFile>,
     writer_path: PathBuf,
     color: ColorInfo,
@@ -322,6 +353,13 @@ struct Session {
     /// Whether the current writer has been finalized and the pipeline is waiting
     /// for the next keyframe to open a replacement segment.
     sealed: bool,
+}
+
+struct AudioSlot {
+    source: Box<dyn AudioSource>,
+    active: bool,
+    last_reconnect_pts_ns: Option<i64>,
+    last_reconnect_wall: Option<Instant>,
 }
 
 /// A self-contained snapshot of the ring buffer ready to be saved off the
@@ -360,6 +398,8 @@ pub struct Pipeline {
     state: State,
     cfg: PipelineConfig,
     source: Box<dyn FrameSource>,
+    audio: Vec<AudioSlot>,
+    audio_events: Vec<AudioEvent>,
     encoder_factory: EncoderFactory,
     segment_factory: SegmentFactory,
     saver: Saver,
@@ -389,12 +429,25 @@ impl Pipeline {
         }
         fs::create_dir_all(&cfg.buffer_dir).map_err(PipelineError::Io)?;
 
+        let audio = parts
+            .audio_sources
+            .into_iter()
+            .map(|source| AudioSlot {
+                source,
+                active: true,
+                last_reconnect_pts_ns: None,
+                last_reconnect_wall: None,
+            })
+            .collect();
+
         Ok(Self {
             state: State::Idle,
             clock: FrameClock::new(cfg.cap_fps),
             ring: RingIndex::new(cfg.replay_ns),
             cfg,
             source: parts.source,
+            audio,
+            audio_events: Vec::new(),
             encoder_factory: parts.encoder_factory,
             segment_factory: parts.segment_factory,
             saver: parts.saver,
@@ -412,6 +465,22 @@ impl Pipeline {
     /// The current health verdict. Sampling never gates or drops a frame.
     pub fn health(&self) -> Health {
         self.health.health()
+    }
+
+    /// Drain pending audio device-loss/recovery notifications.
+    pub fn take_audio_events(&mut self) -> Vec<AudioEvent> {
+        std::mem::take(&mut self.audio_events)
+    }
+
+    /// Current live status of every configured audio stem.
+    pub fn audio_statuses(&self) -> Vec<AudioStemStatus> {
+        self.audio
+            .iter()
+            .map(|slot| AudioStemStatus {
+                kind: slot.source.kind().clone(),
+                active: slot.active,
+            })
+            .collect()
     }
 
     /// The current state.
@@ -568,7 +637,11 @@ impl Pipeline {
 
         let frame = match next {
             Ok(Some(frame)) => frame,
-            Ok(None) => return Ok(TickOutcome::Dropped),
+            Ok(None) => {
+                let audio_packets = self.poll_audio(None)?;
+                self.write_audio_only(audio_packets)?;
+                return Ok(TickOutcome::Dropped);
+            }
             Err(error) => return self.fail(PipelineError::Source(error)),
         };
 
@@ -595,7 +668,11 @@ impl Pipeline {
         }
 
         match self.clock.on_frame(frame.pts_ns) {
-            Verdict::DropForCap => Ok(TickOutcome::Dropped),
+            Verdict::DropForCap => {
+                let audio_packets = self.poll_audio(Some(frame.pts_ns))?;
+                self.write_audio_only(audio_packets)?;
+                Ok(TickOutcome::Dropped)
+            }
             Verdict::SuspendDetected => match self.restart_after_suspend(color, frame) {
                 Ok(()) => Ok(TickOutcome::Suspended),
                 Err(error) => self.fail(error),
@@ -632,7 +709,7 @@ impl Pipeline {
         }
 
         let key_interval_ns = i64::from(self.cfg.keyframe_interval_s) * 1_000_000_000;
-        let mut packets = Vec::new();
+        let mut video_packets = Vec::new();
         {
             let session = self.session.as_mut().expect("a session was opened");
             if key_interval_ns > 0
@@ -649,16 +726,166 @@ impl Pipeline {
             session
                 .encoder
                 .drain_into(&mut |packet| {
-                    packets.push(packet.clone());
+                    video_packets.push(packet.clone());
                     Ok(())
                 })
                 .map_err(PipelineError::Encoder)?;
         }
 
-        for packet in &packets {
-            self.write_packet(packet)?;
+        let audio_packets = self.poll_audio(Some(frame.pts_ns))?;
+        self.write_interleaved(&video_packets, audio_packets)
+    }
+
+    /// Drain audio sources, push chunks into active encoders, pad silence if a
+    /// stem lags `horizon_ns`, and return Opus packets sorted chronologically.
+    fn poll_audio(
+        &mut self,
+        horizon_ns: Option<i64>,
+    ) -> Result<Vec<ffmpeg::Packet>, PipelineError> {
+        if self.audio.is_empty() {
+            return Ok(Vec::new());
         }
 
+        let mut packets = Vec::new();
+        for (idx, slot) in self.audio.iter_mut().enumerate() {
+            if !slot.active {
+                let due = match horizon_ns {
+                    Some(ts) => slot
+                        .last_reconnect_pts_ns
+                        .is_none_or(|prev| ts - prev >= AUDIO_RECONNECT_INTERVAL_NS),
+                    None => slot
+                        .last_reconnect_wall
+                        .is_none_or(|t| t.elapsed() >= AUDIO_RECONNECT_WALL_INTERVAL),
+                };
+                if due {
+                    slot.last_reconnect_pts_ns = horizon_ns.or(slot.last_reconnect_pts_ns);
+                    slot.last_reconnect_wall = Some(Instant::now());
+                    if slot.source.reconnect().is_ok() {
+                        slot.active = true;
+                        self.audio_events
+                            .push(AudioEvent::Restored(slot.source.kind().clone()));
+                    }
+                }
+            }
+
+            let drained = if slot.active {
+                match slot.source.drain_chunks() {
+                    Ok(chunks) => chunks,
+                    Err(AudioSourceError::DeviceLost) => {
+                        slot.active = false;
+                        slot.last_reconnect_pts_ns = horizon_ns;
+                        slot.last_reconnect_wall = Some(Instant::now());
+                        self.audio_events
+                            .push(AudioEvent::DeviceLost(slot.source.kind().clone()));
+                        Vec::new()
+                    }
+                    Err(AudioSourceError::Unavailable) => {
+                        slot.active = false;
+                        slot.last_reconnect_pts_ns = horizon_ns;
+                        slot.last_reconnect_wall = Some(Instant::now());
+                        self.audio_events
+                            .push(AudioEvent::Unavailable(slot.source.kind().clone()));
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
+            let Some(session) = self.session.as_mut() else {
+                continue;
+            };
+            let encoder = &mut session.audio_encoders[idx];
+            for chunk in drained {
+                encoder.push_chunk(&chunk).map_err(PipelineError::Encoder)?;
+            }
+            if let Some(ts) = horizon_ns {
+                encoder.advance_to(ts).map_err(PipelineError::Encoder)?;
+            }
+            encoder
+                .drain_into(&mut |pkt| {
+                    packets.push(pkt.clone());
+                    Ok(())
+                })
+                .map_err(PipelineError::Encoder)?;
+        }
+
+        if packets.len() > 1 {
+            packets.sort_by_key(|pkt| pkt.pts().unwrap_or(0));
+        }
+        Ok(packets)
+    }
+
+    /// Write audio packets without accompanying video packets.
+    fn write_audio_only(
+        &mut self,
+        audio_packets: Vec<ffmpeg::Packet>,
+    ) -> Result<(), PipelineError> {
+        if audio_packets.is_empty() {
+            return Ok(());
+        }
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        for pkt in audio_packets {
+            if session.sealed {
+                session.pending_audio.push(pkt);
+            } else {
+                session
+                    .writer
+                    .write_packet(&pkt)
+                    .map_err(PipelineError::Mux)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Interleave video and audio packets in PTS order so segment rotation and
+    /// post-save keyframe resumption split audio cleanly on segment boundaries.
+    fn write_interleaved(
+        &mut self,
+        video_packets: &[ffmpeg::Packet],
+        audio_packets: Vec<ffmpeg::Packet>,
+    ) -> Result<(), PipelineError> {
+        if audio_packets.is_empty() {
+            for packet in video_packets {
+                self.write_packet(packet)?;
+            }
+            return Ok(());
+        }
+        if video_packets.is_empty() {
+            return self.write_audio_only(audio_packets);
+        }
+
+        let mut v_idx = 0;
+        let mut a_idx = 0;
+        while v_idx < video_packets.len() || a_idx < audio_packets.len() {
+            let take_video = match (video_packets.get(v_idx), audio_packets.get(a_idx)) {
+                (Some(v), Some(a)) => v.pts().unwrap_or(0) <= a.pts().unwrap_or(0),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+
+            if take_video {
+                self.write_packet(&video_packets[v_idx])?;
+                v_idx += 1;
+            } else {
+                let pkt = &audio_packets[a_idx];
+                a_idx += 1;
+                let Some(session) = self.session.as_mut() else {
+                    continue;
+                };
+                if session.sealed {
+                    session.pending_audio.push(pkt.clone());
+                } else {
+                    session
+                        .writer
+                        .write_packet(pkt)
+                        .map_err(PipelineError::Mux)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -833,16 +1060,34 @@ impl Pipeline {
         };
         let encoder = (self.encoder_factory)(&config).map_err(PipelineError::Encoder)?;
 
+        let mut audio_encoders = Vec::with_capacity(self.audio.len());
+        let mut audio_configs = Vec::with_capacity(self.audio.len());
+        for (idx, slot) in self.audio.iter().enumerate() {
+            let mut enc = AudioStemEncoder::new(slot.source.kind().clone(), idx + 1)
+                .map_err(PipelineError::Encoder)?;
+            enc.start_session(frame.pts_ns);
+            audio_configs.push(AudioStreamConfig {
+                title: enc.kind().label().to_string(),
+                params: enc.stream_params().clone(),
+                time_base: enc.time_base(),
+            });
+            audio_encoders.push(enc);
+        }
+
         let path = self.segment_path();
         let mux = MuxConfig {
             color,
             params: encoder.stream_params().clone(),
             time_base: NS_TIME_BASE,
+            audio: audio_configs.clone(),
         };
         let writer = (self.segment_factory)(&path, &mux).map_err(PipelineError::Mux)?;
 
         self.session = Some(Session {
             encoder,
+            audio_encoders,
+            audio_configs,
+            pending_audio: Vec::new(),
             writer,
             writer_path: path,
             color,
@@ -874,6 +1119,7 @@ impl Pipeline {
             color: session.color,
             params: session.encoder.stream_params().clone(),
             time_base: NS_TIME_BASE,
+            audio: session.audio_configs.clone(),
         };
         let writer = (self.segment_factory)(&path, &mux).map_err(PipelineError::Mux)?;
 
@@ -881,6 +1127,16 @@ impl Pipeline {
         session.writer_path = path;
         session.start_ns = start_ns;
         session.sealed = false;
+
+        let pending = std::mem::take(&mut session.pending_audio);
+        for pkt in pending {
+            if pkt.pts().unwrap_or(i64::MIN) >= start_ns {
+                session
+                    .writer
+                    .write_packet(&pkt)
+                    .map_err(PipelineError::Mux)?;
+            }
+        }
         Ok(())
     }
 

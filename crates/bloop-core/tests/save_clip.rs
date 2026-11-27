@@ -106,6 +106,7 @@ fn segments_from_source(src: &Path, dir: &Path, cuts: &[(i64, i64)]) -> Vec<Segm
                     color,
                     params: params.clone(),
                     time_base,
+                    audio: Vec::new(),
                 },
             )
             .expect("create segment");
@@ -466,4 +467,146 @@ fn a_clip_never_mixes_colour_spaces() {
     .expect_err("a clip must not mix SDR and HDR segments");
 
     assert!(matches!(error, SaveError::MixedColour));
+}
+
+#[test]
+fn save_clip_preserves_multiple_audio_stems() {
+    use bloop_core::audio::{AudioChunk, AudioStemEncoder, StemKind, MASTER_SAMPLE_RATE};
+    use bloop_core::mux::AudioStreamConfig;
+
+    let dir = workdir("audio-save");
+    let src = dir.join("src.mkv");
+    generate_source(&src);
+    let buffer_dir = buffer(&dir);
+
+    let _ = ffmpeg_next::init();
+    let color = ColorInfo::hdr_pq_2020(1000.0);
+    let cuts = [(0_i64, 2_000_i64), (2_000_i64, 4_000_i64)];
+
+    let mut sys = AudioStemEncoder::new(StemKind::System, 1).unwrap();
+    let mut mic = AudioStemEncoder::new(StemKind::Mic, 2).unwrap();
+    sys.start_session(0);
+    mic.start_session(0);
+
+    // Pre-generate 4 seconds of Opus audio packets for both stems.
+    let mut sys_packets = Vec::new();
+    let mut mic_packets = Vec::new();
+    for s in 0..4_i64 {
+        let chunk = AudioChunk {
+            pts_ns: s * 1_000_000_000,
+            samples: vec![0.1_f32; MASTER_SAMPLE_RATE as usize * 2],
+            sample_rate: MASTER_SAMPLE_RATE,
+            channels: 2,
+        };
+        sys.push_chunk(&chunk).unwrap();
+        mic.push_chunk(&chunk).unwrap();
+    }
+    sys.flush().unwrap();
+    mic.flush().unwrap();
+    sys.drain_into(&mut |pkt| {
+        sys_packets.push(pkt.clone());
+        Ok(())
+    })
+    .unwrap();
+    mic.drain_into(&mut |pkt| {
+        mic_packets.push(pkt.clone());
+        Ok(())
+    })
+    .unwrap();
+
+    let mut ring = RingIndex::new(3_000 * MS);
+    for (pos, (from_ms, to_ms)) in cuts.iter().enumerate() {
+        let mut input = ffmpeg_next::format::input(&src).unwrap();
+        let (v_index, v_params, v_tb) = {
+            let s = input.stream(0).unwrap();
+            (s.index(), s.parameters(), s.time_base())
+        };
+        let path = buffer_dir.join(format!("seg-{pos:04}.mkv"));
+        let mut writer = SegmentWriter::create(
+            path.clone(),
+            MuxConfig {
+                color,
+                params: v_params,
+                time_base: v_tb,
+                audio: vec![
+                    AudioStreamConfig {
+                        title: "System".to_string(),
+                        params: sys.stream_params().clone(),
+                        time_base: sys.time_base(),
+                    },
+                    AudioStreamConfig {
+                        title: "Mic".to_string(),
+                        params: mic.stream_params().clone(),
+                        time_base: mic.time_base(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let mut first_ns = None;
+        let mut last_ns = None;
+        for (stream, packet) in input.packets() {
+            if stream.index() != v_index {
+                continue;
+            }
+            let pts_ns = packet
+                .pts()
+                .unwrap()
+                .rescale(v_tb, ffmpeg_next::Rational(1, 1_000_000_000));
+            if pts_ns < *from_ms * MS || pts_ns >= *to_ms * MS {
+                continue;
+            }
+            first_ns.get_or_insert(pts_ns);
+            last_ns = Some(last_ns.map_or(pts_ns, |last: i64| last.max(pts_ns)));
+            writer.write_packet(&packet).unwrap();
+        }
+        for pkt in sys_packets.iter().chain(mic_packets.iter()) {
+            let pts = pkt.pts().unwrap();
+            if pts >= *from_ms * MS && pts < *to_ms * MS {
+                writer.write_packet(pkt).unwrap();
+            }
+        }
+        let keyframes_ns = writer.keyframes_ns().to_vec();
+        let bytes = writer.finalize().unwrap();
+        let _ = ring.push(Segment {
+            index: pos as u64,
+            path,
+            start_ns: first_ns.unwrap(),
+            end_ns: last_ns.unwrap(),
+            keyframes_ns,
+            bytes,
+            color,
+            retained: false,
+        });
+    }
+
+    let saved = save_clip(
+        &ring,
+        4_000 * MS,
+        &request(&dir.join("clips"), 3_000 * MS, "stems"),
+    )
+    .expect("save with stems succeeds");
+
+    assert!(
+        decodes_cleanly(&saved.path),
+        "clip with stems must decode cleanly"
+    );
+    let output = Command::new(ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_streams",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(&saved.path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let codecs: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("codec_name="))
+        .collect();
+    assert_eq!(codecs, vec!["hevc", "opus", "opus"]);
 }

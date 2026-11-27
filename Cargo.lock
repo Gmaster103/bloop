@@ -65,6 +65,7 @@ dependencies = [
  "bloop-core",
  "ffmpeg-next",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

@@ -344,6 +344,7 @@ fn remux(encoder: &mut D3d11Encoder, color: &ColorInfo, packets: &[ffmpeg::Packe
         color: *color,
         params: encoder.stream_params().clone(),
         time_base: ffmpeg::Rational(1, 1_000_000_000),
+        audio: Vec::new(),
     };
     let mut writer = SegmentWriter::create(path.to_path_buf(), cfg).expect("the segment opens");
     for packet in packets {

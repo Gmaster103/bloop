@@ -6,18 +6,19 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use bloop_core::audio::{AudioSource, StemKind};
 use bloop_core::encode::{
     probe_encoder, D3d11Encoder, EncodeError, GpuFormat, SurfacePool, VideoEncoder,
 };
 use bloop_core::health::Health;
 use bloop_core::mux::SegmentWriter;
 use bloop_core::pipeline::{
-    FrameSource, Pipeline, PipelineConfig, PipelineParts, SaveSnapshot, SegmentFile, State,
-    TickOutcome, DEFAULT_SEGMENT_NS,
+    AudioEvent, FrameSource, Pipeline, PipelineConfig, PipelineParts, SaveSnapshot, SegmentFile,
+    State, TickOutcome, DEFAULT_SEGMENT_NS,
 };
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
 use bloop_hotkeys::{parse_bind, Action, ActionReceiver, HotkeyListener};
-use bloop_platform::{CaptureSource, D3d11SurfacePool};
+use bloop_platform::{CaptureSource, D3d11SurfacePool, WasapiAudioSource};
 
 /// One second in nanoseconds.
 const NS_PER_SEC: i64 = 1_000_000_000;
@@ -39,6 +40,9 @@ struct Args {
     simulate_save_after_s: Option<u64>,
     seconds: Option<u64>,
     cap_fps: Option<u32>,
+    audio_system: bool,
+    audio_mic: bool,
+    audio_apps: Vec<(u32, Option<String>)>,
 }
 
 fn main() -> ExitCode {
@@ -94,8 +98,11 @@ fn run(args: Args) -> Result<(), ExitCode> {
             ExitCode::from(2)
         })?;
 
+    let audio_sources = open_requested_audio(&args)?;
+
     let parts = PipelineParts {
         source: Box::new(source),
+        audio_sources,
         encoder_factory: Box::new({
             let device = device.clone();
             move |cfg| {
@@ -232,6 +239,10 @@ fn run(args: Args) -> Result<(), ExitCode> {
             last_status = Instant::now();
             print_status(&pipeline);
         }
+
+        for event in pipeline.take_audio_events() {
+            print_audio_event(&event);
+        }
     }
 
     drop(save_tx);
@@ -316,6 +327,62 @@ fn handle_action(
     Ok(())
 }
 
+/// Open the WASAPI audio stems requested on the command line.
+fn open_requested_audio(args: &Args) -> Result<Vec<Box<dyn AudioSource>>, ExitCode> {
+    let mut sources: Vec<Box<dyn AudioSource>> = Vec::new();
+    if args.audio_system {
+        let system = WasapiAudioSource::open_system().map_err(|error| {
+            eprintln!("system loopback audio could not start: {error}");
+            ExitCode::from(1)
+        })?;
+        sources.push(Box::new(system));
+    }
+    for (pid, name) in &args.audio_apps {
+        let app = WasapiAudioSource::open_app(*pid, name.clone()).map_err(|error| {
+            eprintln!("per-app audio loopback for pid {pid} could not start: {error}");
+            ExitCode::from(1)
+        })?;
+        sources.push(Box::new(app));
+    }
+    if args.audio_mic {
+        let mic = WasapiAudioSource::open_mic().map_err(|error| {
+            eprintln!("microphone audio could not start: {error}");
+            ExitCode::from(1)
+        })?;
+        sources.push(Box::new(mic));
+    }
+    Ok(sources)
+}
+
+/// Print an audio device-loss or recovery notice without stopping capture.
+fn print_audio_event(event: &AudioEvent) {
+    match event {
+        AudioEvent::DeviceLost(kind) => {
+            eprintln!(
+                "audio stem `{}` lost its device; padding silence",
+                stem_desc(kind)
+            );
+        }
+        AudioEvent::Restored(kind) => {
+            eprintln!("audio stem `{}` reconnected", stem_desc(kind));
+        }
+        AudioEvent::Unavailable(kind) => {
+            eprintln!(
+                "audio stem `{}` unavailable; padding silence",
+                stem_desc(kind)
+            );
+        }
+    }
+}
+
+fn stem_desc(kind: &StemKind) -> String {
+    match kind {
+        StemKind::System => "system".to_string(),
+        StemKind::Mic => "mic".to_string(),
+        StemKind::App { pid, name } => format!("{name} (pid {pid})"),
+    }
+}
+
 /// Print one per-second status line.
 fn print_status(pipeline: &Pipeline) {
     let counters = pipeline.counters();
@@ -379,6 +446,9 @@ fn parse_args(raw: &[String], default_out: PathBuf) -> Result<Args, String> {
         simulate_save_after_s: None,
         seconds: None,
         cap_fps: None,
+        audio_system: false,
+        audio_mic: false,
+        audio_apps: Vec::new(),
     };
 
     let mut index = 0;
@@ -392,6 +462,25 @@ fn parse_args(raw: &[String], default_out: PathBuf) -> Result<Args, String> {
             "--headless" => {
                 args.headless = true;
                 index += 1;
+            }
+            "--audio-system" => {
+                args.audio_system = true;
+                index += 1;
+            }
+            "--audio-mic" => {
+                args.audio_mic = true;
+                index += 1;
+            }
+            "--audio-app" => {
+                let value = next_value(raw, &mut index, "--audio-app")?;
+                let (pid_str, name) = match value.split_once(':') {
+                    Some((pid_part, label)) => (pid_part, Some(label.to_string())),
+                    None => (value, None),
+                };
+                let pid = pid_str
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --audio-app pid `{value}`"))?;
+                args.audio_apps.push((pid, name));
             }
             "--display" => {
                 let value = next_value(raw, &mut index, "--display")?;
@@ -434,6 +523,13 @@ fn parse_args(raw: &[String], default_out: PathBuf) -> Result<Args, String> {
         }
     }
 
+    if args.audio_system && !args.audio_apps.is_empty() {
+        return Err(
+            "--audio-system and --audio-app are mutually exclusive (system loopback already includes all apps)"
+                .to_string(),
+        );
+    }
+
     Ok(args)
 }
 
@@ -459,6 +555,9 @@ OPTIONS:
     --replay <seconds>             Replay window in seconds, 10..=600 (default: 45)
     --out <dir>                    Directory for clips and buffer/ (default: Videos\\bloop)
     --fps <cap>                    Maximum frame rate; 0 or omitted is uncapped
+    --audio-system                 Capture desktop render loopback audio stem
+    --audio-mic                    Capture default microphone audio stem
+    --audio-app <pid[:name]>       Capture per-process audio stem (Win 11 20348+); repeatable
     --seconds <seconds>            Stop automatically after <seconds>
     --simulate-save-after <secs>   Test-only: trigger one SaveClip after <secs>
     -h, --help                     Print this help message
@@ -522,5 +621,44 @@ mod tests {
         let parsed =
             parse_args(&strings(&["--fps", "0"]), PathBuf::from("out")).expect("parses fps=0");
         assert_eq!(parsed.cap_fps, None);
+    }
+
+    #[test]
+    fn parses_audio_flags_and_enforces_mutual_exclusion() {
+        let simple = parse_args(
+            &strings(&["--audio-system", "--audio-mic"]),
+            PathBuf::from("out"),
+        )
+        .expect("simple audio mode parses");
+        assert!(simple.audio_system);
+        assert!(simple.audio_mic);
+        assert!(simple.audio_apps.is_empty());
+
+        let advanced = parse_args(
+            &strings(&[
+                "--audio-app",
+                "1234:Discord",
+                "--audio-app",
+                "5678",
+                "--audio-mic",
+            ]),
+            PathBuf::from("out"),
+        )
+        .expect("advanced per-app mode parses");
+        assert!(!advanced.audio_system);
+        assert!(advanced.audio_mic);
+        assert_eq!(
+            advanced.audio_apps,
+            vec![(1234, Some("Discord".to_string())), (5678, None)]
+        );
+
+        let conflict = parse_args(
+            &strings(&["--audio-system", "--audio-app", "1234"]),
+            PathBuf::from("out"),
+        );
+        assert!(
+            conflict.is_err(),
+            "system loopback and per-app stems must be mutually exclusive"
+        );
     }
 }
