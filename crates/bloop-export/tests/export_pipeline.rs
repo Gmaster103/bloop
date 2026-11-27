@@ -119,6 +119,7 @@ fn exports_poster_proxy_discord_and_youtube_from_hdr_master() {
     assert!(probe.is_hdr);
     assert_eq!(probe.video_codec, "hevc");
     assert_eq!(probe.audio_streams, 2);
+    assert_eq!(probe.audio_stream_titles, vec!["Track 1", "Track 2"]);
 
     let tonemap = TonemapConfig::default();
 
@@ -238,4 +239,55 @@ fn export_queue_defers_while_buffering_and_prioritizes_exports() {
     queue.set_buffer_active(false);
     assert_eq!(queue.wait_for(export_id), JobStatus::Done(poster_out));
     assert_eq!(queue.wait_for(proxy_id), JobStatus::Done(proxy_out));
+}
+
+#[test]
+fn export_queue_emits_status_transitions_via_listener() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = workdir("listener");
+    let master = dir.join("master.mkv");
+    generate_hdr_multi_stem_mkv(&master);
+
+    let queue = ExportQueue::new(false);
+    assert!(!queue.is_buffer_active());
+    assert!(!queue.allow_while_buffering());
+    queue.set_buffer_active(true);
+    assert!(queue.is_buffer_active());
+
+    let seen: Arc<Mutex<Vec<(bloop_export::JobId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    queue.set_on_change(move |id, status| {
+        let label = match status {
+            JobStatus::Queued => "queued",
+            JobStatus::PausedForBuffer => "paused",
+            JobStatus::Running => "running",
+            JobStatus::Done(_) => "done",
+            JobStatus::Failed(_) => "failed",
+        };
+        seen_cb.lock().unwrap().push((id, label.to_string()));
+    });
+
+    let poster_out = dir.join("listener_poster.jpg");
+    let job_id = queue.enqueue(
+        JobPriority::Export,
+        ExportJobKind::Poster {
+            input: master,
+            output: poster_out.clone(),
+            is_hdr: true,
+            tonemap: TonemapConfig::default(),
+        },
+    );
+
+    queue.set_buffer_active(false);
+    assert_eq!(queue.wait_for(job_id), JobStatus::Done(poster_out));
+
+    let events: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| *id == job_id)
+        .map(|(_, s)| s.clone())
+        .collect();
+    assert_eq!(events, vec!["paused", "queued", "running", "done"]);
 }

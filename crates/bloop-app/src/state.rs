@@ -1,0 +1,618 @@
+//! Application state, DTOs, SQLite/export queue coordination, and job tracking.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bloop_core::save::SavedClip;
+use bloop_export::{
+    extract_poster, DiscordPlan, ExportJobKind, ExportPreset, ExportQueue, JobId, JobPriority,
+    JobStatus, TonemapConfig, TonemapCurve,
+};
+use bloop_platform::DisplayInfo;
+use bloop_store::{poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+use crate::capture::CaptureController;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKindDto {
+    Poster,
+    Proxy,
+    Export,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatusDto {
+    Queued,
+    PausedForBuffer,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: u64,
+    pub clip_id: Option<i64>,
+    pub clip_title: String,
+    pub kind: JobKindDto,
+    pub label: String,
+    pub output_path: String,
+    pub status: JobStatusDto,
+    pub error: Option<String>,
+    pub created_at_s: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayDto {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub is_hdr: bool,
+    pub peak_nits: Option<f32>,
+    pub sdr_white_nits: Option<f32>,
+    pub label: String,
+}
+
+impl From<&DisplayInfo> for DisplayDto {
+    fn from(info: &DisplayInfo) -> Self {
+        let is_hdr = info.color.is_hdr();
+        let color_tag = if is_hdr {
+            match info.color.peak_nits {
+                Some(nits) => format!("HDR · {:.0} nits", nits),
+                None => "HDR".to_string(),
+            }
+        } else {
+            "SDR".to_string()
+        };
+        let label = format!(
+            "Display {} — {}×{} @ {} Hz ({})",
+            info.id, info.width, info.height, info.refresh_hz, color_tag
+        );
+        Self {
+            id: info.id,
+            width: info.width,
+            height: info.height,
+            refresh_hz: info.refresh_hz,
+            is_hdr,
+            peak_nits: info.color.peak_nits,
+            sdr_white_nits: info.sdr_white_nits,
+            label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureStatusDto {
+    pub state: String,
+    pub health: String,
+    pub display_id: u32,
+    pub color_label: String,
+    pub is_hdr: bool,
+    pub peak_nits: Option<f32>,
+    pub sdr_white_nits: f32,
+    pub encoder: Option<String>,
+    pub captured: u64,
+    pub delivered: u64,
+    pub dropped_cap: u64,
+    pub dropped_stall: u64,
+    pub replay_s: u64,
+    pub audio_system: bool,
+    pub audio_mic: bool,
+    pub error: Option<String>,
+}
+
+impl Default for CaptureStatusDto {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            health: "ok".to_string(),
+            display_id: 0,
+            color_label: "Idle".to_string(),
+            is_hdr: false,
+            peak_nits: None,
+            sdr_white_nits: 203.0,
+            encoder: None,
+            captured: 0,
+            delivered: 0,
+            dropped_cap: 0,
+            dropped_stall: 0,
+            replay_s: 45,
+            audio_system: true,
+            audio_mic: false,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CaptureStartConfigDto {
+    pub display_id: u32,
+    pub replay_s: u64,
+    pub cap_fps: Option<u32>,
+    pub audio_system: bool,
+    pub audio_mic: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportPresetKindDto {
+    Discord,
+    YouTube,
+    Custom,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExportRequestDto {
+    pub clip_id: i64,
+    pub preset: ExportPresetKindDto,
+    pub output_path: Option<String>,
+    pub discord_plan: Option<DiscordPlan>,
+    pub custom_cap_mib: Option<u64>,
+    pub passthrough_hdr: Option<bool>,
+    pub max_height: Option<u32>,
+    pub video_bitrate_mbps: Option<f64>,
+    pub tonemap_curve: Option<TonemapCurve>,
+    pub sdr_white_nits: Option<f32>,
+    #[serde(default)]
+    pub stem_gains: Vec<f32>,
+    #[serde(default)]
+    pub preserve_stems: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppInfoDto {
+    pub library_root: String,
+    pub allow_while_buffering: bool,
+    pub buffer_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportFinishedPayload {
+    pub job_id: u64,
+    pub clip_id: Option<i64>,
+    pub clip_title: String,
+    pub output_path: String,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipSavedPayload {
+    pub clip: ClipRecord,
+}
+
+pub struct AppState {
+    pub library_root: Mutex<PathBuf>,
+    pub store: Mutex<LibraryStore>,
+    pub queue: Arc<ExportQueue>,
+    pub jobs: Arc<Mutex<Vec<JobRecord>>>,
+    pub capture: Mutex<CaptureController>,
+    pub app_handle: Mutex<Option<AppHandle>>,
+}
+
+impl AppState {
+    pub fn new(initial_root: PathBuf) -> Result<Self, String> {
+        std::fs::create_dir_all(&initial_root)
+            .map_err(|e| format!("failed to create library root {}: {e}", initial_root.display()))?;
+        let db_path = initial_root.join("library.db");
+        let store = LibraryStore::open(&db_path)
+            .map_err(|e| format!("failed to open library index {}: {e}", db_path.display()))?;
+        let _ = store.scan_dir(&initial_root);
+
+        Ok(Self {
+            library_root: Mutex::new(initial_root),
+            store: Mutex::new(store),
+            queue: Arc::new(ExportQueue::new(false)),
+            jobs: Arc::new(Mutex::new(Vec::new())),
+            capture: Mutex::new(CaptureController::new()),
+            app_handle: Mutex::new(None),
+        })
+    }
+
+    pub fn attach_app_handle(self: &Arc<Self>, handle: AppHandle) {
+        {
+            let mut slot = self.app_handle.lock().expect("app_handle lock");
+            *slot = Some(handle);
+        }
+
+        let weak_state = Arc::downgrade(self);
+        self.queue.set_on_change(move |job_id, status| {
+            let Some(state) = weak_state.upgrade() else {
+                return;
+            };
+            state.handle_job_status_change(job_id, status);
+        });
+    }
+
+    fn handle_job_status_change(&self, job_id: JobId, status: &JobStatus) {
+        let updated_job = {
+            let mut jobs = self.jobs.lock().expect("jobs lock");
+            if let Some(record) = jobs.iter_mut().find(|j| j.id == job_id.0) {
+                match status {
+                    JobStatus::Queued => {
+                        record.status = JobStatusDto::Queued;
+                        record.error = None;
+                    }
+                    JobStatus::PausedForBuffer => {
+                        record.status = JobStatusDto::PausedForBuffer;
+                        record.error = None;
+                    }
+                    JobStatus::Running => {
+                        record.status = JobStatusDto::Running;
+                        record.error = None;
+                    }
+                    JobStatus::Done(path) => {
+                        record.status = JobStatusDto::Done;
+                        record.output_path = path.to_string_lossy().into_owned();
+                        record.error = None;
+                    }
+                    JobStatus::Failed(err) => {
+                        record.status = JobStatusDto::Failed;
+                        record.error = Some(err.clone());
+                    }
+                }
+                Some(record.clone())
+            } else {
+                None
+            }
+        };
+
+        let mut library_changed = false;
+        if let Some(job) = &updated_job {
+            match (job.kind, job.status, job.clip_id) {
+                (JobKindDto::Poster, JobStatusDto::Done, Some(clip_id)) => {
+                    let store = self.store.lock().expect("store lock");
+                    if store.set_poster(clip_id, Path::new(&job.output_path)).is_ok() {
+                        library_changed = true;
+                    }
+                }
+                (JobKindDto::Proxy, JobStatusDto::Done, Some(clip_id)) => {
+                    let store = self.store.lock().expect("store lock");
+                    if store
+                        .set_proxy(clip_id, ProxyStatus::Ready, Some(Path::new(&job.output_path)))
+                        .is_ok()
+                    {
+                        library_changed = true;
+                    }
+                }
+                (JobKindDto::Proxy, JobStatusDto::Failed, Some(clip_id)) => {
+                    let store = self.store.lock().expect("store lock");
+                    if store.set_proxy(clip_id, ProxyStatus::Failed, None).is_ok() {
+                        library_changed = true;
+                    }
+                }
+                (JobKindDto::Export, JobStatusDto::Done | JobStatusDto::Failed, _) => {
+                    self.emit_event(
+                        "export-finished",
+                        ExportFinishedPayload {
+                            job_id: job.id,
+                            clip_id: job.clip_id,
+                            clip_title: job.clip_title.clone(),
+                            output_path: job.output_path.clone(),
+                            ok: job.status == JobStatusDto::Done,
+                            error: job.error.clone(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if library_changed {
+            self.emit_event("library-updated", ());
+        }
+        let snapshot = self.jobs_snapshot();
+        self.emit_event("jobs-updated", snapshot);
+    }
+
+    pub fn emit_event<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        let handle = self.app_handle.lock().expect("app_handle lock").clone();
+        if let Some(app) = handle {
+            let _ = app.emit(event, payload);
+        }
+    }
+
+    pub fn jobs_snapshot(&self) -> Vec<JobRecord> {
+        let jobs = self.jobs.lock().expect("jobs lock");
+        jobs.iter().rev().cloned().collect()
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.library_root.lock().expect("root lock").join(".cache")
+    }
+
+    pub fn enqueue_poster_if_missing(&self, clip: &ClipRecord) -> Option<JobRecord> {
+        if let Some(existing) = &clip.poster_path {
+            if existing.exists() {
+                return None;
+            }
+        }
+        if let Some(active) = self.find_active_job(clip.id, JobKindDto::Poster) {
+            return Some(active);
+        }
+
+        let output = poster_path(&self.cache_dir(), clip.id);
+        let tonemap = TonemapConfig {
+            peak_nits: clip.peak_nits.unwrap_or(1000.0),
+            sdr_white_nits: clip.sdr_white_nits.unwrap_or(203.0),
+            ..TonemapConfig::default()
+        };
+        let kind = ExportJobKind::Poster {
+            input: clip.path.clone(),
+            output: output.clone(),
+            is_hdr: clip.is_hdr,
+            tonemap,
+        };
+        Some(self.register_and_enqueue(
+            JobPriority::Proxy,
+            kind,
+            Some(clip.id),
+            clip.title.clone(),
+            JobKindDto::Poster,
+            "Poster thumbnail".to_string(),
+            output,
+        ))
+    }
+
+    pub fn enqueue_proxy_if_needed(&self, clip: &ClipRecord) -> Option<JobRecord> {
+        if clip.proxy_status == ProxyStatus::Ready {
+            if let Some(path) = &clip.proxy_path {
+                if path.exists() {
+                    return None;
+                }
+            }
+        }
+        if let Some(active) = self.find_active_job(clip.id, JobKindDto::Proxy) {
+            return Some(active);
+        }
+
+        let output = proxy_path(&self.cache_dir(), clip.id);
+        let tonemap = TonemapConfig {
+            peak_nits: clip.peak_nits.unwrap_or(1000.0),
+            sdr_white_nits: clip.sdr_white_nits.unwrap_or(203.0),
+            ..TonemapConfig::default()
+        };
+        let kind = ExportJobKind::Proxy {
+            input: clip.path.clone(),
+            output: output.clone(),
+            is_hdr: clip.is_hdr,
+            tonemap,
+        };
+        Some(self.register_and_enqueue(
+            JobPriority::Proxy,
+            kind,
+            Some(clip.id),
+            clip.title.clone(),
+            JobKindDto::Proxy,
+            "720p SDR preview proxy".to_string(),
+            output,
+        ))
+    }
+
+    pub fn enqueue_export(
+        &self,
+        clip: &ClipRecord,
+        output: PathBuf,
+        preset: ExportPreset,
+        label: String,
+    ) -> JobRecord {
+        let kind = ExportJobKind::Export {
+            input: clip.path.clone(),
+            output: output.clone(),
+            preset,
+        };
+        self.register_and_enqueue(
+            JobPriority::Export,
+            kind,
+            Some(clip.id),
+            clip.title.clone(),
+            JobKindDto::Export,
+            label,
+            output,
+        )
+    }
+
+    fn find_active_job(&self, clip_id: i64, kind: JobKindDto) -> Option<JobRecord> {
+        let jobs = self.jobs.lock().expect("jobs lock");
+        jobs.iter()
+            .find(|j| {
+                j.clip_id == Some(clip_id)
+                    && j.kind == kind
+                    && matches!(
+                        j.status,
+                        JobStatusDto::Queued | JobStatusDto::PausedForBuffer | JobStatusDto::Running
+                    )
+            })
+            .cloned()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_and_enqueue(
+        &self,
+        priority: JobPriority,
+        kind: ExportJobKind,
+        clip_id: Option<i64>,
+        clip_title: String,
+        kind_dto: JobKindDto,
+        label: String,
+        output_path: PathBuf,
+    ) -> JobRecord {
+        let job_id = self.queue.enqueue(priority, kind);
+        let status = match self.queue.status(job_id) {
+            Some(JobStatus::PausedForBuffer) => JobStatusDto::PausedForBuffer,
+            Some(JobStatus::Running) => JobStatusDto::Running,
+            Some(JobStatus::Done(_)) => JobStatusDto::Done,
+            Some(JobStatus::Failed(_)) => JobStatusDto::Failed,
+            _ => JobStatusDto::Queued,
+        };
+        let record = JobRecord {
+            id: job_id.0,
+            clip_id,
+            clip_title,
+            kind: kind_dto,
+            label,
+            output_path: output_path.to_string_lossy().into_owned(),
+            status,
+            error: None,
+            created_at_s: unix_now_s(),
+        };
+        {
+            let mut jobs = self.jobs.lock().expect("jobs lock");
+            if let Some(existing) = jobs.iter_mut().find(|j| j.id == record.id) {
+                existing.clip_id = record.clip_id;
+                existing.clip_title = record.clip_title.clone();
+                existing.kind = record.kind;
+                existing.label = record.label.clone();
+                existing.output_path = record.output_path.clone();
+            } else {
+                jobs.push(record.clone());
+            }
+        }
+        let snapshot = self.jobs_snapshot();
+        self.emit_event("jobs-updated", snapshot);
+        record
+    }
+
+    pub fn ingest_saved_clip(&self, saved: &SavedClip, sdr_white_nits: f32) {
+        let mut record = {
+            let store = self.store.lock().expect("store lock");
+            match store.ingest_clip(&saved.path) {
+                Ok(rec) => rec,
+                Err(_) => return,
+            }
+        };
+
+        let poster = poster_path(&self.cache_dir(), record.id);
+        let tonemap = TonemapConfig {
+            peak_nits: record.peak_nits.unwrap_or(1000.0),
+            sdr_white_nits,
+            ..TonemapConfig::default()
+        };
+        if extract_poster(&saved.path, &poster, record.is_hdr, &tonemap).is_ok() {
+            let store = self.store.lock().expect("store lock");
+            if store.set_poster(record.id, &poster).is_ok() {
+                record.poster_path = Some(poster);
+            }
+        }
+
+        let _ = self.enqueue_proxy_if_needed(&record);
+        self.emit_event(
+            "clip-saved",
+            ClipSavedPayload {
+                clip: record,
+            },
+        );
+        self.emit_event("library-updated", ());
+    }
+}
+
+pub fn default_export_path(input: &Path, suffix: &str) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("clip");
+    let clean_suffix = suffix.trim_start_matches('.');
+    let file_name = format!("{stem}.{clean_suffix}.mp4");
+    match input.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+pub fn unix_now_s() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bloop_core::color::ColorInfo;
+    use bloop_store::NewClip;
+
+    #[test]
+    fn default_export_path_keeps_parent_and_appends_preset_suffix() {
+        let p = Path::new("D:\\clips\\2026-11-27\\clip-12001.mkv");
+        assert_eq!(
+            default_export_path(p, "discord"),
+            PathBuf::from("D:\\clips\\2026-11-27\\clip-12001.discord.mp4")
+        );
+        assert_eq!(
+            default_export_path(p, "youtube"),
+            PathBuf::from("D:\\clips\\2026-11-27\\clip-12001.youtube.mp4")
+        );
+    }
+
+    #[test]
+    fn display_dto_formats_hdr_and_sdr_labels() {
+        let hdr = DisplayInfo {
+            id: 1,
+            width: 3840,
+            height: 2160,
+            refresh_hz: 144,
+            color: ColorInfo::hdr_pq_2020(1000.0),
+            sdr_white_nits: Some(203.0),
+        };
+        let hdr_dto = DisplayDto::from(&hdr);
+        assert!(hdr_dto.is_hdr);
+        assert!(hdr_dto.label.contains("3840×2160"));
+        assert!(hdr_dto.label.contains("HDR · 1000 nits"));
+
+        let sdr = DisplayInfo {
+            id: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            color: ColorInfo::sdr_709(),
+            sdr_white_nits: None,
+        };
+        let sdr_dto = DisplayDto::from(&sdr);
+        assert!(!sdr_dto.is_hdr);
+        assert!(sdr_dto.label.contains("(SDR)"));
+    }
+
+    #[test]
+    fn enqueue_poster_and_proxy_deduplicate_active_jobs() {
+        let root = std::env::temp_dir().join(format!("bloop-app-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = AppState::new(root.clone()).expect("init app state");
+        state.queue.set_buffer_active(true);
+
+        let clip = {
+            let store = state.store.lock().unwrap();
+            store
+                .upsert_clip(&NewClip {
+                    path: root.join("clip-1.mkv"),
+                    title: "clip-1".to_string(),
+                    created_at_s: 1_795_737_600,
+                    start_ns: 0,
+                    duration_ns: 5_000_000_000,
+                    bytes: 1024,
+                    is_hdr: true,
+                    peak_nits: Some(1000.0),
+                    sdr_white_nits: Some(203.0),
+                    truncated: false,
+                })
+                .unwrap()
+        };
+
+        let p1 = state.enqueue_poster_if_missing(&clip).expect("first poster");
+        let p2 = state.enqueue_poster_if_missing(&clip).expect("dedup poster");
+        assert_eq!(p1.id, p2.id);
+
+        let x1 = state.enqueue_proxy_if_needed(&clip).expect("first proxy");
+        let x2 = state.enqueue_proxy_if_needed(&clip).expect("dedup proxy");
+        assert_eq!(x1.id, x2.id);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

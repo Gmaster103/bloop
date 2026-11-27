@@ -1,0 +1,523 @@
+//! Tauri v2 IPC command handlers for the library, proxy player, exports, and capture bar.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use bloop_export::fit::DEFAULT_AUDIO_BPS;
+use bloop_export::{
+    compute_fit, probe_media, AudioMixOptions, DiscordPlan, ExportPreset, FitEstimate, MediaProbe,
+    TonemapConfig, UploadCapTable,
+};
+use bloop_platform::list_displays as platform_list_displays;
+use bloop_store::{ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport};
+use tauri::{AppHandle, Manager, State};
+
+use crate::state::{
+    default_export_path, AppInfoDto, AppState, CaptureStartConfigDto, CaptureStatusDto,
+    DisplayDto, ExportPresetKindDto, ExportRequestDto, JobRecord,
+};
+
+#[tauri::command]
+pub async fn get_app_info(state: State<'_, Arc<AppState>>) -> Result<AppInfoDto, String> {
+    let root = state
+        .library_root
+        .lock()
+        .expect("root lock")
+        .to_string_lossy()
+        .into_owned();
+    Ok(AppInfoDto {
+        library_root: root,
+        allow_while_buffering: state.queue.allow_while_buffering(),
+        buffer_active: state.queue.is_buffer_active(),
+    })
+}
+
+#[tauri::command]
+pub async fn list_displays() -> Result<Vec<DisplayDto>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        platform_list_displays()
+            .iter()
+            .map(DisplayDto::from)
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("display probe task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn set_library_root(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<AppInfoDto, String> {
+    let new_root = PathBuf::from(path);
+    let state_clone = Arc::clone(&state);
+    let app_clone = app.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        fs::create_dir_all(&new_root)
+            .map_err(|e| format!("failed to open {}: {e}", new_root.display()))?;
+        let new_store = LibraryStore::open(&new_root.join("library.db"))
+            .map_err(|e| format!("failed to open library index: {e}"))?;
+        let _ = new_store.scan_dir(&new_root);
+
+        {
+            let mut root_guard = state_clone.library_root.lock().expect("root lock");
+            *root_guard = new_root.clone();
+        }
+        {
+            let mut store_guard = state_clone.store.lock().expect("store lock");
+            *store_guard = new_store;
+        }
+        let _ = app_clone
+            .asset_protocol_scope()
+            .allow_directory(&new_root, true);
+
+        let clips = {
+            let store_guard = state_clone.store.lock().expect("store lock");
+            store_guard
+                .list_clips(ColorFilter::All)
+                .map_err(|e| e.to_string())?
+        };
+        for clip in &clips {
+            let _ = state_clone.enqueue_poster_if_missing(clip);
+        }
+        state_clone.emit_event("library-updated", ());
+
+        Ok(AppInfoDto {
+            library_root: new_root.to_string_lossy().into_owned(),
+            allow_while_buffering: state_clone.queue.allow_while_buffering(),
+            buffer_active: state_clone.queue.is_buffer_active(),
+        })
+    })
+    .await
+    .map_err(|e| format!("task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pick_library_folder(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<AppInfoDto>, String> {
+    let current = state.library_root.lock().expect("root lock").clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_directory(&current)
+            .set_title("Choose bloop clips folder")
+            .pick_folder()
+    })
+    .await
+    .map_err(|e| format!("folder dialog failed: {e}"))?;
+
+    match chosen {
+        Some(dir) => {
+            let info = set_library_root(app, state, dir.to_string_lossy().into_owned()).await?;
+            Ok(Some(info))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub async fn scan_library(state: State<'_, Arc<AppState>>) -> Result<ScanReport, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = state_clone.library_root.lock().expect("root lock").clone();
+        let report = {
+            let store = state_clone.store.lock().expect("store lock");
+            store.scan_dir(&root).map_err(|e| e.to_string())?
+        };
+        let clips = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .list_clips(ColorFilter::All)
+                .map_err(|e| e.to_string())?
+        };
+        for clip in &clips {
+            let _ = state_clone.enqueue_poster_if_missing(clip);
+        }
+        state_clone.emit_event("library-updated", ());
+        Ok(report)
+    })
+    .await
+    .map_err(|e| format!("scan task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_clips(
+    state: State<'_, Arc<AppState>>,
+    filter: ColorFilter,
+) -> Result<Vec<ClipRecord>, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut clips = {
+            let store = state_clone.store.lock().expect("store lock");
+            store.list_clips(filter).map_err(|e| e.to_string())?
+        };
+
+        for clip in &mut clips {
+            if let Some(proxy) = &clip.proxy_path {
+                if clip.proxy_status == ProxyStatus::Ready && !proxy.exists() {
+                    let store = state_clone.store.lock().expect("store lock");
+                    let _ = store.set_proxy(clip.id, ProxyStatus::Pending, None);
+                    clip.proxy_status = ProxyStatus::Pending;
+                    clip.proxy_path = None;
+                }
+            }
+            if clip
+                .poster_path
+                .as_ref()
+                .is_none_or(|p| !p.exists())
+            {
+                let _ = state_clone.enqueue_poster_if_missing(clip);
+            }
+        }
+        Ok(clips)
+    })
+    .await
+    .map_err(|e| format!("list clips task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn probe_clip(
+    state: State<'_, Arc<AppState>>,
+    clip_id: i64,
+) -> Result<MediaProbe, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .get_clip(clip_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("clip {clip_id} not found"))?
+        };
+        probe_media(&clip.path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("probe task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn ensure_proxy(
+    state: State<'_, Arc<AppState>>,
+    clip_id: i64,
+) -> Result<Option<JobRecord>, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .get_clip(clip_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("clip {clip_id} not found"))?
+        };
+        Ok(state_clone.enqueue_proxy_if_needed(&clip))
+    })
+    .await
+    .map_err(|e| format!("ensure proxy task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn compute_discord_fit(
+    state: State<'_, Arc<AppState>>,
+    clip_id: i64,
+    plan: DiscordPlan,
+    audio_bps: Option<u64>,
+    custom_caps: Option<UploadCapTable>,
+) -> Result<FitEstimate, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .get_clip(clip_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("clip {clip_id} not found"))?
+        };
+        let duration_s = if clip.duration_ns > 0 {
+            (clip.duration_ns as f64) / 1_000_000_000.0
+        } else {
+            probe_media(&clip.path)
+                .map(|p| p.duration_s)
+                .unwrap_or(0.1)
+        };
+        let caps = custom_caps.unwrap_or_default();
+        let cap_bytes = caps.cap_for(&plan);
+        Ok(compute_fit(
+            duration_s,
+            cap_bytes,
+            audio_bps.unwrap_or(DEFAULT_AUDIO_BPS),
+        ))
+    })
+    .await
+    .map_err(|e| format!("fit calculation failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn start_export(
+    state: State<'_, Arc<AppState>>,
+    request: ExportRequestDto,
+) -> Result<JobRecord, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .get_clip(request.clip_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("clip {} not found", request.clip_id))?
+        };
+
+        let tonemap = TonemapConfig {
+            peak_nits: clip.peak_nits.unwrap_or(1000.0),
+            sdr_white_nits: request
+                .sdr_white_nits
+                .or(clip.sdr_white_nits)
+                .unwrap_or(203.0),
+            desat: 0.0,
+            curve: request.tonemap_curve.unwrap_or_default(),
+        };
+        let audio = AudioMixOptions {
+            stem_gains: request.stem_gains,
+            preserve_stems: request.preserve_stems,
+            audio_bitrate_bps: DEFAULT_AUDIO_BPS,
+        };
+
+        let (preset, default_suffix, label) = match request.preset {
+            ExportPresetKindDto::Discord => {
+                let mut plan = request.discord_plan.unwrap_or(DiscordPlan::Free);
+                if let Some(mib) = request.custom_cap_mib {
+                    plan = DiscordPlan::Custom(mib.max(1) * 1024 * 1024);
+                }
+                let caps = UploadCapTable::default();
+                let duration_s = if clip.duration_ns > 0 {
+                    (clip.duration_ns as f64) / 1_000_000_000.0
+                } else {
+                    probe_media(&clip.path).map_or(0.1, |p| p.duration_s)
+                };
+                let fit = compute_fit(duration_s, caps.cap_for(&plan), DEFAULT_AUDIO_BPS);
+                if !fit.fits_whole_clip {
+                    return Err(format!(
+                        "Clip ({:.1}s) exceeds the selected Discord upload limit (max {:.1}s at quality floor). Pick a larger plan.",
+                        fit.clip_duration_s, fit.floor_fit_s
+                    ));
+                }
+                (
+                    ExportPreset::Discord {
+                        plan,
+                        caps,
+                        tonemap,
+                        audio,
+                    },
+                    "discord",
+                    "Discord MP4".to_string(),
+                )
+            }
+            ExportPresetKindDto::YouTube => {
+                let passthrough_hdr = request.passthrough_hdr.unwrap_or(clip.is_hdr);
+                (
+                    ExportPreset::YouTube {
+                        passthrough_hdr,
+                        tonemap,
+                        audio,
+                    },
+                    "youtube",
+                    if passthrough_hdr && clip.is_hdr {
+                        "YouTube HDR MP4".to_string()
+                    } else {
+                        "YouTube SDR MP4".to_string()
+                    },
+                )
+            }
+            ExportPresetKindDto::Custom => {
+                let bitrate_mbps = request.video_bitrate_mbps.unwrap_or(16.0).clamp(0.5, 200.0);
+                let video_bitrate_bps = (bitrate_mbps * 1_000_000.0).round() as u64;
+                let hdr_passthrough = request.passthrough_hdr.unwrap_or(false);
+                if hdr_passthrough && request.max_height.is_some() {
+                    return Err(
+                        "Custom HDR passthrough requires Source resolution (cannot resize without re-encoding)"
+                            .to_string(),
+                    );
+                }
+                (
+                    ExportPreset::Custom {
+                        max_height: request.max_height,
+                        video_bitrate_bps,
+                        hdr_passthrough,
+                        tonemap,
+                        audio,
+                    },
+                    "custom",
+                    "Custom MP4".to_string(),
+                )
+            }
+        };
+
+        let output_path = request
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_export_path(&clip.path, default_suffix));
+
+        Ok(state_clone.enqueue_export(&clip, output_path, preset, label))
+    })
+    .await
+    .map_err(|e| format!("export start failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pick_export_path(
+    default_dir: Option<String>,
+    default_name: String,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("MP4 Video", &["mp4"])
+            .set_file_name(&default_name);
+        if let Some(dir) = default_dir {
+            let p = Path::new(&dir);
+            if p.exists() {
+                dialog = dialog.set_directory(p);
+            }
+        }
+        dialog
+            .save_file()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("save dialog failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn list_jobs(state: State<'_, Arc<AppState>>) -> Result<Vec<JobRecord>, String> {
+    Ok(state.jobs_snapshot())
+}
+
+#[tauri::command]
+pub async fn set_allow_while_buffering(
+    state: State<'_, Arc<AppState>>,
+    allow: bool,
+) -> Result<bool, String> {
+    state.queue.set_allow_while_buffering(allow);
+    Ok(state.queue.allow_while_buffering())
+}
+
+#[tauri::command]
+pub async fn delete_clip(
+    state: State<'_, Arc<AppState>>,
+    clip_id: i64,
+    delete_files: bool,
+) -> Result<(), String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let removed = {
+            let store = state_clone.store.lock().expect("store lock");
+            store.delete_clip(clip_id).map_err(|e| e.to_string())?
+        };
+        if let Some(clip) = removed {
+            if let Some(poster) = clip.poster_path {
+                let _ = fs::remove_file(poster);
+            }
+            if let Some(proxy) = clip.proxy_path {
+                let _ = fs::remove_file(proxy);
+            }
+            if delete_files {
+                let _ = fs::remove_file(&clip.path);
+                let sidecar = clip.path.with_extension("bloop.json");
+                let _ = fs::remove_file(sidecar);
+            }
+            state_clone.emit_event("library-updated", ());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("delete clip task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err(format!("file does not exist: {}", target.display()));
+    }
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe")
+            .arg(format!("/select,{}", target.display()))
+            .spawn()
+            .map_err(|e| format!("failed to launch Explorer: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn capture_start(
+    state: State<'_, Arc<AppState>>,
+    config: CaptureStartConfigDto,
+) -> Result<CaptureStatusDto, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = state_clone.library_root.lock().expect("root lock").clone();
+        let queue = Arc::clone(&state_clone.queue);
+        let weak_for_save = Arc::downgrade(&state_clone);
+        let weak_for_status = Arc::downgrade(&state_clone);
+
+        let mut capture = state_clone.capture.lock().expect("capture lock");
+        capture.start(
+            config,
+            root,
+            queue,
+            move |saved, sdr_white_nits| {
+                if let Some(st) = weak_for_save.upgrade() {
+                    st.ingest_saved_clip(saved, sdr_white_nits);
+                }
+            },
+            move |status| {
+                if let Some(st) = weak_for_status.upgrade() {
+                    st.emit_event("capture-status", status);
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("capture start failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn capture_stop(state: State<'_, Arc<AppState>>) -> Result<CaptureStatusDto, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut capture = state_clone.capture.lock().expect("capture lock");
+        capture.stop();
+        let status = capture.status();
+        state_clone.emit_event("capture-status", status.clone());
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("capture stop failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn capture_save_clip(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let capture = state.capture.lock().expect("capture lock");
+    capture.save_clip()
+}
+
+#[tauri::command]
+pub async fn capture_toggle_recording(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let capture = state.capture.lock().expect("capture lock");
+    capture.toggle_recording()
+}
+
+#[tauri::command]
+pub async fn get_capture_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<CaptureStatusDto, String> {
+    let capture = state.capture.lock().expect("capture lock");
+    Ok(capture.status())
+}

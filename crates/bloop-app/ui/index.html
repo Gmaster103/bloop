@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>bloop</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">bloop</span>
+          <span class="brand-tag">HDR Replay &amp; Library</span>
+        </div>
+
+        <div class="filter-tabs" role="tablist" aria-label="Filter clips by colour mode">
+          <button
+            class="filter-tab is-active"
+            data-filter="all"
+            role="tab"
+            aria-selected="true"
+            data-tooltip="Show every indexed clip in the current folder."
+          >
+            All <span class="tab-count" id="count-all">0</span>
+          </button>
+          <button
+            class="filter-tab"
+            data-filter="hdr"
+            role="tab"
+            aria-selected="false"
+            data-tooltip="Show only 10-bit PQ BT.2020 HDR master clips."
+          >
+            HDR <span class="tab-count" id="count-hdr">0</span>
+          </button>
+          <button
+            class="filter-tab"
+            data-filter="sdr"
+            role="tab"
+            aria-selected="false"
+            data-tooltip="Show only 8-bit SDR BT.709 clips."
+          >
+            SDR <span class="tab-count" id="count-sdr">0</span>
+          </button>
+        </div>
+
+        <div class="topbar-actions">
+          <div
+            class="folder-pill"
+            id="library-root-pill"
+            title=""
+            data-tooltip="Active library folder holding clips, library.db, and cached proxies."
+          >
+            <span class="folder-label">Folder:</span>
+            <span class="folder-path" id="library-root-text">Loading…</span>
+          </div>
+          <button
+            id="btn-switch-folder"
+            class="btn btn-secondary"
+            data-tooltip="Pick another folder containing bloop clips (creates or opens its library.db)."
+          >
+            Switch Folder
+          </button>
+          <button
+            id="btn-rescan"
+            class="btn btn-secondary"
+            data-tooltip="Scan the active folder for new or removed MKV clips and queue missing posters."
+          >
+            Rescan
+          </button>
+          <button
+            id="btn-queue-toggle"
+            class="btn btn-secondary queue-btn"
+            aria-expanded="false"
+            data-tooltip="View background poster, 720p proxy, and MP4 export jobs."
+          >
+            Queue <span class="badge-pill" id="queue-badge">0</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="library-pane" aria-label="Clip library">
+          <div id="library-grid" class="library-grid"></div>
+          <div id="library-empty" class="empty-state hidden">
+            <div class="empty-icon" aria-hidden="true"></div>
+            <h2>No clips indexed yet</h2>
+            <p>
+              Save a replay with <strong>F13</strong> while buffering, or switch to a folder that
+              already holds bloop MKV clips.
+            </p>
+            <div class="empty-actions">
+              <button id="btn-empty-switch" class="btn btn-secondary">Switch Folder</button>
+              <button id="btn-empty-buffer" class="btn btn-primary">Start Buffer</button>
+            </div>
+          </div>
+        </section>
+
+        <aside id="inspector-pane" class="inspector-pane hidden" aria-label="Clip inspector and export">
+          <div class="inspector-header">
+            <div class="inspector-title-wrap">
+              <h2 id="inspector-title" class="inspector-title">Select a clip</h2>
+              <div id="inspector-meta" class="inspector-meta"></div>
+            </div>
+            <button
+              id="btn-close-inspector"
+              class="btn-icon"
+              aria-label="Close inspector"
+              data-tooltip="Close the clip inspector panel."
+            >
+              ✕
+            </button>
+          </div>
+
+          <section class="preview-box">
+            <div class="preview-stage" id="preview-stage">
+              <img id="preview-poster" class="preview-media hidden" alt="Clip poster thumbnail" />
+              <video
+                id="preview-video"
+                class="preview-media hidden"
+                controls
+                playsinline
+                preload="metadata"
+              ></video>
+              <div id="preview-overlay" class="preview-overlay hidden">
+                <div class="spinner" id="preview-spinner"></div>
+                <span id="preview-status-text">Generating 720p SDR preview…</span>
+              </div>
+            </div>
+            <div class="preview-caption-row">
+              <span id="preview-caption" class="caption-note">
+                720p SDR preview proxy — original MKV master is untouched.
+              </span>
+              <div class="preview-quick-actions">
+                <button
+                  id="btn-reveal-master"
+                  class="btn btn-ghost btn-xs"
+                  data-tooltip="Open Windows Explorer with the original MKV master selected."
+                >
+                  Reveal Master
+                </button>
+                <button
+                  id="btn-delete-clip"
+                  class="btn btn-danger-ghost btn-xs"
+                  data-tooltip="Remove this clip from the library index and optionally delete its master MKV."
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+            <div id="delete-confirm" class="delete-confirm hidden">
+              <p>Remove this clip from the library?</p>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-delete-files" />
+                <span>Also delete the MKV master and sidecar from disk</span>
+              </label>
+              <div class="delete-confirm-actions">
+                <button id="btn-delete-cancel" class="btn btn-secondary btn-xs">Cancel</button>
+                <button id="btn-delete-confirm" class="btn btn-danger btn-xs">Confirm Delete</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="export-panel">
+            <div class="section-heading">
+              <h3>Export MP4</h3>
+            </div>
+
+            <div class="preset-tabs" role="tablist" aria-label="Export preset">
+              <button
+                class="preset-tab is-active"
+                data-preset="discord"
+                role="tab"
+                aria-selected="true"
+                data-tooltip="Tonemaps HDR to SDR BT.709 and fits bitrate to your Discord upload cap."
+              >
+                Discord
+              </button>
+              <button
+                class="preset-tab"
+                data-preset="youtube"
+                role="tab"
+                aria-selected="false"
+                data-tooltip="Full resolution MP4; preserves 10-bit PQ HDR via HEVC stream copy when possible."
+              >
+                YouTube
+              </button>
+              <button
+                class="preset-tab"
+                data-preset="custom"
+                role="tab"
+                aria-selected="false"
+                data-tooltip="Choose resolution cap, bitrate, and HDR passthrough manually."
+              >
+                Custom
+              </button>
+            </div>
+            <p id="preset-caption" class="setting-caption">
+              Discord · up to 1080p · SDR BT.709 · sized strictly within your upload limit.
+            </p>
+
+            <!-- Discord Options -->
+            <div id="panel-discord" class="preset-options">
+              <div class="field-row">
+                <label for="discord-plan">Discord Plan</label>
+                <select
+                  id="discord-plan"
+                  data-tooltip="Select your account's Discord upload size limit so exports never get rejected."
+                >
+                  <option value="free">Free (10 MiB)</option>
+                  <option value="nitro_basic">Nitro Basic (50 MiB)</option>
+                  <option value="nitro">Nitro (500 MiB)</option>
+                  <option value="custom">Custom cap (MiB)</option>
+                </select>
+              </div>
+              <div id="discord-custom-cap-row" class="field-row hidden">
+                <label for="discord-custom-mib">Custom Cap (MiB)</label>
+                <input
+                  id="discord-custom-mib"
+                  type="number"
+                  min="1"
+                  max="2048"
+                  value="25"
+                  data-tooltip="Maximum output MP4 size in MiB (3% margin is reserved for container overhead)."
+                />
+              </div>
+
+              <div id="fit-grid" class="fit-grid">
+                <div class="fit-card">
+                  <span class="fit-tier">Native 1080p</span>
+                  <strong id="fit-native">—</strong>
+                  <span class="fit-sub">8 Mbps video</span>
+                </div>
+                <div class="fit-card">
+                  <span class="fit-tier">Step-down 720p</span>
+                  <strong id="fit-step">—</strong>
+                  <span class="fit-sub">4 Mbps video</span>
+                </div>
+                <div class="fit-card">
+                  <span class="fit-tier">Quality floor</span>
+                  <strong id="fit-floor">—</strong>
+                  <span class="fit-sub">1.2 Mbps floor</span>
+                </div>
+              </div>
+              <p id="fit-summary" class="setting-caption"></p>
+              <div id="fit-warning" class="warning-banner hidden"></div>
+            </div>
+
+            <!-- YouTube Options -->
+            <div id="panel-youtube" class="preset-options hidden">
+              <label
+                class="checkbox-row"
+                data-tooltip="Stream-copies the 10-bit HEVC HDR track with hvc1 tag instead of tonemapping to SDR."
+              >
+                <input type="checkbox" id="yt-passthrough-hdr" checked />
+                <span>Preserve HDR (HEVC 10-bit stream copy)</span>
+              </label>
+              <p class="setting-caption">
+                Keeps native HDR PQ/BT.2020 frames bit-identical when source is HEVC HDR; audio stems
+                still mix down to AAC.
+              </p>
+            </div>
+
+            <!-- Custom Options -->
+            <div id="panel-custom" class="preset-options hidden">
+              <div class="field-row">
+                <label for="custom-height">Max Height</label>
+                <select
+                  id="custom-height"
+                  data-tooltip="Downscale height while keeping aspect ratio, or keep Source resolution."
+                >
+                  <option value="">Source</option>
+                  <option value="1080">1080p</option>
+                  <option value="720">720p</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <label for="custom-bitrate">Video Bitrate (Mbps)</label>
+                <input
+                  id="custom-bitrate"
+                  type="number"
+                  min="1"
+                  max="120"
+                  step="1"
+                  value="16"
+                  data-tooltip="Higher bitrate preserves fast motion detail; file size scales linearly."
+                />
+              </div>
+              <label
+                class="checkbox-row"
+                data-tooltip="Copy HEVC HDR video untouched (requires Source resolution)."
+              >
+                <input type="checkbox" id="custom-hdr-passthrough" />
+                <span>HDR Passthrough (Source height only)</span>
+              </label>
+            </div>
+
+            <!-- Tonemap Controls -->
+            <div id="tonemap-section" class="sub-section hidden">
+              <div class="sub-heading">HDR → SDR Tonemap</div>
+              <div class="field-grid-2">
+                <div class="field-col">
+                  <label for="tonemap-curve">Curve</label>
+                  <select
+                    id="tonemap-curve"
+                    data-tooltip="Roll-off curve for compressing bright HDR highlights into SDR BT.709."
+                  >
+                    <option value="hable">Hable (filmic)</option>
+                    <option value="mobius">Mobius</option>
+                    <option value="reinhard">Reinhard</option>
+                    <option value="clip">Clip</option>
+                  </select>
+                </div>
+                <div class="field-col">
+                  <label for="tonemap-sdr-white">SDR White (nits)</label>
+                  <input
+                    id="tonemap-sdr-white"
+                    type="number"
+                    min="80"
+                    max="500"
+                    step="1"
+                    value="203"
+                    data-tooltip="Desktop SDR brightness level from Windows HDR settings; affects overall SDR exposure."
+                  />
+                </div>
+              </div>
+              <p class="setting-caption">
+                Uses the display's peak luminance and SDR white level to keep game highlights from
+                clipping or looking washed out.
+              </p>
+            </div>
+
+            <!-- Audio Mixdown -->
+            <div id="audio-section" class="sub-section hidden">
+              <div class="sub-heading">Audio Mixdown</div>
+              <div id="stem-sliders" class="stem-sliders"></div>
+              <label
+                class="checkbox-row"
+                data-tooltip="Keep separate audio streams in the MP4 instead of mixing all stems into one track."
+              >
+                <input type="checkbox" id="audio-preserve-stems" />
+                <span>Preserve separate audio tracks</span>
+              </label>
+            </div>
+
+            <!-- Destination & Run -->
+            <div class="sub-section">
+              <div class="field-col">
+                <label for="export-output-path">Destination MP4</label>
+                <div class="path-picker-row">
+                  <input
+                    id="export-output-path"
+                    type="text"
+                    spellcheck="false"
+                    data-tooltip="Output MP4 file path. Written atomically via a temporary sibling file."
+                  />
+                  <button
+                    id="btn-browse-export"
+                    class="btn btn-secondary"
+                    data-tooltip="Choose where to save the exported MP4."
+                  >
+                    Browse…
+                  </button>
+                </div>
+              </div>
+
+              <button
+                id="btn-run-export"
+                class="btn btn-primary btn-export-cta"
+                data-tooltip="Queue this export job in the background worker."
+              >
+                Export MP4
+              </button>
+            </div>
+          </section>
+        </aside>
+      </main>
+
+      <!-- Queue Slide-Over Drawer -->
+      <aside id="queue-drawer" class="queue-drawer hidden" aria-label="Export and proxy queue">
+        <div class="drawer-header">
+          <div>
+            <h3>Background Queue</h3>
+            <p class="setting-caption">
+              One worker at a time. Exports run ahead of 720p preview proxies.
+            </p>
+          </div>
+          <button id="btn-close-queue" class="btn-icon" aria-label="Close queue">✕</button>
+        </div>
+
+        <div class="drawer-policy">
+          <label
+            class="checkbox-row"
+            data-tooltip="By default exports pause while the replay buffer is encoding so games never lose frames."
+          >
+            <input type="checkbox" id="chk-allow-while-buffering" />
+            <span>Allow export while buffering</span>
+          </label>
+          <p class="setting-caption">
+            Off by default to protect GPU encoder headroom during gameplay. Turning this on runs
+            exports concurrently.
+          </p>
+        </div>
+
+        <div id="queue-list" class="queue-list"></div>
+      </aside>
+
+      <!-- Bottom Transport Bar -->
+      <footer class="transport-bar" aria-label="Capture transport and status">
+        <div class="transport-left">
+          <span id="capture-state-pill" class="state-pill is-idle">Idle</span>
+
+          <select
+            id="transport-display"
+            class="compact-select"
+            aria-label="Capture display"
+            data-tooltip="Select which monitor to capture. Colour space and peak nits come directly from DXGI."
+          ></select>
+
+          <span
+            id="transport-color-pill"
+            class="color-pill"
+            data-tooltip="Live colour space reported by the selected display or active capture session."
+          >
+            —
+          </span>
+
+          <select
+            id="transport-replay-s"
+            class="compact-select"
+            aria-label="Replay buffer length"
+            data-tooltip="One setting sets both buffer capacity and saved clip length. Longer buffers save via fast stream-copy."
+          >
+            <option value="30">30s replay</option>
+            <option value="45" selected>45s replay</option>
+            <option value="60">60s replay</option>
+            <option value="120">2m replay</option>
+          </select>
+
+          <label
+            class="chip-toggle"
+            data-tooltip="Capture desktop loopback audio as its own stem (mutually exclusive with per-app stems)."
+          >
+            <input type="checkbox" id="transport-audio-system" checked />
+            <span>System</span>
+          </label>
+          <label
+            class="chip-toggle"
+            data-tooltip="Capture default microphone input as a separate stem so you can rebalance it at export."
+          >
+            <input type="checkbox" id="transport-audio-mic" />
+            <span>Mic</span>
+          </label>
+        </div>
+
+        <div class="transport-center">
+          <span
+            id="transport-health-pill"
+            class="health-pill is-ok"
+            data-tooltip="Checks sampled frames for black/DRM output or a frozen compositor."
+          >
+            Health: OK
+          </span>
+          <span id="transport-counters" class="counters-text">Ready</span>
+        </div>
+
+        <div class="transport-right">
+          <button
+            id="btn-toggle-buffer"
+            class="btn btn-primary"
+            data-tooltip="Start or stop the background GPU replay buffer on the selected display."
+          >
+            Start Buffer
+          </button>
+          <button
+            id="btn-save-clip"
+            class="btn btn-secondary"
+            disabled
+            data-tooltip="Save the last replay window into the library now (global hotkey: F13)."
+          >
+            Save Clip (F13)
+          </button>
+          <button
+            id="btn-toggle-rec"
+            class="btn btn-secondary"
+            disabled
+            data-tooltip="Start or finish a continuous full-quality recording (global hotkey: F14)."
+          >
+            Record (F14)
+          </button>
+          <button
+            id="btn-screenshot-stub"
+            class="btn btn-ghost"
+            disabled
+            data-tooltip="Coming in M5 — full display and drag-a-region HDR/SDR screenshots."
+          >
+            Screenshot
+          </button>
+        </div>
+      </footer>
+
+      <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+      <div id="tooltip-bubble" class="tooltip-bubble hidden" role="tooltip"></div>
+    </div>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

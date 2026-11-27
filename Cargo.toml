@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/bloop-app",
     "crates/bloop-cli",
     "crates/bloop-core",
     "crates/bloop-export",

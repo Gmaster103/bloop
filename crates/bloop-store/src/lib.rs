@@ -60,7 +60,8 @@ impl ProxyStatus {
 }
 
 /// Filter applied when listing indexed clips.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ColorFilter {
     All,
     Hdr,
@@ -102,7 +103,7 @@ pub struct NewClip {
 }
 
 /// Summary returned by [`LibraryStore::scan_dir`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScanReport {
     pub added: usize,
     pub removed: usize,

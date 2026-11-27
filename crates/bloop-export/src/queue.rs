@@ -53,6 +53,9 @@ pub enum ExportJobKind {
     },
 }
 
+/// Callback invoked whenever a job changes status (called outside the queue mutex).
+pub type StatusListener = Arc<dyn Fn(JobId, &JobStatus) + Send + Sync>;
+
 struct QueuedJob {
     id: JobId,
     kind: ExportJobKind,
@@ -66,6 +69,7 @@ struct QueueState {
     exports: VecDeque<QueuedJob>,
     proxies: VecDeque<QueuedJob>,
     statuses: HashMap<JobId, JobStatus>,
+    on_change: Option<StatusListener>,
 }
 
 /// Background export & proxy worker respecting capture-buffer contention policy.
@@ -86,6 +90,7 @@ impl ExportQueue {
                 exports: VecDeque::new(),
                 proxies: VecDeque::new(),
                 statuses: HashMap::new(),
+                on_change: None,
             }),
             Condvar::new(),
         ));
@@ -102,44 +107,85 @@ impl ExportQueue {
         }
     }
 
+    /// Register a callback invoked on every job status transition.
+    pub fn set_on_change<F>(&self, callback: F)
+    where
+        F: Fn(JobId, &JobStatus) + Send + Sync + 'static,
+    {
+        let (lock, _) = &*self.inner;
+        let mut state = lock.lock().expect("queue lock");
+        state.on_change = Some(Arc::new(callback));
+    }
+
+    /// Whether the capture buffer is currently reported as active.
+    pub fn is_buffer_active(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let state = lock.lock().expect("queue lock");
+        state.buffer_active
+    }
+
+    /// Whether exports and proxies are allowed to run while buffering.
+    pub fn allow_while_buffering(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let state = lock.lock().expect("queue lock");
+        state.allow_while_buffering
+    }
+
     /// Notify the queue whether the replay capture buffer is actively encoding.
     pub fn set_buffer_active(&self, active: bool) {
-        let (lock, cv) = &*self.inner;
-        let mut state = lock.lock().expect("queue lock");
-        state.buffer_active = active;
-        refresh_paused_statuses(&mut state);
-        cv.notify_all();
+        let (listener, updates) = {
+            let (lock, cv) = &*self.inner;
+            let mut state = lock.lock().expect("queue lock");
+            state.buffer_active = active;
+            let updates = refresh_paused_statuses(&mut state);
+            let listener = state.on_change.clone();
+            cv.notify_all();
+            (listener, updates)
+        };
+        notify_listener(listener.as_ref(), &updates);
     }
 
     /// Update whether exports and proxies may run concurrently with an active buffer.
     pub fn set_allow_while_buffering(&self, allow: bool) {
-        let (lock, cv) = &*self.inner;
-        let mut state = lock.lock().expect("queue lock");
-        state.allow_while_buffering = allow;
-        refresh_paused_statuses(&mut state);
-        cv.notify_all();
+        let (listener, updates) = {
+            let (lock, cv) = &*self.inner;
+            let mut state = lock.lock().expect("queue lock");
+            state.allow_while_buffering = allow;
+            let updates = refresh_paused_statuses(&mut state);
+            let listener = state.on_change.clone();
+            cv.notify_all();
+            (listener, updates)
+        };
+        notify_listener(listener.as_ref(), &updates);
     }
 
     /// Queue a job and return its [`JobId`].
     pub fn enqueue(&self, priority: JobPriority, kind: ExportJobKind) -> JobId {
-        let (lock, cv) = &*self.inner;
-        let mut state = lock.lock().expect("queue lock");
-        let id = JobId(state.next_id);
-        state.next_id += 1;
+        let (id, initial_status, listener) = {
+            let (lock, cv) = &*self.inner;
+            let mut state = lock.lock().expect("queue lock");
+            let id = JobId(state.next_id);
+            state.next_id += 1;
 
-        let initial_status = if state.buffer_active && !state.allow_while_buffering {
-            JobStatus::PausedForBuffer
-        } else {
-            JobStatus::Queued
+            let initial_status = if state.buffer_active && !state.allow_while_buffering {
+                JobStatus::PausedForBuffer
+            } else {
+                JobStatus::Queued
+            };
+            state.statuses.insert(id, initial_status.clone());
+
+            let job = QueuedJob { id, kind };
+            match priority {
+                JobPriority::Export => state.exports.push_back(job),
+                JobPriority::Proxy => state.proxies.push_back(job),
+            }
+            let listener = state.on_change.clone();
+            cv.notify_all();
+            (id, initial_status, listener)
         };
-        state.statuses.insert(id, initial_status);
-
-        let job = QueuedJob { id, kind };
-        match priority {
-            JobPriority::Export => state.exports.push_back(job),
-            JobPriority::Proxy => state.proxies.push_back(job),
+        if let Some(cb) = listener {
+            cb(id, &initial_status);
         }
-        cv.notify_all();
         id
     }
 
@@ -182,26 +228,38 @@ impl Drop for ExportQueue {
     }
 }
 
-fn refresh_paused_statuses(state: &mut QueueState) {
+fn notify_listener(listener: Option<&StatusListener>, updates: &[(JobId, JobStatus)]) {
+    if let Some(cb) = listener {
+        for (id, status) in updates {
+            cb(*id, status);
+        }
+    }
+}
+
+fn refresh_paused_statuses(state: &mut QueueState) -> Vec<(JobId, JobStatus)> {
     let blocked = state.buffer_active && !state.allow_while_buffering;
     let target = if blocked {
         JobStatus::PausedForBuffer
     } else {
         JobStatus::Queued
     };
+    let mut updates = Vec::new();
     for job in state.exports.iter().chain(state.proxies.iter()) {
         if let Some(status) = state.statuses.get_mut(&job.id) {
-            if matches!(status, JobStatus::Queued | JobStatus::PausedForBuffer) {
+            if matches!(status, JobStatus::Queued | JobStatus::PausedForBuffer) && *status != target
+            {
                 *status = target.clone();
+                updates.push((job.id, target.clone()));
             }
         }
     }
+    updates
 }
 
 fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
     let (lock, cv) = &*shared;
     loop {
-        let job = {
+        let (job, listener_on_start) = {
             let mut state = lock.lock().expect("queue lock");
             loop {
                 if state.stop {
@@ -216,14 +274,26 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
                         .or_else(|| state.proxies.pop_front())
                         .expect("has_work checked");
                     state.statuses.insert(next.id, JobStatus::Running);
-                    break next;
+                    let listener = state.on_change.clone();
+                    break (next, listener);
                 }
                 if has_work && blocked {
-                    refresh_paused_statuses(&mut state);
+                    let updates = refresh_paused_statuses(&mut state);
+                    let listener = state.on_change.clone();
+                    if !updates.is_empty() {
+                        drop(state);
+                        notify_listener(listener.as_ref(), &updates);
+                        state = lock.lock().expect("queue lock");
+                        continue;
+                    }
                 }
                 state = cv.wait(state).expect("queue condvar wait");
             }
         };
+
+        if let Some(cb) = listener_on_start {
+            cb(job.id, &JobStatus::Running);
+        }
 
         let outcome = match job.kind {
             ExportJobKind::Poster {
@@ -251,8 +321,15 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
                 .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
         };
 
-        let mut state = lock.lock().expect("queue lock");
-        state.statuses.insert(job.id, outcome);
-        cv.notify_all();
+        let listener_on_done = {
+            let mut state = lock.lock().expect("queue lock");
+            state.statuses.insert(job.id, outcome.clone());
+            let listener = state.on_change.clone();
+            cv.notify_all();
+            listener
+        };
+        if let Some(cb) = listener_on_done {
+            cb(job.id, &outcome);
+        }
     }
 }

@@ -32,5 +32,8 @@
 
 ## Part 2: Tauri v2 Desktop App (`crates/bloop-app`)
 
-- [ ] **Task 4: Tauri v2 shell, tray, IPC commands, and Library/Export UI**
-  - Library grid (`All` / `HDR` / `SDR`), bottom transport/action bar, inline proxy player, and Discord/YouTube export panel.
+- [x] **Task 4: Tauri v2 shell, tray, IPC commands, and Library/Export UI**
+  - Tauri v2 shell (`crates/bloop-app`), single-instance guard, `WDA_EXCLUDEFROMCAPTURE` window protection, and system tray menu (`Open Library`, `Toggle Buffering`, `Save Clip (F13)`, `Toggle Recording (F14)`, `Quit`).
+  - Typed IPC commands for library management (`get_app_info`, `set_library_root`, `pick_library_folder`, `scan_library`, `list_clips`, `probe_clip`, `ensure_proxy`, `delete_clip`, `reveal_in_explorer`), exports (`compute_discord_fit`, `start_export`, `pick_export_path`, `list_jobs`, `set_allow_while_buffering`), and live capture transport (`list_displays`, `capture_start`, `capture_stop`, `capture_save_clip`, `capture_toggle_recording`, `get_capture_status`).
+  - Library grid (`All` / `HDR` / `SDR`), inline 720p SDR proxy player, Discord/YouTube/Custom export panel with pre-encode Discord fit cards, HDR→SDR tonemapping controls, per-stem audio mixdown sliders, slide-over job queue drawer, consequence tooltips on hover + focus, and bottom transport bar.
+  - Verified by `bloop-store`, `bloop-export`, `bloop-app`, `bloop-hotkeys`, `bloop-core --lib` tests, `cargo clippy --workspace --all-targets`, and `cargo build -p bloop-app`.

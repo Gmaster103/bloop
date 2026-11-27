@@ -7,14 +7,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::fit::{compute_fit, FitEstimate, DEFAULT_AUDIO_BPS};
 use crate::preset::{AudioMixOptions, ExportPreset};
 use crate::tonemap::{build_hdr_to_sdr_filter, build_sdr_scale_filter, TonemapConfig};
 
 /// Probed properties of an MKV master or MP4 clip.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaProbe {
     pub duration_s: f64,
     pub width: u32,
@@ -22,6 +22,7 @@ pub struct MediaProbe {
     pub is_hdr: bool,
     pub video_codec: String,
     pub audio_streams: usize,
+    pub audio_stream_titles: Vec<String>,
 }
 
 /// Summary of a finished export file.
@@ -116,6 +117,8 @@ struct FfprobeStream {
     width: Option<u32>,
     height: Option<u32>,
     color_transfer: Option<String>,
+    #[serde(default)]
+    tags: Option<std::collections::HashMap<String, String>>,
 }
 
 /// Inspect a media file's duration, dimensions, HDR transfer, codec, and audio stream count.
@@ -153,11 +156,24 @@ pub fn probe_media(path: &Path) -> Result<MediaProbe, ExportError> {
         .and_then(|f| f.duration)
         .and_then(|d| d.parse::<f64>().ok())
         .unwrap_or(0.0);
-    let audio_streams = parsed
+    let audio_stream_titles: Vec<String> = parsed
         .streams
         .iter()
         .filter(|s| s.codec_type.as_deref() == Some("audio"))
-        .count();
+        .enumerate()
+        .map(|(idx, s)| {
+            s.tags
+                .as_ref()
+                .and_then(|tags| {
+                    tags.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("title"))
+                        .map(|(_, v)| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                })
+                .unwrap_or_else(|| format!("Track {}", idx + 1))
+        })
+        .collect();
+    let audio_streams = audio_stream_titles.len();
 
     Ok(MediaProbe {
         duration_s,
@@ -166,6 +182,7 @@ pub fn probe_media(path: &Path) -> Result<MediaProbe, ExportError> {
         is_hdr: video.color_transfer.as_deref() == Some("smpte2084"),
         video_codec: video.codec_name.clone().unwrap_or_default(),
         audio_streams,
+        audio_stream_titles,
     })
 }
 
