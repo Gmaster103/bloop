@@ -1,6 +1,6 @@
 # bloop
 
-A small, offline-first Windows 10/11 replay buffer, screen recorder, and screenshot tool built in Rust and Tauri v2 with end-to-end HDR colour fidelity.
+A small, offline-first Windows 10/11 replay buffer, screen recorder, and screenshot tool built in Rust and Tauri v2 with end-to-end HDR colour fidelity. Never miss a blooper during your gaming sessions with your friends.
 
 - **True HDR masters (MKV):** Captures the composited desktop with `Windows.Graphics.Capture` in native FP16 scRGB (HDR) or BGRA8 (SDR), converts on the GPU to 10-bit PQ BT.2020 `P010` or `NV12`, and hardware-encodes via NVENC without process injection.
 - **Instant replay saves:** Disk-backed ring buffer with NTFS hardlinks + boundary remuxing (`clips/YYYY-MM-DD/`).
