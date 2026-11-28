@@ -10,9 +10,9 @@ use bloop_core::screenshot::{CapturedStill, CropRect, StillPixelFormat};
 use bloop_export::{
     export_clip, export_clip_range, extract_comparison_frame, extract_poster, ffmpeg_bin,
     ffprobe_bin, generate_hdr_test_pattern, generate_proxy, probe_keyframes, probe_media,
-    save_screenshot, trim_clip, AudioMixOptions, DiscordPlan, ExportError, ExportJobKind,
-    ExportPreset, ExportQueue, JobPriority, JobStatus, TikTokReframe, TonemapConfig, TonemapCurve,
-    TrimMode, TrimRange, UploadCapTable,
+    save_screenshot, trim_clip, trim_clip_with_options, AudioMixOptions, DiscordPlan, ExportError,
+    ExportJobKind, ExportPreset, ExportQueue, JobPriority, JobProgress, JobStatus, TikTokReframe,
+    TonemapConfig, TonemapCurve, TrimMode, TrimRange, UploadCapTable,
 };
 
 fn workdir(name: &str) -> PathBuf {
@@ -590,5 +590,67 @@ fn extracts_side_by_side_tonemap_comparison_frames_from_hdr() {
     assert_ne!(
         left_bytes, right_bytes,
         "Clip and Hable tonemapping must produce distinct comparison PNGs"
+    );
+}
+
+#[test]
+fn export_queue_reports_progress_and_trim_writes_separate_sidecar() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = workdir("progress_and_clean_trim");
+    let master = dir.join("master.mkv");
+    generate_4s_hdr_master_with_sidecar(&master);
+
+    let queue = ExportQueue::new(false);
+    let progress_events: Arc<Mutex<Vec<(bloop_export::JobId, JobProgress)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&progress_events);
+    queue.set_on_progress(move |id, progress| {
+        events_cb.lock().unwrap().push((id, progress.clone()));
+    });
+
+    let proxy_out = dir.join("proxy_progress.mp4");
+    let job_id = queue.enqueue(
+        JobPriority::Export,
+        ExportJobKind::Proxy {
+            input: master.clone(),
+            output: proxy_out.clone(),
+            is_hdr: true,
+            tonemap: TonemapConfig::default(),
+        },
+    );
+    assert_eq!(queue.wait_for(job_id), JobStatus::Done(proxy_out));
+
+    let captured: Vec<JobProgress> = progress_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| *id == job_id)
+        .map(|(_, p)| p.clone())
+        .collect();
+    assert!(!captured.is_empty(), "expected live progress events");
+    assert_eq!(captured.last().unwrap().percent, 100.0);
+    assert_eq!(captured.last().unwrap().eta_seconds, Some(0.0));
+
+    let clean_dir = dir.join("clean_clips");
+    let meta_dir = dir.join("metadata");
+    let trimmed = clean_dir.join("master.clean.mkv");
+    let trim_res = trim_clip_with_options(
+        &master,
+        &trimmed,
+        TrimRange::new(1.0, 2.5).unwrap(),
+        TrimMode::Fast,
+        Some(&meta_dir),
+        None,
+    )
+    .expect("clean trim succeeds");
+    assert!(trim_res.path.exists());
+    assert!(
+        !trimmed.with_extension("bloop.json").exists(),
+        "clean clip dir must not receive a sibling sidecar"
+    );
+    assert!(
+        meta_dir.join("master.clean.bloop.json").exists(),
+        "metadata dir must receive trimmed sidecar"
     );
 }

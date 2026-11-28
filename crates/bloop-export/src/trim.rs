@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::runner::{
-    ensure_parent_dir, ffmpeg_bin, ffprobe_bin, probe_media, run_atomic_ffmpeg, temp_sibling,
-    tool_command, ExportError, MediaProbe,
+    ensure_parent_dir, ffmpeg_bin, ffprobe_bin, probe_media, run_atomic_ffmpeg_with_progress,
+    temp_sibling, tool_command, ExportError, MediaProbe, ProgressFn,
 };
 
 const MIN_TRIM_DURATION_S: f64 = 0.05;
@@ -177,6 +177,19 @@ pub fn trim_clip(
     range: TrimRange,
     mode: TrimMode,
 ) -> Result<TrimResult, ExportError> {
+    trim_clip_with_options(input, output, range, mode, None, None)
+}
+
+/// Trim an MKV master `input` over `range` into `output`, optionally placing the
+/// `.bloop.json` sidecar in `sidecar_dir` and reporting live progress.
+pub fn trim_clip_with_options(
+    input: &Path,
+    output: &Path,
+    range: TrimRange,
+    mode: TrimMode,
+    sidecar_dir: Option<&Path>,
+    on_progress: Option<ProgressFn<'_>>,
+) -> Result<TrimResult, ExportError> {
     if paths_match(input, output) {
         return Err(ExportError::Unsupported(
             "trimmed output must not overwrite the original master".to_string(),
@@ -218,8 +231,7 @@ pub fn trim_clip(
                 "copy",
                 "-avoid_negative_ts",
                 "make_zero",
-            ])
-            .arg(&temp);
+            ]);
             (snapped, dur, cmd)
         }
         TrimMode::Exact => {
@@ -295,12 +307,11 @@ pub fn trim_clip(
             } else {
                 cmd.arg("-an");
             }
-            cmd.arg(&temp);
             (start, dur, cmd)
         }
     };
 
-    run_atomic_ffmpeg(cmd, &temp, output)?;
+    run_atomic_ffmpeg_with_progress(cmd, &temp, output, target_dur, on_progress)?;
 
     let bytes = fs::metadata(output)?.len();
     let final_duration_s = probe_media(output)
@@ -309,7 +320,14 @@ pub fn trim_clip(
         .filter(|d| *d > 0.0)
         .unwrap_or(target_dur);
 
-    write_trimmed_sidecar(input, output, &probe, actual_start_s, final_duration_s)?;
+    write_trimmed_sidecar(
+        input,
+        output,
+        sidecar_dir,
+        &probe,
+        actual_start_s,
+        final_duration_s,
+    )?;
 
     Ok(TrimResult {
         path: output.to_path_buf(),
@@ -320,9 +338,24 @@ pub fn trim_clip(
     })
 }
 
+fn sidecar_path(path: &Path, sidecar_dir: Option<&Path>) -> PathBuf {
+    match sidecar_dir {
+        Some(dir) => {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("clip");
+            dir.join(format!("{stem}.bloop.json"))
+        }
+        None => path.with_extension("bloop.json"),
+    }
+}
+
 fn write_trimmed_sidecar(
     input: &Path,
     output: &Path,
+    sidecar_dir: Option<&Path>,
     probe: &MediaProbe,
     actual_start_s: f64,
     duration_s: f64,
@@ -330,7 +363,17 @@ fn write_trimmed_sidecar(
     let start_offset_ns = (actual_start_s * 1_000_000_000.0).round() as i64;
     let duration_ns = (duration_s * 1_000_000_000.0).round().max(0.0) as i64;
 
-    let src_sidecar = input.with_extension("bloop.json");
+    let src_sidecar = match sidecar_dir {
+        Some(dir) => {
+            let candidate = sidecar_path(input, Some(dir));
+            if candidate.exists() {
+                candidate
+            } else {
+                input.with_extension("bloop.json")
+            }
+        }
+        None => input.with_extension("bloop.json"),
+    };
     let out_json: Value = if let Ok(raw) = fs::read_to_string(&src_sidecar) {
         if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) {
             let orig_start = parsed
@@ -353,7 +396,8 @@ fn write_trimmed_sidecar(
         default_sidecar_json(probe, start_offset_ns, duration_ns)
     };
 
-    let dst_sidecar = output.with_extension("bloop.json");
+    let dst_sidecar = sidecar_path(output, sidecar_dir);
+    ensure_parent_dir(&dst_sidecar)?;
     let serialized = serde_json::to_string(&out_json)
         .map_err(|err| ExportError::Unsupported(format!("sidecar serialization failed: {err}")))?;
     fs::write(dst_sidecar, serialized)?;

@@ -7,9 +7,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::preset::ExportPreset;
-use crate::runner::{export_clip_range, extract_poster, generate_proxy};
+use crate::runner::{
+    export_clip_range_with_progress, extract_poster, generate_proxy_with_progress, JobProgress,
+};
 use crate::tonemap::TonemapConfig;
-use crate::trim::{trim_clip, TrimMode, TrimRange};
+use crate::trim::{trim_clip_with_options, TrimMode, TrimRange};
 
 /// Unique identifier for a queued background job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,11 +60,15 @@ pub enum ExportJobKind {
         output: PathBuf,
         range: TrimRange,
         mode: TrimMode,
+        sidecar_dir: Option<PathBuf>,
     },
 }
 
 /// Callback invoked whenever a job changes status (called outside the queue mutex).
 pub type StatusListener = Arc<dyn Fn(JobId, &JobStatus) + Send + Sync>;
+
+/// Callback invoked when a running job reports updated progress/ETA (called outside the queue mutex).
+pub type ProgressListener = Arc<dyn Fn(JobId, &JobProgress) + Send + Sync>;
 
 struct QueuedJob {
     id: JobId,
@@ -77,7 +83,9 @@ struct QueueState {
     exports: VecDeque<QueuedJob>,
     proxies: VecDeque<QueuedJob>,
     statuses: HashMap<JobId, JobStatus>,
+    progress: HashMap<JobId, JobProgress>,
     on_change: Option<StatusListener>,
+    on_progress: Option<ProgressListener>,
 }
 
 /// Background export & proxy worker respecting capture-buffer contention policy.
@@ -98,7 +106,9 @@ impl ExportQueue {
                 exports: VecDeque::new(),
                 proxies: VecDeque::new(),
                 statuses: HashMap::new(),
+                progress: HashMap::new(),
                 on_change: None,
+                on_progress: None,
             }),
             Condvar::new(),
         ));
@@ -123,6 +133,23 @@ impl ExportQueue {
         let (lock, _) = &*self.inner;
         let mut state = lock.lock().expect("queue lock");
         state.on_change = Some(Arc::new(callback));
+    }
+
+    /// Register a callback invoked when a running job reports live progress.
+    pub fn set_on_progress<F>(&self, callback: F)
+    where
+        F: Fn(JobId, &JobProgress) + Send + Sync + 'static,
+    {
+        let (lock, _) = &*self.inner;
+        let mut state = lock.lock().expect("queue lock");
+        state.on_progress = Some(Arc::new(callback));
+    }
+
+    /// Snapshot the latest [`JobProgress`] for a currently running job.
+    pub fn progress(&self, id: JobId) -> Option<JobProgress> {
+        let (lock, _) = &*self.inner;
+        let state = lock.lock().expect("queue lock");
+        state.progress.get(&id).cloned()
     }
 
     /// Whether the capture buffer is currently reported as active.
@@ -303,6 +330,20 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
             cb(job.id, &JobStatus::Running);
         }
 
+        let job_id = job.id;
+        let shared_for_progress = Arc::clone(&shared);
+        let on_progress_cb = move |prog: JobProgress| {
+            let listener = {
+                let (lock, _) = &*shared_for_progress;
+                let mut state = lock.lock().expect("queue lock");
+                state.progress.insert(job_id, prog.clone());
+                state.on_progress.clone()
+            };
+            if let Some(cb) = listener {
+                cb(job_id, &prog);
+            }
+        };
+
         let outcome = match job.kind {
             ExportJobKind::Poster {
                 input,
@@ -317,29 +358,50 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
                 output,
                 is_hdr,
                 tonemap,
-            } => generate_proxy(&input, &output, is_hdr, &tonemap)
-                .map(JobStatus::Done)
-                .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
+            } => generate_proxy_with_progress(
+                &input,
+                &output,
+                is_hdr,
+                &tonemap,
+                Some(&on_progress_cb),
+            )
+            .map(JobStatus::Done)
+            .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
             ExportJobKind::Export {
                 input,
                 output,
                 preset,
                 range,
-            } => export_clip_range(&input, &output, &preset, range)
-                .map(|r| JobStatus::Done(r.path))
-                .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
+            } => export_clip_range_with_progress(
+                &input,
+                &output,
+                &preset,
+                range,
+                Some(&on_progress_cb),
+            )
+            .map(|r| JobStatus::Done(r.path))
+            .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
             ExportJobKind::Trim {
                 input,
                 output,
                 range,
                 mode,
-            } => trim_clip(&input, &output, range, mode)
-                .map(|r| JobStatus::Done(r.path))
-                .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
+                sidecar_dir,
+            } => trim_clip_with_options(
+                &input,
+                &output,
+                range,
+                mode,
+                sidecar_dir.as_deref(),
+                Some(&on_progress_cb),
+            )
+            .map(|r| JobStatus::Done(r.path))
+            .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
         };
 
         let listener_on_done = {
             let mut state = lock.lock().expect("queue lock");
+            state.progress.remove(&job_id);
             state.statuses.insert(job.id, outcome.clone());
             let listener = state.on_change.clone();
             cv.notify_all();

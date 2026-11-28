@@ -8,14 +8,16 @@
 //! encoder can live on different threads without the session needing its own
 //! thread and message pump.
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::core::{factory, IInspectable, Interface};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
+    GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::SizeInt32;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
@@ -31,6 +33,44 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// A SystemRelativeTime tick is one hundred nanoseconds.
 const NS_PER_TICK: i64 = 100;
+
+/// Whether new capture sessions ask Windows to draw its yellow capture border.
+static BORDER_REQUIRED: AtomicBool = AtomicBool::new(true);
+
+/// Choose whether capture sessions started from now on show the Windows capture
+/// border. Hiding it needs Windows 11 / Windows 10 build 20348+; older builds keep it.
+pub fn set_capture_border_required(required: bool) {
+    BORDER_REQUIRED.store(required, Ordering::Relaxed);
+}
+
+/// The border preference new capture sessions will use.
+pub fn capture_border_required() -> bool {
+    BORDER_REQUIRED.load(Ordering::Relaxed)
+}
+
+/// Ask once per process for borderless capture access; unpackaged apps are
+/// granted it silently on builds that support it.
+fn request_borderless_access() {
+    static REQUESTED: OnceLock<()> = OnceLock::new();
+    REQUESTED.get_or_init(|| {
+        if let Ok(op) =
+            GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+        {
+            let _ = op.get();
+        }
+    });
+}
+
+/// Apply the border preference; must run before `StartCapture`.
+fn apply_border_preference(session: &GraphicsCaptureSession) {
+    if capture_border_required() {
+        return; // Windows default: border shown.
+    }
+    request_borderless_access();
+    // IsBorderRequired lives on IGraphicsCaptureSession3; older Windows builds
+    // lack it, so a failure simply leaves the border visible.
+    let _ = session.SetIsBorderRequired(false);
+}
 
 /// A frame handed over by the capture session.
 ///
@@ -110,6 +150,7 @@ impl CaptureSession {
         .map_err(capture_error)?;
 
         let session = pool.CreateCaptureSession(&item).map_err(capture_error)?;
+        apply_border_preference(&session);
         session.StartCapture().map_err(capture_error)?;
 
         Ok(Self {
@@ -216,6 +257,7 @@ impl CaptureSession {
         .map_err(capture_error)?;
 
         let session = pool.CreateCaptureSession(&item).map_err(capture_error)?;
+        apply_border_preference(&session);
         Ok(Self {
             _item: item,
             _device: device.d3d_device().clone(),
@@ -277,4 +319,19 @@ fn capture_item(monitor: HMONITOR) -> Result<GraphicsCaptureItem, PlatformError>
 /// Pass a Windows failure through rather than inventing a friendlier one.
 fn capture_error(error: windows::core::Error) -> PlatformError {
     PlatformError::Win(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_border_preference_toggles_cleanly() {
+        let initial = capture_border_required();
+        set_capture_border_required(false);
+        assert!(!capture_border_required());
+        set_capture_border_required(true);
+        assert!(capture_border_required());
+        set_capture_border_required(initial);
+    }
 }

@@ -10,8 +10,8 @@ use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
     compute_fit, extract_poster, save_screenshot_hdr_master, save_screenshot_sdr,
     write_preview_bmp, AudioMixOptions, DiscordPlan, ExportJobKind, ExportPreset, ExportQueue,
-    JobId, JobPriority, JobStatus, RenderedSdrPixels, TikTokReframe, TonemapConfig, TonemapCurve,
-    TrimMode, TrimRange,
+    JobId, JobPriority, JobProgress, JobStatus, RenderedSdrPixels, TikTokReframe, TonemapConfig,
+    TonemapCurve, TrimMode, TrimRange,
 };
 use bloop_hotkeys::Action;
 use bloop_platform::{
@@ -19,8 +19,7 @@ use bloop_platform::{
     get_launch_at_login, list_displays, power_source, DisplayInfo, PowerSource, RunningProcessInfo,
 };
 use bloop_store::{
-    dated_screenshot_dir, poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus,
-    ScreenshotRecord,
+    poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus, ScreenshotRecord,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -28,8 +27,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::capture::{CaptureCallbacks, CaptureController};
 use crate::hotkeys::AppHotkeyManager;
 use crate::settings::{
-    default_settings_path, load_settings, AppSettings, AudioMixerMode, CodecPreference,
-    HelpEntryDto, HotkeyConflictDto, SETTINGS_HELP,
+    default_data_folder, default_settings_path, load_settings, AppSettings, AudioMixerMode,
+    CodecPreference, HelpEntryDto, HotkeyConflictDto, StorageLayout, SETTINGS_HELP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +60,7 @@ pub struct JobRecord {
     pub output_path: String,
     pub status: JobStatusDto,
     pub error: Option<String>,
+    pub progress: Option<JobProgress>,
     pub created_at_s: i64,
 }
 
@@ -252,6 +252,10 @@ pub struct TrimFailedPayload {
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfoDto {
     pub library_root: String,
+    pub clean_clip_folder: bool,
+    pub data_folder: String,
+    pub default_data_folder: String,
+    pub default_exports_dir: Option<String>,
     pub allow_while_buffering: bool,
     pub buffer_active: bool,
 }
@@ -390,19 +394,23 @@ impl AppState {
         settings_path: PathBuf,
     ) -> Result<Self, String> {
         let mut settings = load_settings(&settings_path, &initial_root);
-        let root = if settings_path.exists() && settings.storage.clip_folder.is_absolute() {
-            settings.storage.clip_folder.clone()
-        } else {
+        if !settings_path.exists() || !settings.storage.clip_folder.is_absolute() {
             settings.storage.clip_folder = initial_root.clone();
-            initial_root
-        };
-        std::fs::create_dir_all(&root)
-            .map_err(|e| format!("failed to create library root {}: {e}", root.display()))?;
-        let db_path = root.join("library.db");
-        let store = LibraryStore::open(&db_path)
-            .map_err(|e| format!("failed to open library index {}: {e}", db_path.display()))?;
-        let _ = store.scan_dir(&root);
+        }
+        let layout = settings.storage.resolve_layout();
+        layout
+            .ensure_dirs()
+            .map_err(|e| format!("failed to prepare storage directories: {e}"))?;
+        let store = LibraryStore::open(&layout.db_path)
+            .map_err(|e| format!("failed to open library index {}: {e}", layout.db_path.display()))?;
+        let _ = store.scan_layout(
+            &layout.clips_root,
+            Some(&layout.scan_screenshots_root()),
+            layout.sidecar_dir.as_deref(),
+            layout.clean_mode,
+        );
         let allow_while_buffering = settings.exports.allow_while_buffering;
+        let root = layout.clips_root;
 
         Ok(Self {
             library_root: Mutex::new(root),
@@ -419,6 +427,30 @@ impl AppState {
         })
     }
 
+    pub fn storage_layout(&self) -> StorageLayout {
+        self.settings
+            .lock()
+            .expect("settings lock")
+            .storage
+            .resolve_layout()
+    }
+
+    pub fn app_info(&self) -> AppInfoDto {
+        let layout = self.storage_layout();
+        let default_data = default_data_folder(&layout.clips_root);
+        AppInfoDto {
+            library_root: layout.clips_root.to_string_lossy().into_owned(),
+            clean_clip_folder: layout.clean_mode,
+            data_folder: layout.data_root.to_string_lossy().into_owned(),
+            default_data_folder: default_data.to_string_lossy().into_owned(),
+            default_exports_dir: layout
+                .exports_dir
+                .map(|p| p.to_string_lossy().into_owned()),
+            allow_while_buffering: self.queue.allow_while_buffering(),
+            buffer_active: self.queue.is_buffer_active(),
+        }
+    }
+
     pub fn attach_app_handle(self: &Arc<Self>, handle: AppHandle) {
         {
             let mut slot = self.app_handle.lock().expect("app_handle lock");
@@ -432,6 +464,30 @@ impl AppState {
             };
             state.handle_job_status_change(job_id, status);
         });
+
+        let weak_for_progress = Arc::downgrade(self);
+        self.queue.set_on_progress(move |job_id, progress| {
+            let Some(state) = weak_for_progress.upgrade() else {
+                return;
+            };
+            state.handle_job_progress(job_id, progress);
+        });
+    }
+
+    fn handle_job_progress(&self, job_id: JobId, progress: &JobProgress) {
+        let changed = {
+            let mut jobs = self.jobs.lock().expect("jobs lock");
+            if let Some(record) = jobs.iter_mut().find(|j| j.id == job_id.0) {
+                record.progress = Some(progress.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let snapshot = self.jobs_snapshot();
+            self.emit_event("jobs-updated", snapshot);
+        }
     }
 
     fn handle_job_status_change(&self, job_id: JobId, status: &JobStatus) {
@@ -442,10 +498,12 @@ impl AppState {
                     JobStatus::Queued => {
                         record.status = JobStatusDto::Queued;
                         record.error = None;
+                        record.progress = None;
                     }
                     JobStatus::PausedForBuffer => {
                         record.status = JobStatusDto::PausedForBuffer;
                         record.error = None;
+                        record.progress = None;
                     }
                     JobStatus::Running => {
                         record.status = JobStatusDto::Running;
@@ -455,10 +513,12 @@ impl AppState {
                         record.status = JobStatusDto::Done;
                         record.output_path = path.to_string_lossy().into_owned();
                         record.error = None;
+                        record.progress = None;
                     }
                     JobStatus::Failed(err) => {
                         record.status = JobStatusDto::Failed;
                         record.error = Some(err.clone());
+                        record.progress = None;
                     }
                 }
                 Some(record.clone())
@@ -472,14 +532,21 @@ impl AppState {
             match (job.kind, job.status, job.clip_id) {
                 (JobKindDto::Poster, JobStatusDto::Done, Some(clip_id)) => {
                     let store = self.store.lock().expect("store lock");
-                    if store.set_poster(clip_id, Path::new(&job.output_path)).is_ok() {
+                    if store
+                        .set_poster(clip_id, Path::new(&job.output_path))
+                        .is_ok()
+                    {
                         library_changed = true;
                     }
                 }
                 (JobKindDto::Proxy, JobStatusDto::Done, Some(clip_id)) => {
                     let store = self.store.lock().expect("store lock");
                     if store
-                        .set_proxy(clip_id, ProxyStatus::Ready, Some(Path::new(&job.output_path)))
+                        .set_proxy(
+                            clip_id,
+                            ProxyStatus::Ready,
+                            Some(Path::new(&job.output_path)),
+                        )
                         .is_ok()
                     {
                         library_changed = true;
@@ -506,9 +573,12 @@ impl AppState {
                 }
                 (JobKindDto::Trim, JobStatusDto::Done, _) => {
                     let trimmed_path = PathBuf::from(&job.output_path);
+                    let sidecar_dir = self.storage_layout().sidecar_dir;
                     let ingested = {
                         let store = self.store.lock().expect("store lock");
-                        store.ingest_clip(&trimmed_path).ok()
+                        store
+                            .ingest_clip_with_sidecar_dir(&trimmed_path, sidecar_dir.as_deref())
+                            .ok()
                     };
                     if let Some(mut new_clip) = ingested {
                         let poster = poster_path(&self.cache_dir(), new_clip.id);
@@ -517,8 +587,7 @@ impl AppState {
                             sdr_white_nits: new_clip.sdr_white_nits.unwrap_or(203.0),
                             ..TonemapConfig::default()
                         };
-                        if extract_poster(&trimmed_path, &poster, new_clip.is_hdr, &tonemap)
-                            .is_ok()
+                        if extract_poster(&trimmed_path, &poster, new_clip.is_hdr, &tonemap).is_ok()
                         {
                             let store = self.store.lock().expect("store lock");
                             if store.set_poster(new_clip.id, &poster).is_ok() {
@@ -561,13 +630,18 @@ impl AppState {
         }
     }
 
+    pub fn emit_screenshot_failed(&self, error: String) {
+        tracing::error!("screenshot failed: {error}");
+        self.emit_event("screenshot-failed", ScreenshotFailedPayload { error });
+    }
+
     pub fn jobs_snapshot(&self) -> Vec<JobRecord> {
         let jobs = self.jobs.lock().expect("jobs lock");
         jobs.iter().rev().cloned().collect()
     }
 
     pub fn cache_dir(&self) -> PathBuf {
-        self.library_root.lock().expect("root lock").join(".cache")
+        self.storage_layout().cache_dir
     }
 
     pub fn enqueue_poster_if_missing(&self, clip: &ClipRecord) -> Option<JobRecord> {
@@ -679,6 +753,7 @@ impl AppState {
             output: output.clone(),
             range,
             mode,
+            sidecar_dir: self.storage_layout().sidecar_dir,
         };
         self.register_and_enqueue(
             JobPriority::Export,
@@ -699,7 +774,9 @@ impl AppState {
                     && j.kind == kind
                     && matches!(
                         j.status,
-                        JobStatusDto::Queued | JobStatusDto::PausedForBuffer | JobStatusDto::Running
+                        JobStatusDto::Queued
+                            | JobStatusDto::PausedForBuffer
+                            | JobStatusDto::Running
                     )
             })
             .cloned()
@@ -733,6 +810,7 @@ impl AppState {
             output_path: output_path.to_string_lossy().into_owned(),
             status,
             error: None,
+            progress: None,
             created_at_s: unix_now_s(),
         };
         {
@@ -753,9 +831,10 @@ impl AppState {
     }
 
     pub fn ingest_saved_clip(&self, saved: &SavedClip, sdr_white_nits: f32) {
+        let sidecar_dir = self.storage_layout().sidecar_dir;
         let mut record = {
             let store = self.store.lock().expect("store lock");
-            match store.ingest_clip(&saved.path) {
+            match store.ingest_clip_with_sidecar_dir(&saved.path, sidecar_dir.as_deref()) {
                 Ok(rec) => rec,
                 Err(_) => return,
             }
@@ -778,12 +857,7 @@ impl AppState {
         let record_for_auto = record.clone();
         let title_for_toast = record.title.clone();
         let hdr_tag = if record.is_hdr { "HDR" } else { "SDR" };
-        self.emit_event(
-            "clip-saved",
-            ClipSavedPayload {
-                clip: record,
-            },
-        );
+        self.emit_event("clip-saved", ClipSavedPayload { clip: record });
         self.emit_event("library-updated", ());
         self.show_topmost_toast(
             "Clip saved",
@@ -831,7 +905,9 @@ impl AppState {
             return;
         }
 
-        let mut out_path = default_export_path(&clip.path, "discord");
+        let mut out_path = self
+            .storage_layout()
+            .default_export_path(&clip.path, "discord");
         if let Some(dir) = discord_dir {
             if !dir.as_os_str().is_empty() {
                 if let Some(file_name) = out_path.file_name() {
@@ -857,7 +933,10 @@ impl AppState {
         let _ = self.enqueue_export(clip, out_path, preset, None, "Auto Discord MP4".to_string());
     }
 
-    pub fn grab_still_for_display(&self, display_id: u32) -> Result<(CapturedStill, DisplayInfo), String> {
+    pub fn grab_still_for_display(
+        &self,
+        display_id: u32,
+    ) -> Result<(CapturedStill, DisplayInfo), String> {
         let active_capture = {
             let capture = self.capture.lock().expect("capture lock");
             if capture.is_active() {
@@ -886,20 +965,13 @@ impl AppState {
         region: Option<CropRect>,
         cached_full_rgb: Option<&RenderedSdrPixels>,
     ) -> Result<(ScreenshotRecord, bool), String> {
-        let root = self.library_root.lock().expect("root lock").clone();
-        let custom_shot_dir = {
-            let s = self.settings.lock().expect("settings lock");
-            s.storage.screenshot_folder.clone()
-        };
+        let layout = self.storage_layout();
         let now_s = unix_now_s();
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let dest_dir = match custom_shot_dir {
-            Some(dir) if !dir.as_os_str().is_empty() => dir,
-            _ => dated_screenshot_dir(&root, now_s),
-        };
+        let dest_dir = layout.screenshot_save_dir(now_s);
         let stem = format!("shot-{millis}");
 
         let (saved, rendered) =
@@ -1064,14 +1136,11 @@ impl AppState {
                 std::thread::spawn(move || match state.grab_still_for_display(display_id) {
                     Ok((still, _)) => {
                         if let Err(err) = state.finalize_screenshot(still, None, None) {
-                            state.emit_event(
-                                "screenshot-failed",
-                                ScreenshotFailedPayload { error: err },
-                            );
+                            state.emit_screenshot_failed(err);
                         }
                     }
                     Err(err) => {
-                        state.emit_event("screenshot-failed", ScreenshotFailedPayload { error: err });
+                        state.emit_screenshot_failed(err);
                     }
                 });
             }
@@ -1084,14 +1153,11 @@ impl AppState {
                 std::thread::spawn(move || match state.grab_still_for_display(display_id) {
                     Ok((still, display)) => {
                         if let Err(err) = state.begin_region_screenshot(still, display) {
-                            state.emit_event(
-                                "screenshot-failed",
-                                ScreenshotFailedPayload { error: err },
-                            );
+                            state.emit_screenshot_failed(err);
                         }
                     }
                     Err(err) => {
-                        state.emit_event("screenshot-failed", ScreenshotFailedPayload { error: err });
+                        state.emit_screenshot_failed(err);
                     }
                 });
             }
@@ -1109,6 +1175,11 @@ impl AppState {
     }
 
     pub fn emit_pipeline_notice(&self, title: &str, message: &str, is_error: bool) {
+        if is_error {
+            tracing::error!(%title, %message, "pipeline notice");
+        } else {
+            tracing::info!(%title, %message, "pipeline notice");
+        }
         self.emit_event(
             "pipeline-notice",
             PipelineNoticePayload {
@@ -1173,7 +1244,9 @@ impl AppState {
             let h_px = (88.0 * scale).round() as i32;
             let x = (left + width as i32 - w_px - 24).max(left);
             let y = (top + height as i32 - h_px - 64).max(top);
-            let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+            let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                x, y,
+            )));
         }
         let _ = app.emit_to("bloop-toast", "toast-show", &payload);
         let _ = win.show();
@@ -1202,7 +1275,7 @@ impl AppState {
                 live_preview_fps: p.live_preview_fps,
             }
         };
-        let root = self.library_root.lock().expect("root lock").clone();
+        let layout = self.storage_layout();
         let queue = Arc::clone(&self.queue);
         let weak_save = Arc::downgrade(self);
         let weak_status = Arc::downgrade(self);
@@ -1231,18 +1304,28 @@ impl AppState {
             }),
         };
         let mut capture = self.capture.lock().expect("capture lock");
-        capture.start(config, root, queue, callbacks)
+        capture.start(config, layout, queue, callbacks)
     }
 
     pub fn settings_snapshot(&self, conflicts: Vec<HotkeyConflictDto>) -> SettingsSnapshotDto {
         let settings = self.settings.lock().expect("settings lock").clone();
-        let root = self.library_root.lock().expect("root lock").clone();
+        let layout = settings.storage.resolve_layout();
         let power = match power_source() {
             PowerSource::Ac => "ac",
             PowerSource::Battery => "battery",
             PowerSource::Unknown => "unknown",
         };
-        let free_disk = free_disk_bytes(&root).unwrap_or(0);
+        let free_clips = free_disk_bytes(&layout.clips_root).ok();
+        let free_data = if layout.data_root != layout.clips_root {
+            free_disk_bytes(&layout.data_root).ok()
+        } else {
+            None
+        };
+        let free_disk = match (free_clips, free_data) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0,
+        };
         let launch_actual = get_launch_at_login().unwrap_or(settings.startup.launch_at_login);
         SettingsSnapshotDto {
             settings,
@@ -1315,6 +1398,7 @@ pub fn resolve_display_info(display_id: u32, still: &CapturedStill) -> DisplayIn
         })
 }
 
+#[cfg(test)]
 pub fn default_export_path(input: &Path, suffix: &str) -> PathBuf {
     let stem = input
         .file_stem()
@@ -1413,8 +1497,12 @@ mod tests {
                 .unwrap()
         };
 
-        let p1 = state.enqueue_poster_if_missing(&clip).expect("first poster");
-        let p2 = state.enqueue_poster_if_missing(&clip).expect("dedup poster");
+        let p1 = state
+            .enqueue_poster_if_missing(&clip)
+            .expect("first poster");
+        let p2 = state
+            .enqueue_poster_if_missing(&clip)
+            .expect("dedup poster");
         assert_eq!(p1.id, p2.id);
 
         let x1 = state.enqueue_proxy_if_needed(&clip).expect("first proxy");
@@ -1538,5 +1626,54 @@ mod tests {
         assert!(hdr_indexed, "async HDR master was not written and indexed");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_mode_keeps_clip_folder_mkv_only_and_routes_support_files_to_data_dir() {
+        use bloop_core::screenshot::StillPixelFormat;
+
+        let dir = std::env::temp_dir().join(format!("bloop-app-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clips_dir = dir.join("clips_only");
+        let data_dir = dir.join("support_data");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+
+        let settings_path = dir.join("settings.json");
+        let mut cfg = AppSettings::default_for_root(clips_dir.clone());
+        cfg.storage.clean_clip_folder = true;
+        cfg.storage.data_folder = Some(data_dir.clone());
+        crate::settings::save_settings(&settings_path, &cfg).expect("save clean settings");
+
+        let state = Arc::new(
+            AppState::new_with_settings_path(clips_dir.clone(), settings_path)
+                .expect("init clean AppState"),
+        );
+
+        assert!(data_dir.join("library.db").exists());
+        assert!(!clips_dir.join("library.db").exists());
+        assert_eq!(state.cache_dir(), data_dir.join("cache"));
+
+        let info = state.app_info();
+        assert!(info.clean_clip_folder);
+        assert_eq!(
+            info.default_exports_dir,
+            Some(data_dir.join("exports").to_string_lossy().into_owned())
+        );
+
+        let still = CapturedStill {
+            width: 4,
+            height: 2,
+            format: StillPixelFormat::Bgra8Srgb,
+            color: ColorInfo::sdr_709(),
+            sdr_white_nits: None,
+            pixels: vec![128; 4 * 2 * 4],
+        };
+        let (shot, _) = state
+            .finalize_screenshot(still, None, None)
+            .expect("save screenshot in clean mode");
+        assert!(shot.path.starts_with(data_dir.join("screenshots")));
+        assert_eq!(std::fs::read_dir(&clips_dir).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

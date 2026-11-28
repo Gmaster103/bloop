@@ -3,9 +3,11 @@
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +29,214 @@ pub struct MediaProbe {
     pub video_codec: String,
     pub audio_streams: usize,
     pub audio_stream_titles: Vec<String>,
+}
+
+/// Live progress snapshot reported while an FFmpeg export, trim, or proxy runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobProgress {
+    pub percent: f32,
+    pub eta_seconds: Option<f64>,
+    pub speed: Option<f64>,
+    pub out_time_s: f64,
+    pub total_duration_s: f64,
+}
+
+/// Borrowed progress callback passed to FFmpeg runner functions.
+pub type ProgressFn<'a> = &'a (dyn Fn(JobProgress) + Send + Sync);
+
+const EMA_ALPHA: f64 = 0.3;
+const MIN_ETA_ELAPSED_S: f64 = 0.5;
+const MIN_ETA_MEDIA_S: f64 = 0.05;
+const MIN_EMIT_INTERVAL_S: f64 = 0.25;
+
+/// Smooths FFmpeg progress samples into throttled percentages and remaining-time ETAs.
+#[derive(Debug, Clone)]
+pub struct ProgressEstimator {
+    total_duration_s: f64,
+    ema_rate: Option<f64>,
+    last_sample_elapsed_s: Option<f64>,
+    last_sample_out_time_s: f64,
+    last_emit_elapsed_s: Option<f64>,
+}
+
+impl ProgressEstimator {
+    pub fn new(total_duration_s: f64) -> Self {
+        let total = if total_duration_s.is_finite() && total_duration_s > 0.0 {
+            total_duration_s
+        } else {
+            0.0
+        };
+        Self {
+            total_duration_s: total,
+            ema_rate: None,
+            last_sample_elapsed_s: None,
+            last_sample_out_time_s: 0.0,
+            last_emit_elapsed_s: None,
+        }
+    }
+
+    /// Incorporate one FFmpeg progress block at `elapsed_s` wall time since start.
+    pub fn update_at(
+        &mut self,
+        out_time_s: f64,
+        ffmpeg_speed: Option<f64>,
+        elapsed_s: f64,
+        is_end: bool,
+    ) -> Option<JobProgress> {
+        let out_time = if out_time_s.is_finite() {
+            out_time_s.max(0.0)
+        } else {
+            0.0
+        };
+        let valid_ffmpeg_speed = ffmpeg_speed.filter(|s| s.is_finite() && *s > 0.001);
+
+        if is_end {
+            let rate = valid_ffmpeg_speed.or(self.ema_rate);
+            let final_out = if self.total_duration_s > 0.0 {
+                self.total_duration_s.max(out_time)
+            } else {
+                out_time
+            };
+            self.last_emit_elapsed_s = Some(elapsed_s);
+            return Some(JobProgress {
+                percent: 100.0,
+                eta_seconds: Some(0.0),
+                speed: rate,
+                out_time_s: final_out,
+                total_duration_s: self.total_duration_s,
+            });
+        }
+
+        let inst_rate = match self.last_sample_elapsed_s {
+            Some(prev_elapsed) if elapsed_s - prev_elapsed >= 0.1 => {
+                let delta_wall = elapsed_s - prev_elapsed;
+                let delta_media = out_time - self.last_sample_out_time_s;
+                if delta_media > 0.0 {
+                    Some(delta_media / delta_wall)
+                } else {
+                    valid_ffmpeg_speed
+                }
+            }
+            _ => valid_ffmpeg_speed,
+        };
+
+        self.last_sample_elapsed_s = Some(elapsed_s);
+        self.last_sample_out_time_s = out_time;
+
+        if let Some(rate) = inst_rate.filter(|r| r.is_finite() && *r > 0.001) {
+            self.ema_rate = Some(match self.ema_rate {
+                Some(prev) => EMA_ALPHA * rate + (1.0 - EMA_ALPHA) * prev,
+                None => rate,
+            });
+        }
+
+        if let Some(prev_emit) = self.last_emit_elapsed_s {
+            if elapsed_s - prev_emit < MIN_EMIT_INTERVAL_S {
+                return None;
+            }
+        }
+        self.last_emit_elapsed_s = Some(elapsed_s);
+
+        let percent = if self.total_duration_s > 0.0 {
+            ((out_time / self.total_duration_s) * 100.0).clamp(0.0, 99.9) as f32
+        } else {
+            0.0
+        };
+
+        let eta_seconds = if elapsed_s >= MIN_ETA_ELAPSED_S
+            && out_time > MIN_ETA_MEDIA_S
+            && self.total_duration_s > 0.0
+        {
+            self.ema_rate
+                .filter(|r| r.is_finite() && *r > 0.001)
+                .map(|rate| (self.total_duration_s - out_time).max(0.0) / rate)
+        } else {
+            None
+        };
+
+        Some(JobProgress {
+            percent,
+            eta_seconds,
+            speed: self.ema_rate.or(valid_ffmpeg_speed),
+            out_time_s: out_time,
+            total_duration_s: self.total_duration_s,
+        })
+    }
+}
+
+/// Line-by-line parser for FFmpeg's `-progress pipe:1` key/value output.
+#[derive(Debug, Default)]
+pub(crate) struct FfmpegProgressParser {
+    out_time_us: Option<f64>,
+    out_time_hms: Option<f64>,
+    speed: Option<f64>,
+}
+
+impl FfmpegProgressParser {
+    pub(crate) fn feed_line(&mut self, line: &str) -> Option<(f64, Option<f64>, bool)> {
+        let trimmed = line.trim();
+        let (key, val) = trimmed.split_once('=')?;
+        let key = key.trim();
+        let val = val.trim();
+
+        match key {
+            "out_time_us" => {
+                if !val.eq_ignore_ascii_case("N/A") {
+                    if let Ok(us) = val.parse::<i64>() {
+                        if us >= 0 {
+                            self.out_time_us = Some((us as f64) / 1_000_000.0);
+                        }
+                    }
+                }
+            }
+            "out_time" => {
+                if !val.eq_ignore_ascii_case("N/A") && !val.starts_with('-') {
+                    if let Some(secs) = parse_hms_seconds(val) {
+                        self.out_time_hms = Some(secs);
+                    }
+                }
+            }
+            "speed" => {
+                if !val.eq_ignore_ascii_case("N/A") {
+                    let num = val.trim_end_matches(['x', 'X']).trim();
+                    if let Ok(s) = num.parse::<f64>() {
+                        if s.is_finite() && s > 0.0 {
+                            self.speed = Some(s);
+                        }
+                    }
+                }
+            }
+            "progress" => {
+                let is_end = val == "end";
+                if is_end || val == "continue" {
+                    let out_time = self.out_time_us.or(self.out_time_hms).unwrap_or(0.0);
+                    let speed = self.speed;
+                    self.out_time_us = None;
+                    self.out_time_hms = None;
+                    self.speed = None;
+                    return Some((out_time, speed, is_end));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+fn parse_hms_seconds(raw: &str) -> Option<f64> {
+    let mut parts = raw.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let total = h * 3600.0 + m * 60.0 + s;
+    if total.is_finite() && total >= 0.0 {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 /// Summary of a finished export file.
@@ -343,6 +553,17 @@ pub fn generate_proxy(
     is_hdr: bool,
     tonemap: &TonemapConfig,
 ) -> Result<PathBuf, ExportError> {
+    generate_proxy_with_progress(input, output, is_hdr, tonemap, None)
+}
+
+/// Generate a 720p 8-bit SDR H.264/AAC MP4 preview proxy while reporting live progress.
+pub fn generate_proxy_with_progress(
+    input: &Path,
+    output: &Path,
+    is_hdr: bool,
+    tonemap: &TonemapConfig,
+    on_progress: Option<ProgressFn<'_>>,
+) -> Result<PathBuf, ExportError> {
     ensure_parent_dir(output)?;
     let probe = probe_media(input)?;
     let temp = temp_sibling(output);
@@ -381,10 +602,9 @@ pub fn generate_proxy(
         "tv",
         "-movflags",
         "+faststart",
-    ])
-    .arg(&temp);
+    ]);
 
-    run_atomic_ffmpeg(cmd, &temp, output)?;
+    run_atomic_ffmpeg_with_progress(cmd, &temp, output, probe.duration_s, on_progress)?;
     Ok(output.to_path_buf())
 }
 
@@ -404,6 +624,17 @@ pub fn export_clip_range(
     output: &Path,
     preset: &ExportPreset,
     range: Option<TrimRange>,
+) -> Result<ExportResult, ExportError> {
+    export_clip_range_with_progress(input, output, preset, range, None)
+}
+
+/// Export `input` (or an optional `[start_s, end_s]` window) to `output` while reporting live progress.
+pub fn export_clip_range_with_progress(
+    input: &Path,
+    output: &Path,
+    preset: &ExportPreset,
+    range: Option<TrimRange>,
+    on_progress: Option<ProgressFn<'_>>,
 ) -> Result<ExportResult, ExportError> {
     ensure_parent_dir(output)?;
     let probe = probe_media(input)?;
@@ -626,8 +857,7 @@ pub fn export_clip_range(
         }
     };
 
-    cmd.arg(&temp);
-    run_atomic_ffmpeg(cmd, &temp, output)?;
+    run_atomic_ffmpeg_with_progress(cmd, &temp, output, effective_duration_s, on_progress)?;
 
     let bytes = fs::metadata(output)?.len();
     let final_probe = probe_media(output).ok();
@@ -828,6 +1058,91 @@ pub(crate) fn run_atomic_ffmpeg(
     }
 }
 
+/// Execute `cmd` (without an output argument yet), appending `-nostats -progress pipe:1`
+/// and `temp`, streaming progress to `on_progress`, and atomically moving `temp` to `output`.
+pub(crate) fn run_atomic_ffmpeg_with_progress(
+    mut cmd: Command,
+    temp: &Path,
+    output: &Path,
+    total_duration_s: f64,
+    on_progress: Option<ProgressFn<'_>>,
+) -> Result<(), ExportError> {
+    cmd.args(["-nostats", "-progress", "pipe:1"])
+        .arg(temp)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = fs::remove_file(temp);
+            return Err(ExportError::Ffmpeg(format!(
+                "failed to invoke ffmpeg: {err}"
+            )));
+        }
+    };
+
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    if let Some(stdout) = child.stdout.take() {
+        let started = Instant::now();
+        let mut parser = FfmpegProgressParser::default();
+        let mut estimator = ProgressEstimator::new(total_duration_s);
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if let Some((out_time_s, speed, is_end)) = parser.feed_line(&line) {
+                        if let Some(cb) = on_progress {
+                            let elapsed_s = started.elapsed().as_secs_f64();
+                            if let Some(progress) =
+                                estimator.update_at(out_time_s, speed, elapsed_s, is_end)
+                            {
+                                cb(progress);
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let status = child.wait();
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    match status {
+        Ok(st) if st.success() => {
+            if output.exists() {
+                let _ = fs::remove_file(output);
+            }
+            fs::rename(temp, output)?;
+            Ok(())
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(temp);
+            Err(ExportError::Ffmpeg(stderr_text.trim().to_string()))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(temp);
+            Err(ExportError::Ffmpeg(format!(
+                "failed waiting for ffmpeg: {err}"
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,5 +1211,51 @@ mod tests {
         let _cmd = tool_command(fallback);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffmpeg_progress_parser_handles_us_hms_na_and_speed() {
+        let mut parser = FfmpegProgressParser::default();
+        assert_eq!(parser.feed_line("frame=12"), None);
+        assert_eq!(parser.feed_line("out_time_us=1500000"), None);
+        assert_eq!(parser.feed_line("speed=2.50x"), None);
+        assert_eq!(
+            parser.feed_line("progress=continue"),
+            Some((1.5, Some(2.5), false))
+        );
+
+        // N/A out_time_us falls back to out_time HMS.
+        assert_eq!(parser.feed_line("out_time_us=N/A"), None);
+        assert_eq!(parser.feed_line("out_time=00:01:02.500000"), None);
+        assert_eq!(parser.feed_line("speed=N/A"), None);
+        assert_eq!(parser.feed_line("progress=end"), Some((62.5, None, true)));
+    }
+
+    #[test]
+    fn progress_estimator_warms_up_smooths_throttles_and_finishes() {
+        let mut est = ProgressEstimator::new(20.0);
+
+        // Initial sample before 0.5s warmup emits percentage but no speculative ETA.
+        let p0 = est
+            .update_at(0.5, Some(2.0), 0.25, false)
+            .expect("first emit");
+        assert!((p0.percent - 2.5).abs() < 0.01);
+        assert_eq!(p0.eta_seconds, None);
+
+        // Sample within 250ms throttle window is dropped.
+        assert!(est.update_at(1.0, Some(2.0), 0.40, false).is_none());
+
+        // After 0.5s warmup, smoothed ETA is reported.
+        let p1 = est
+            .update_at(4.0, Some(2.0), 1.0, false)
+            .expect("post-warmup emit");
+        assert!((p1.percent - 20.0).abs() < 0.01);
+        let eta = p1.eta_seconds.expect("eta after warmup");
+        assert!(eta > 0.0 && eta < 20.0);
+
+        // End always emits 100% and 0s ETA regardless of throttle window.
+        let done = est.update_at(20.0, Some(2.5), 1.05, true).expect("end emit");
+        assert_eq!(done.percent, 100.0);
+        assert_eq!(done.eta_seconds, Some(0.0));
     }
 }

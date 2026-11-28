@@ -19,6 +19,10 @@ const state = {
   captureStatus: null,
   allowWhileBuffering: false,
   libraryRoot: "",
+  cleanClipFolder: false,
+  dataFolder: "",
+  defaultDataFolder: "",
+  defaultExportsDir: null,
   trimDurationS: 0,
   trimStartS: 0,
   trimEndS: 0,
@@ -47,6 +51,23 @@ function formatTimestamp(secs) {
   const m = Math.floor(s / 60);
   const rem = (s % 60).toFixed(1).padStart(4, "0");
   return `${m}:${rem}`;
+}
+
+function formatEta(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return "";
+  }
+  if (seconds < 1) return "<1s";
+  const total = Math.round(seconds);
+  if (total < 60) return `~${total}s`;
+  if (total < 3600) {
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `~${m}m ${s}s`;
+  }
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  return `~${h}h ${m}m`;
 }
 
 function isWindowNarrowed() {
@@ -176,9 +197,18 @@ function defaultExportPathFor(clipPath, suffix) {
 async function refreshAppInfo() {
   const info = await invoke("get_app_info");
   state.libraryRoot = info.library_root;
+  state.cleanClipFolder = !!info.clean_clip_folder;
+  state.dataFolder = info.data_folder || "";
+  state.defaultDataFolder = info.default_data_folder || "";
+  state.defaultExportsDir = info.default_exports_dir || null;
   state.allowWhileBuffering = info.allow_while_buffering;
   el("library-root-text").textContent = info.library_root;
-  el("library-root-pill").title = info.library_root;
+  el("library-root-pill").title = info.clean_clip_folder
+    ? `${info.library_root} (Clean mode · data in ${info.data_folder})`
+    : info.library_root;
+  el("library-root-pill").dataset.tooltip = info.clean_clip_folder
+    ? `Clean mode active: only .mkv clips are stored here. Support files live in ${info.data_folder}.`
+    : "Active library folder holding clips, library.db, and cached proxies.";
   el("chk-allow-while-buffering").checked = info.allow_while_buffering;
 }
 
@@ -266,6 +296,68 @@ async function refreshLibrary() {
   }
 }
 
+function currentHotkeys() {
+  return state.settingsSnapshot?.settings?.hotkeys || {};
+}
+
+function hotkeyOrDash(value) {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  return trimmed || "—";
+}
+
+function makeStrong(text) {
+  const strong = document.createElement("strong");
+  strong.textContent = text;
+  return strong;
+}
+
+function renderEmptyBody(mode) {
+  const body = el("empty-body");
+  const hk = currentHotkeys();
+  if (mode === "screenshots") {
+    const full = (hk.screenshot_full || "").trim();
+    const region = (hk.screenshot_region || "").trim();
+    if (full && region) {
+      body.replaceChildren(
+        document.createTextNode("Press "),
+        makeStrong(full),
+        document.createTextNode(" for a full screenshot or "),
+        makeStrong(region),
+        document.createTextNode(" to drag a region, or use the buttons below.")
+      );
+    } else if (full) {
+      body.replaceChildren(
+        document.createTextNode("Press "),
+        makeStrong(full),
+        document.createTextNode(" for a full screenshot, or use the buttons below.")
+      );
+    } else if (region) {
+      body.replaceChildren(
+        document.createTextNode("Press "),
+        makeStrong(region),
+        document.createTextNode(" to drag a region, or use the buttons below.")
+      );
+    } else {
+      body.textContent = "Use the buttons below to capture a full screenshot or drag a region.";
+    }
+    return;
+  }
+
+  const save = (hk.save_clip || "").trim();
+  if (save) {
+    body.replaceChildren(
+      document.createTextNode("Save a replay with "),
+      makeStrong(save),
+      document.createTextNode(
+        " while buffering, or switch to a folder that already holds bloop MKV clips."
+      )
+    );
+  } else {
+    body.textContent =
+      "Save a replay while buffering, or switch to a folder that already holds bloop MKV clips.";
+  }
+}
+
 function renderLibraryGrid() {
   const grid = el("library-grid");
   const empty = el("library-empty");
@@ -274,8 +366,7 @@ function renderLibraryGrid() {
   if (state.view === "screenshots") {
     if (state.screenshots.length === 0) {
       el("empty-title").textContent = "No screenshots yet";
-      el("empty-body").innerHTML =
-        "Press <strong>F15</strong> for a full screenshot or <strong>F16</strong> to drag a region, or use the buttons below.";
+      renderEmptyBody("screenshots");
       empty.classList.remove("hidden");
       return;
     }
@@ -337,8 +428,7 @@ function renderLibraryGrid() {
 
   if (state.clips.length === 0) {
     el("empty-title").textContent = "No clips indexed yet";
-    el("empty-body").innerHTML =
-      "Save a replay with <strong>F13</strong> while buffering, or switch to a folder that already holds bloop MKV clips.";
+    renderEmptyBody("clips");
     empty.classList.remove("hidden");
     return;
   }
@@ -567,7 +657,18 @@ function updateInspectorPreview(clip) {
       statusText.textContent = "Proxy paused while capture buffer is active.";
     } else {
       spinner.classList.remove("hidden");
-      statusText.textContent = "Generating 720p SDR preview…";
+      const proxyJob = state.jobs.find(
+        (j) => j.clip_id === clip.id && j.kind === "proxy" && j.status === "running"
+      );
+      if (proxyJob?.progress) {
+        const pct = Math.round(proxyJob.progress.percent);
+        const eta = formatEta(proxyJob.progress.eta_seconds);
+        statusText.textContent = eta
+          ? `Generating 720p SDR preview… ${pct}% · ${eta} left`
+          : `Generating 720p SDR preview… ${pct}%`;
+      } else {
+        statusText.textContent = "Generating 720p SDR preview…";
+      }
     }
     caption.textContent = "You can export immediately while the preview proxy builds.";
   }
@@ -628,8 +729,14 @@ function updateOutputPathDefault(clip) {
           ? destMap?.tiktok_dir
           : destMap?.custom_dir;
   const basePath = defaultExportPathFor(clip.path, state.preset);
-  if (dirOverride && String(dirOverride).trim()) {
-    const cleanDir = String(dirOverride).replace(/[\\/]+$/, "");
+  const resolvedDir =
+    dirOverride && String(dirOverride).trim()
+      ? String(dirOverride).trim()
+      : state.cleanClipFolder && state.defaultExportsDir
+        ? state.defaultExportsDir
+        : null;
+  if (resolvedDir) {
+    const cleanDir = resolvedDir.replace(/[\\/]+$/, "");
     const normalized = basePath.replace(/\//g, "\\");
     const file = normalized.slice(normalized.lastIndexOf("\\") + 1);
     el("export-output-path").value = `${cleanDir}\\${file}`;
@@ -728,6 +835,22 @@ function applyJobsSnapshot(jobs) {
   badge.textContent = String(activeCount);
   badge.classList.toggle("is-active", activeCount > 0);
 
+  const runningJob = jobs.find((j) => j.status === "running");
+  const etaInline = el("queue-eta-inline");
+  if (runningJob) {
+    if (runningJob.progress) {
+      const pct = Math.round(runningJob.progress.percent);
+      const eta = formatEta(runningJob.progress.eta_seconds);
+      etaInline.textContent = eta ? `${pct}% · ${eta}` : `${pct}%`;
+    } else {
+      etaInline.textContent = "Starting…";
+    }
+    etaInline.classList.remove("hidden");
+  } else {
+    etaInline.textContent = "";
+    etaInline.classList.add("hidden");
+  }
+
   const list = el("queue-list");
   list.innerHTML = "";
   if (jobs.length === 0) {
@@ -735,44 +858,86 @@ function applyJobsSnapshot(jobs) {
     empty.className = "setting-caption";
     empty.textContent = "No export or proxy jobs yet.";
     list.appendChild(empty);
-    return;
+  } else {
+    for (const job of jobs) {
+      const item = document.createElement("div");
+      item.className = "queue-item";
+
+      const top = document.createElement("div");
+      top.className = "queue-item-top";
+
+      const title = document.createElement("span");
+      title.className = "queue-item-title";
+      title.textContent = `${job.clip_title} · ${job.label}`;
+
+      const status = document.createElement("span");
+      const statusClass =
+        job.status === "running"
+          ? "is-running"
+          : job.status === "paused_for_buffer"
+            ? "is-paused"
+            : job.status === "done"
+              ? "is-done"
+              : job.status === "failed"
+                ? "is-failed"
+                : "";
+      status.className = `queue-status ${statusClass}`;
+      if (job.status === "running") {
+        if (job.progress) {
+          const pct = Math.round(job.progress.percent);
+          const eta = formatEta(job.progress.eta_seconds);
+          status.textContent = eta ? `running · ${pct}% · ${eta} left` : `running · ${pct}%`;
+        } else {
+          status.textContent = "running · starting…";
+        }
+      } else {
+        status.textContent = job.status.replace(/_/g, " ");
+      }
+
+      top.appendChild(title);
+      top.appendChild(status);
+      item.appendChild(top);
+
+      if (job.status === "running") {
+        const progressRow = document.createElement("div");
+        progressRow.className = "queue-progress-row";
+
+        const track = document.createElement("div");
+        track.className = "queue-progress-track";
+        const fill = document.createElement("div");
+        if (job.progress) {
+          fill.className = "queue-progress-fill";
+          fill.style.width = `${Math.max(0, Math.min(100, job.progress.percent)).toFixed(1)}%`;
+        } else {
+          fill.className = "queue-progress-fill is-indeterminate";
+        }
+        track.appendChild(fill);
+        progressRow.appendChild(track);
+
+        if (job.progress?.speed && Number.isFinite(job.progress.speed) && job.progress.speed > 0) {
+          const spd = document.createElement("span");
+          spd.className = "queue-speed";
+          spd.textContent = `${job.progress.speed.toFixed(1)}x`;
+          progressRow.appendChild(spd);
+        }
+
+        item.appendChild(progressRow);
+      }
+
+      const sub = document.createElement("div");
+      sub.className = "queue-item-sub";
+      sub.textContent = job.error ? `Error: ${job.error}` : job.output_path;
+
+      item.appendChild(sub);
+      list.appendChild(item);
+    }
   }
 
-  for (const job of jobs) {
-    const item = document.createElement("div");
-    item.className = "queue-item";
-
-    const top = document.createElement("div");
-    top.className = "queue-item-top";
-
-    const title = document.createElement("span");
-    title.className = "queue-item-title";
-    title.textContent = `${job.clip_title} · ${job.label}`;
-
-    const status = document.createElement("span");
-    const statusClass =
-      job.status === "running"
-        ? "is-running"
-        : job.status === "paused_for_buffer"
-          ? "is-paused"
-          : job.status === "done"
-            ? "is-done"
-            : job.status === "failed"
-              ? "is-failed"
-              : "";
-    status.className = `queue-status ${statusClass}`;
-    status.textContent = job.status.replace(/_/g, " ");
-
-    top.appendChild(title);
-    top.appendChild(status);
-
-    const sub = document.createElement("div");
-    sub.className = "queue-item-sub";
-    sub.textContent = job.error ? `Error: ${job.error}` : job.output_path;
-
-    item.appendChild(top);
-    item.appendChild(sub);
-    list.appendChild(item);
+  if (state.selectedClipId !== null) {
+    const clip = state.clips.find((c) => c.id === state.selectedClipId);
+    if (clip && clip.proxy_status !== "ready") {
+      updateInspectorPreview(clip);
+    }
   }
 }
 
@@ -798,7 +963,9 @@ function applyCaptureStatus(status) {
   el("btn-toggle-buffer").textContent = active ? "Stop Buffer" : "Start Buffer";
   el("btn-save-clip").disabled = !active;
   el("btn-toggle-rec").disabled = !active;
-  el("btn-toggle-rec").textContent = status.state === "recording" ? "Finish Rec (F14)" : "Record (F14)";
+  const recKey = hotkeyOrDash(currentHotkeys().toggle_recording);
+  el("btn-toggle-rec").textContent =
+    status.state === "recording" ? `Finish Rec (${recKey})` : `Record (${recKey})`;
   el("transport-display").disabled = active;
   el("transport-replay-s").disabled = active;
   el("transport-audio-system").disabled = active;
@@ -1434,14 +1601,32 @@ function applySettingsSnapshot(snapshot) {
     }
   }
 
-  // Sync hotkey labels on bottom transport buttons.
-  el("btn-save-clip").textContent = `Save Clip (${s.hotkeys.save_clip || "—"})`;
-  el("btn-toggle-rec").textContent =
-    state.captureStatus?.state === "recording"
-      ? `Finish Rec (${s.hotkeys.toggle_recording || "—"})`
-      : `Record (${s.hotkeys.toggle_recording || "—"})`;
-  el("btn-screenshot-full").textContent = `Screenshot (${s.hotkeys.screenshot_full || "—"})`;
-  el("btn-screenshot-region").textContent = `Region (${s.hotkeys.screenshot_region || "—"})`;
+  // Sync hotkey labels and tooltips on bottom transport buttons + empty state.
+  const saveKey = hotkeyOrDash(s.hotkeys.save_clip);
+  const recKey = hotkeyOrDash(s.hotkeys.toggle_recording);
+  const shotFullKey = hotkeyOrDash(s.hotkeys.screenshot_full);
+  const shotRegionKey = hotkeyOrDash(s.hotkeys.screenshot_region);
+
+  const btnSave = el("btn-save-clip");
+  btnSave.textContent = `Save Clip (${saveKey})`;
+  btnSave.dataset.tooltip = `Save the last replay window into the library now (global hotkey: ${saveKey}).`;
+
+  const btnRec = el("btn-toggle-rec");
+  btnRec.textContent =
+    state.captureStatus?.state === "recording" ? `Finish Rec (${recKey})` : `Record (${recKey})`;
+  btnRec.dataset.tooltip = `Start or finish a continuous full-quality recording (global hotkey: ${recKey}).`;
+
+  const btnShotFull = el("btn-screenshot-full");
+  btnShotFull.textContent = `Screenshot (${shotFullKey})`;
+  btnShotFull.dataset.tooltip = `Capture the whole selected display as an 8-bit sRGB PNG (plus 16-bit HDR PNG on HDR displays) and copy to clipboard (${shotFullKey}).`;
+
+  const btnShotRegion = el("btn-screenshot-region");
+  btnShotRegion.textContent = `Region (${shotRegionKey})`;
+  btnShotRegion.dataset.tooltip = `Freeze the display and drag a region to capture and copy to clipboard (${shotRegionKey}).`;
+
+  if (!el("library-empty").classList.contains("hidden")) {
+    renderEmptyBody(state.view === "screenshots" ? "screenshots" : "clips");
+  }
 
   // Sync export defaults.
   if (typeof s.exports.default_discord_plan === "string") {
@@ -1503,6 +1688,12 @@ function populateSettingsModal() {
 
   // Storage
   el("set-clip-folder").value = d.storage.clip_folder || "";
+  el("set-clean-clip-folder").checked = !!d.storage.clean_clip_folder;
+  el("set-data-folder").value = d.storage.data_folder || "";
+  if (state.defaultDataFolder) {
+    el("set-data-folder").placeholder = `Default: ${state.defaultDataFolder}`;
+  }
+  syncCleanStorageUi();
   el("set-shot-folder").value = d.storage.screenshot_folder || "";
   el("set-proxy-days").value =
     d.storage.proxy_retention_days === null || d.storage.proxy_retention_days === undefined
@@ -1551,6 +1742,8 @@ function populateSettingsModal() {
   el("set-start-buffer").checked = !!d.startup.start_buffering_on_launch;
   el("set-start-minimized").checked = !!d.startup.start_minimized_to_tray;
   el("set-pause-battery").checked = !!d.startup.pause_on_battery;
+  el("set-show-capture-border").checked = d.capture?.show_capture_border ?? true;
+  el("set-hide-from-capture").checked = !!d.capture?.hide_from_capture;
   const pwr = state.settingsSnapshot.power_source || "unknown";
   const pwrPill = el("set-power-pill");
   pwrPill.className = `state-pill ${pwr === "battery" ? "is-failed" : pwr === "ac" ? "is-buffering" : "is-idle"}`;
@@ -1605,6 +1798,17 @@ function commitEditingProfileFields() {
   p.live_preview = el("prof-live-preview").checked;
   p.live_preview_fps = Math.max(1, Math.min(10, Number(el("prof-live-preview-fps").value) || 4));
   p.health_warnings = el("prof-health-warnings").checked;
+}
+
+function syncCleanStorageUi() {
+  const clean = el("set-clean-clip-folder").checked;
+  const wrap = el("set-data-folder-wrap");
+  wrap.classList.toggle("is-disabled", !clean);
+  el("set-data-folder").disabled = !clean;
+  el("btn-browse-data-folder").disabled = !clean;
+  el("set-shot-folder").placeholder = clean
+    ? "Default: <Data Folder>\\screenshots\\YYYY-MM-DD"
+    : "Default: <Clips Folder>\\screenshots\\YYYY-MM-DD";
 }
 
 function syncAudioModeUi() {
@@ -1730,6 +1934,9 @@ function collectDraftSettingsFromDom() {
   const d = state.draftSettings;
   const mib = 1024 * 1024;
   d.storage.clip_folder = el("set-clip-folder").value.trim() || d.storage.clip_folder;
+  d.storage.clean_clip_folder = el("set-clean-clip-folder").checked;
+  const dataDir = el("set-data-folder").value.trim();
+  d.storage.data_folder = dataDir ? dataDir : null;
   const shotDir = el("set-shot-folder").value.trim();
   d.storage.screenshot_folder = shotDir ? shotDir : null;
   const daysRaw = el("set-proxy-days").value.trim();
@@ -1774,6 +1981,11 @@ function collectDraftSettingsFromDom() {
     start_buffering_on_launch: el("set-start-buffer").checked,
     start_minimized_to_tray: el("set-start-minimized").checked,
     pause_on_battery: el("set-pause-battery").checked,
+  };
+  d.capture = {
+    ...(d.capture || {}),
+    show_capture_border: el("set-show-capture-border").checked,
+    hide_from_capture: el("set-hide-from-capture").checked,
   };
   return d;
 }
@@ -1992,9 +2204,19 @@ function bindSettingsEvents() {
   el("btn-browse-clip-folder").addEventListener("click", async () => {
     const picked = await invoke("pick_folder", {
       defaultDir: el("set-clip-folder").value.trim() || null,
-      title: "Choose Clips & Buffer Folder",
+      title: "Choose Clips Folder",
     });
     if (picked) el("set-clip-folder").value = picked;
+  });
+
+  el("set-clean-clip-folder").addEventListener("change", syncCleanStorageUi);
+
+  el("btn-browse-data-folder").addEventListener("click", async () => {
+    const picked = await invoke("pick_folder", {
+      defaultDir: el("set-data-folder").value.trim() || state.defaultDataFolder || null,
+      title: "Choose Support / Data Folder",
+    });
+    if (picked) el("set-data-folder").value = picked;
   });
 
   el("btn-browse-shot-folder").addEventListener("click", async () => {
@@ -2133,6 +2355,10 @@ function bindSettingsEvents() {
       const snap = await invoke("save_settings", { settings: updated });
       applySettingsSnapshot(snap);
       await refreshAppInfo();
+      if (state.selectedClipId !== null) {
+        const clip = state.clips.find((c) => c.id === state.selectedClipId);
+        if (clip) updateOutputPathDefault(clip);
+      }
       closeSettingsModal();
       if (snap.conflicts && snap.conflicts.length > 0) {
         showToast(

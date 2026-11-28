@@ -22,7 +22,9 @@ use std::fmt;
 
 pub use audio_capture::{available_audio_sources, supports_process_loopback, WasapiAudioSource};
 
-pub use capture::{CaptureSession, CapturedFrame};
+pub use capture::{
+    capture_border_required, set_capture_border_required, CaptureSession, CapturedFrame,
+};
 pub use clipboard::copy_image_to_clipboard;
 pub use convert::{ConvertedSurface, Converter, DxgiInput, PREVIEW_HEIGHT, PREVIEW_WIDTH};
 pub use device::{share_texture, DeviceHandle, DeviceLease};

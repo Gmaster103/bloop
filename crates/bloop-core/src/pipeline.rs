@@ -349,6 +349,8 @@ pub struct PipelineConfig {
     pub buffer_dir: PathBuf,
     /// Directory a finished recording is written into.
     pub output_dir: PathBuf,
+    /// Optional separate directory for `.bloop.json` sidecars written by recordings.
+    pub sidecar_dir: Option<PathBuf>,
     /// Seconds between encoder keyframes.
     pub keyframe_interval_s: u32,
     /// Target bitrate in bits per second.
@@ -689,6 +691,7 @@ impl Pipeline {
                 replay_ns: self.cfg.replay_ns,
                 dest_dir,
                 filename_stem,
+                sidecar_dir: None,
             },
             pinned: Arc::clone(&self.pinned),
             paths,
@@ -712,6 +715,7 @@ impl Pipeline {
             replay_ns: self.newest_ns - start_ns,
             dest_dir: self.cfg.output_dir.clone(),
             filename_stem: format!("recording-{start_ns}"),
+            sidecar_dir: self.cfg.sidecar_dir.clone(),
         };
         let saved = {
             let saver = &self.saver;

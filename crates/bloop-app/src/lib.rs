@@ -3,6 +3,7 @@
 mod capture;
 mod commands;
 mod hotkeys;
+pub mod logging;
 mod settings;
 mod state;
 
@@ -16,38 +17,86 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, WindowEvent};
 
 use crate::settings::AppSettings;
-use crate::state::{unix_now_s, AppState, ScreenshotFailedPayload};
+use crate::state::{unix_now_s, AppState};
 
 /// Launch the `bloop` Tauri v2 desktop application.
 pub fn run(initial_root: PathBuf) {
-    let state = Arc::new(AppState::new(initial_root).expect("initialize bloop application state"));
+    logging::init();
 
-    tauri::Builder::default()
+    let state = match AppState::new(initial_root) {
+        Ok(state) => Arc::new(state),
+        Err(err) => {
+            tracing::error!("failed to initialize application state: {err}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("bloop failed to start")
+                .set_description(format!("{err}\n\nLogs: {}", logging::log_dir().display()))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            return;
+        }
+    };
+
+    {
+        let capture = &state.settings.lock().expect("settings lock").capture;
+        let show = capture.show_capture_border;
+        let hide = capture.hide_from_capture;
+        bloop_platform::set_capture_border_required(show);
+        tracing::info!(
+            show_capture_border = show,
+            hide_from_capture = hide,
+            "capture preferences applied"
+        );
+    }
+
+    if let Err(err) = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
         .manage(Arc::clone(&state))
         .setup(move |app| {
             let handle = app.handle().clone();
-            let root = state.library_root.lock().expect("root lock").clone();
-            app.asset_protocol_scope().allow_directory(&root, true)?;
+            let layout = state.storage_layout();
+            let scope = app.asset_protocol_scope();
+            scope.allow_directory(&layout.clips_root, true)?;
+            scope.allow_directory(&layout.data_root, true)?;
+            if layout.screenshots_root != layout.clips_root
+                && layout.screenshots_root != layout.data_root
+            {
+                let _ = scope.allow_directory(&layout.screenshots_root, true);
+            }
 
             state.attach_app_handle(handle.clone());
 
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_content_protected(true);
-            }
-
             let startup_settings = state.settings.lock().expect("settings lock").clone();
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(err) =
+                    window.set_content_protected(startup_settings.capture.hide_from_capture)
+                {
+                    tracing::warn!("failed to set content protection on main window: {err}");
+                }
+            }
             if let Some(shot_dir) = &startup_settings.storage.screenshot_folder {
                 if !shot_dir.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(shot_dir);
-                    let _ = app.asset_protocol_scope().allow_directory(shot_dir, true);
+                    if let Err(err) = std::fs::create_dir_all(shot_dir) {
+                        tracing::warn!(
+                            path = %shot_dir.display(),
+                            "failed to create screenshot folder: {err}"
+                        );
+                    }
+                    if let Err(err) = app.asset_protocol_scope().allow_directory(shot_dir, true) {
+                        tracing::warn!(
+                            path = %shot_dir.display(),
+                            "failed to allow screenshot folder in asset scope: {err}"
+                        );
+                    }
                 }
             }
             if let Some(days) = startup_settings.storage.proxy_retention_days {
                 let store = state.store.lock().expect("store lock");
-                let _ = store.prune_proxies(i64::from(days) * 86_400, unix_now_s());
+                if let Err(err) = store.prune_proxies(i64::from(days) * 86_400, unix_now_s()) {
+                    tracing::warn!("failed to prune expired proxies: {err}");
+                }
             }
 
             // Queue missing poster thumbnails in the background for already-indexed clips.
@@ -63,7 +112,9 @@ pub fn run(initial_root: PathBuf) {
 
             {
                 let mut hk = state.hotkeys.lock().expect("hotkeys lock");
-                let _ = hk.reload(&startup_settings.hotkeys, Arc::clone(&state));
+                if let Err(err) = hk.reload(&startup_settings.hotkeys, Arc::clone(&state)) {
+                    tracing::warn!("failed to register global hotkeys: {err}");
+                }
             }
 
             build_tray(&handle, &startup_settings)?;
@@ -82,7 +133,9 @@ pub fn run(initial_root: PathBuf) {
             {
                 let state_bg = Arc::clone(&state);
                 std::thread::spawn(move || {
-                    let _ = state_bg.start_active_profile_capture();
+                    if let Err(err) = state_bg.start_active_profile_capture() {
+                        tracing::warn!("startup capture did not start: {err}");
+                    }
                 });
             } else {
                 let display_id = startup_settings.active_profile().display_id;
@@ -90,6 +143,8 @@ pub fn run(initial_root: PathBuf) {
                     bloop_platform::warm_one_shot_capture(display_id);
                 });
             }
+
+            tracing::info!("setup complete");
 
             Ok(())
         })
@@ -161,7 +216,9 @@ pub fn run(initial_root: PathBuf) {
             commands::hide_toast_window,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running bloop desktop application");
+    {
+        tracing::error!("tauri runtime error: {err}");
+    }
 }
 
 fn build_tray_menu(app: &AppHandle, settings: &AppSettings) -> tauri::Result<Menu<tauri::Wry>> {
@@ -175,6 +232,8 @@ fn build_tray_menu(app: &AppHandle, settings: &AppSettings) -> tauri::Result<Men
         None::<&str>,
     )?;
     let settings_item = MenuItem::with_id(app, "open_settings", "Settings…", true, None::<&str>)?;
+    let open_logs_item =
+        MenuItem::with_id(app, "open_logs", "Open Logs Folder", true, None::<&str>)?;
     let toggle_buf_item =
         MenuItem::with_id(app, "toggle_buffer", "Toggle Buffering", true, None::<&str>)?;
     let save_item = MenuItem::with_id(
@@ -216,6 +275,7 @@ fn build_tray_menu(app: &AppHandle, settings: &AppSettings) -> tauri::Result<Men
             &sep1,
             &open_item,
             &settings_item,
+            &open_logs_item,
             &toggle_buf_item,
             &save_item,
             &rec_item,
@@ -262,6 +322,7 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
                 let state = app.state::<Arc<AppState>>();
                 state.emit_event("open-settings", ());
             }
+            "open_logs" => logging::open_log_dir(),
             "toggle_buffer" => {
                 let state = Arc::clone(&app.state::<Arc<AppState>>());
                 std::thread::spawn(move || {
@@ -277,19 +338,25 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
                         }
                     };
                     if !active {
-                        let _ = state.start_active_profile_capture();
+                        if let Err(err) = state.start_active_profile_capture() {
+                            tracing::warn!("tray toggle_buffer start failed: {err}");
+                        }
                     }
                 });
             }
             "save_clip" => {
                 let state = app.state::<Arc<AppState>>();
                 let capture = state.capture.lock().expect("capture lock");
-                let _ = capture.save_clip();
+                if let Err(err) = capture.save_clip() {
+                    tracing::warn!("tray save_clip failed: {err}");
+                }
             }
             "toggle_rec" => {
                 let state = app.state::<Arc<AppState>>();
                 let capture = state.capture.lock().expect("capture lock");
-                let _ = capture.toggle_recording();
+                if let Err(err) = capture.toggle_recording() {
+                    tracing::warn!("tray toggle_rec failed: {err}");
+                }
             }
             "screenshot_full" => {
                 let state = Arc::clone(&app.state::<Arc<AppState>>());
@@ -303,17 +370,11 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
                     match state.grab_still_for_display(display_id) {
                         Ok((still, _)) => {
                             if let Err(err) = state.finalize_screenshot(still, None, None) {
-                                state.emit_event(
-                                    "screenshot-failed",
-                                    ScreenshotFailedPayload { error: err },
-                                );
+                                state.emit_screenshot_failed(err);
                             }
                         }
                         Err(err) => {
-                            state.emit_event(
-                                "screenshot-failed",
-                                ScreenshotFailedPayload { error: err },
-                            );
+                            state.emit_screenshot_failed(err);
                         }
                     }
                 });
@@ -330,22 +391,17 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
                     match state.grab_still_for_display(display_id) {
                         Ok((still, display)) => {
                             if let Err(err) = state.begin_region_screenshot(still, display) {
-                                state.emit_event(
-                                    "screenshot-failed",
-                                    ScreenshotFailedPayload { error: err },
-                                );
+                                state.emit_screenshot_failed(err);
                             }
                         }
                         Err(err) => {
-                            state.emit_event(
-                                "screenshot-failed",
-                                ScreenshotFailedPayload { error: err },
-                            );
+                            state.emit_screenshot_failed(err);
                         }
                     }
                 });
             }
             "quit" => {
+                tracing::info!("quit requested");
                 if let Some(toast_win) = app.get_webview_window("bloop-toast") {
                     let _ = toast_win.close();
                 }

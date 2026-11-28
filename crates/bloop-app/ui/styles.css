@@ -288,6 +288,19 @@ input:focus-visible,
   color: #fff;
 }
 
+.queue-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.queue-eta-inline {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--sdr-fg);
+}
+
 /* Workspace Split */
 .workspace {
   flex: 1;
@@ -1058,6 +1071,59 @@ input[type="text"] {
   font-size: 11px;
   color: var(--text-2);
   word-break: break-all;
+}
+
+.queue-status {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.queue-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.queue-progress-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  overflow: hidden;
+}
+
+.queue-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.queue-progress-fill.is-indeterminate {
+  width: 35%;
+  animation: queue-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes queue-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.queue-speed {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.field-col.is-disabled {
+  opacity: 0.55;
 }
 
 /* Bottom Transport Bar */

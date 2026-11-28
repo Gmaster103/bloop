@@ -5,7 +5,7 @@ A small, offline-first Windows 10/11 replay buffer, screen recorder, and screens
 - **True HDR masters (MKV):** Captures the composited desktop with `Windows.Graphics.Capture` in native FP16 scRGB (HDR) or BGRA8 (SDR), converts on the GPU to 10-bit PQ BT.2020 `P010` or `NV12`, and hardware-encodes via NVENC without process injection.
 - **Instant replay saves:** Disk-backed ring buffer with NTFS hardlinks + boundary remuxing (`clips/YYYY-MM-DD/`).
 - **Per-source audio stems:** WASAPI system loopback or Windows 11 per-process loopback (`PROCESS_LOOPBACK`, build 20348+, mutually exclusive with system audio) + microphone written as separate Opus stems in the MKV master and rebalanced at export.
-- **Colour-managed exports:** Real PQ/BT.2020 → BT.709/sRGB tonemapping (`zscale` + `tonemap`) with **Discord** upload-cap fitting, **YouTube** HDR passthrough, **TikTok** 9:16 vertical (`centre-crop` / `blurred-bars`), **Custom** MP4 presets, side-by-side tonemap comparison, and a built-in 10-bit PQ HDR test pattern generator.
+- **Colour-managed exports:** Real PQ/BT.2020 → BT.709/sRGB tonemapping (`zscale` + `tonemap`) with **Discord** upload-cap fitting, **YouTube** HDR passthrough, **TikTok** 9:16 vertical (`centre-crop` / `blurred-bars`), **Custom** MP4 presets, side-by-side tonemap comparison, live export/trim/proxy progress & ETA readouts, and a built-in 10-bit PQ HDR test pattern generator.
 - **Live preview & read-only buffer peek:** Optional 480×270 GPU preview strip (off by default) with live colour space & capture counters, plus read-only replay buffer peeking without saving.
 - **Resilient capture & non-intrusive notifications:** Automatic mid-buffer encoder recovery, audio device-loss silence padding and reconnect, sleep/lock suspend gap handling, stale buffer cleanup on startup, state banners, and `WDA_EXCLUDEFROMCAPTURE` topmost save toasts when minimized or unfocused.
 - **Fast & Exact MKV trims:** Unified In/Out window over the 720p SDR preview proxy.
@@ -90,3 +90,19 @@ These descriptions match the in-app tooltips and captions (`crates/bloop-app/src
 - **Recording pre-roll (`record_preroll`):** Off by default so manual recordings begin cleanly where you pressed `Record`; turning this on retains the preceding replay buffer as pre-roll.
 - **Audio mixer mode (`audio_mode`):** `Simple` captures System + Mic; `Advanced` captures chosen Windows 11 application processes + Mic instead of system loopback so voice chat is never recorded twice.
 - **Live preview (`live_preview`):** Off by default to avoid periodic GPU readback; turn on to display a 480×270 HDR-tonemapped preview thumbnail and live capture counters.
+- **Windows capture border (`show_capture_border`):** On by default so you always know capture is active; turn it off to hide the yellow Windows Graphics Capture border (Windows 11 / Windows 10 build 20348+). Takes effect the next time buffering starts; screenshots apply it immediately.
+- **Hide window from capture (`hide_from_capture`):** Off by default so the main `bloop` window remains visible in Discord streams and screen shares; turn on to flag the main window with `WDA_EXCLUDEFROMCAPTURE` (also hides it from `bloop` recordings/Live Preview). Takes effect immediately.
+- **Clean clip folder (`clean_clip_folder`):** Off by default. Turning this on keeps only flat `.mkv` clips in the Clips folder and stores `library.db`, sidecar metadata, ring buffer segments, cache, default screenshots, and default exports in the Support / Data folder (`data_folder`). Existing files are not moved.
+- **Support / Data folder (`data_folder`):** Defaults to `%LOCALAPPDATA%\bloop\data`; overrideable in **Settings → Storage** to move buffer writes and metadata to another drive.
+
+---
+
+## Logs & Crash Reports
+
+Because the desktop app runs without a console window in release builds, `bloop-app` writes persistent logs and panic crash reports to `%LOCALAPPDATA%\bloop\logs\`:
+
+- `bloop-app.YYYY-MM-DD.log`: rotated daily, keeping the 7 newest log files.
+- `crash-<unix_secs>.txt`: written automatically on panic with thread, source location, message, and backtrace, keeping the 10 newest crash files.
+- **System tray shortcut:** Right-click the tray icon and choose **Open Logs Folder** to open the log directory in Explorer.
+- **Verbosity:** Override the default `info` level via the `BLOOP_LOG` environment variable (for example `BLOOP_LOG=debug` or `BLOOP_LOG=bloop_app=trace,info`).
+- **CLI:** `bloop-cli` logs errors directly to `stderr`.

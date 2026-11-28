@@ -1,6 +1,6 @@
 //! Background capture→encode→ring-buffer controller for `bloop-app`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,10 +25,8 @@ use bloop_platform::{
     CaptureSource, D3d11SurfacePool, DisplayInfo, PowerSource, WasapiAudioSource,
 };
 
-use crate::settings::{AudioMixerMode, CodecPreference};
-use crate::state::{
-    unix_now_s, CaptureStartConfigDto, CaptureStatusDto, LivePreviewFramePayload,
-};
+use crate::settings::{AudioMixerMode, CodecPreference, StorageLayout};
+use crate::state::{unix_now_s, CaptureStartConfigDto, CaptureStatusDto, LivePreviewFramePayload};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 
@@ -75,7 +73,10 @@ impl CaptureController {
     }
 
     pub fn display_info(&self) -> Option<DisplayInfo> {
-        self.display_info.lock().expect("capture display lock").clone()
+        self.display_info
+            .lock()
+            .expect("capture display lock")
+            .clone()
     }
 
     pub fn is_active(&self) -> bool {
@@ -85,7 +86,7 @@ impl CaptureController {
     pub fn start(
         &mut self,
         config: CaptureStartConfigDto,
-        library_root: PathBuf,
+        layout: StorageLayout,
         queue: Arc<ExportQueue>,
         callbacks: CaptureCallbacks,
     ) -> Result<CaptureStatusDto, String> {
@@ -106,7 +107,7 @@ impl CaptureController {
             .spawn(move || {
                 run_capture_thread(
                     config,
-                    library_root,
+                    layout,
                     queue,
                     cmd_rx,
                     ready_tx,
@@ -124,11 +125,17 @@ impl CaptureController {
                 Ok(initial_status)
             }
             Ok(Err(err)) => {
-                let _ = handle.join();
+                tracing::error!("capture failed to start: {err}");
+                if handle.join().is_err() {
+                    tracing::error!("capture thread panicked during startup");
+                }
                 Err(err)
             }
             Err(_) => {
-                let _ = handle.join();
+                tracing::error!("capture thread exited during startup");
+                if handle.join().is_err() {
+                    tracing::error!("capture thread panicked during startup");
+                }
                 Err("capture thread exited during startup".to_string())
             }
         }
@@ -139,7 +146,9 @@ impl CaptureController {
             let _ = tx.send(CaptureCmd::Stop);
         }
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            if worker.join().is_err() {
+                tracing::error!("capture worker thread panicked");
+            }
         }
         {
             let mut slot = self.display_info.lock().expect("capture display lock");
@@ -219,7 +228,7 @@ fn to_encoder_preference(pref: CodecPreference) -> EncoderPreference {
 #[allow(clippy::too_many_arguments)]
 fn run_capture_thread(
     config: CaptureStartConfigDto,
-    library_root: PathBuf,
+    layout: StorageLayout,
     queue: Arc<ExportQueue>,
     cmd_rx: mpsc::Receiver<CaptureCmd>,
     ready_tx: mpsc::Sender<Result<CaptureStatusDto, String>>,
@@ -252,7 +261,7 @@ fn run_capture_thread(
         }
         None => {
             let _ = ready_tx.send(Err(
-                "no hardware encoder supports this display colour mode".to_string(),
+                "no hardware encoder supports this display colour mode".to_string()
             ));
             return;
         }
@@ -304,7 +313,9 @@ fn run_capture_thread(
                     let want_lc = want.to_ascii_lowercase();
                     let found = running
                         .iter()
-                        .find(|p| p.name.eq_ignore_ascii_case(want) && !opened_pids.contains(&p.pid))
+                        .find(|p| {
+                            p.name.eq_ignore_ascii_case(want) && !opened_pids.contains(&p.pid)
+                        })
                         .or_else(|| {
                             running.iter().find(|p| {
                                 p.name.to_ascii_lowercase().contains(&want_lc)
@@ -312,17 +323,22 @@ fn run_capture_thread(
                             })
                         });
                     match found {
-                        Some(proc) => match WasapiAudioSource::open_app(proc.pid, Some(proc.name.clone())) {
-                            Ok(src) => {
-                                opened_pids.push(proc.pid);
-                                audio_sources.push(Box::new(src));
+                        Some(proc) => {
+                            match WasapiAudioSource::open_app(proc.pid, Some(proc.name.clone())) {
+                                Ok(src) => {
+                                    opened_pids.push(proc.pid);
+                                    audio_sources.push(Box::new(src));
+                                }
+                                Err(_) => missing.push(format!("{} (open failed)", proc.name)),
                             }
-                            Err(_) => missing.push(format!("{} (open failed)", proc.name)),
-                        },
+                        }
                         None => missing.push(format!("{want} (not running)")),
                     }
                 }
                 if !missing.is_empty() {
+                    for item in &missing {
+                        tracing::warn!(app = %item, "skipped unavailable per-app audio stem");
+                    }
                     deferred_notices.push((
                         "Per-app audio stems".to_string(),
                         format!("Skipped unavailable apps: {}", missing.join(", ")),
@@ -386,8 +402,9 @@ fn run_capture_thread(
         PipelineConfig {
             display_id: config.display_id,
             replay_ns,
-            output_dir: library_root.clone(),
-            buffer_dir: library_root.join("buffer"),
+            output_dir: layout.recording_save_dir(),
+            sidecar_dir: layout.sidecar_dir.clone(),
+            buffer_dir: layout.buffer_dir.clone(),
             keyframe_interval_s,
             bitrate_bps,
             cap_fps: config.cap_fps,
@@ -404,6 +421,17 @@ fn run_capture_thread(
     };
 
     let color_label = format_color_label(&color);
+
+    tracing::info!(
+        display_id = config.display_id,
+        encoder = kind.codec_name(),
+        %color_label,
+        replay_s = config.replay_s,
+        bitrate_mbps = config.bitrate_mbps,
+        audio_system = config.audio_system,
+        audio_mic = config.audio_mic,
+        "capture pipeline started"
+    );
 
     let initial_status = CaptureStatusDto {
         state: "buffering".to_string(),
@@ -437,24 +465,35 @@ fn run_capture_thread(
 
     let (save_tx, save_rx) = mpsc::channel::<SaveSnapshot>();
     let on_saved_worker = Arc::clone(&callbacks.on_saved);
-    let save_worker = thread::Builder::new()
+    let save_worker = match thread::Builder::new()
         .name("bloop-app-save-worker".to_string())
         .spawn(move || {
             while let Ok(snapshot) = save_rx.recv() {
-                if let Ok(saved) = save_clip(&snapshot.ring, snapshot.newest_ns, &snapshot.request)
-                {
-                    on_saved_worker(&saved, sdr_white_nits);
+                match save_clip(&snapshot.ring, snapshot.newest_ns, &snapshot.request) {
+                    Ok(saved) => {
+                        tracing::info!(path = ?saved.path, bytes = saved.bytes, "saved replay clip");
+                        on_saved_worker(&saved, sdr_white_nits);
+                    }
+                    Err(err) => {
+                        tracing::error!("save clip failed: {err}");
+                    }
                 }
             }
-        })
-        .ok();
+        }) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::error!("failed to spawn save worker thread: {err}");
+            None
+        }
+    };
 
     let mut last_emit = Instant::now();
     let mut last_guard_check = Instant::now();
     let mut last_preview = Instant::now();
     let mut preview_seq: u64 = 0;
     let mut live_preview_on = config.live_preview;
-    let preview_interval = Duration::from_millis(1000 / u64::from(config.live_preview_fps.clamp(1, 10)));
+    let preview_interval =
+        Duration::from_millis(1000 / u64::from(config.live_preview_fps.clamp(1, 10)));
     let mut last_state = String::from("buffering");
     let mut last_health = String::from("ok");
     let mut final_error: Option<String> = None;
@@ -484,7 +523,10 @@ fn run_capture_thread(
                 ),
                 AudioEvent::Unavailable(stem) => (
                     "Audio unavailable".to_string(),
-                    format!("Audio stem '{}' unavailable — padding silence", stem.label()),
+                    format!(
+                        "Audio stem '{}' unavailable — padding silence",
+                        stem.label()
+                    ),
                     true,
                 ),
             };
@@ -510,7 +552,13 @@ fn run_capture_thread(
             match cmd {
                 CaptureCmd::Stop => break 'capture,
                 CaptureCmd::SaveClip => {
-                    trigger_save(&mut pipeline, replay_ns, &library_root, &save_tx, &mut final_error);
+                    trigger_save(
+                        &mut pipeline,
+                        replay_ns,
+                        &layout,
+                        &save_tx,
+                        &mut final_error,
+                    );
                 }
                 CaptureCmd::ToggleRecording => {
                     trigger_toggle_recording(
@@ -538,7 +586,7 @@ fn run_capture_thread(
                         .unwrap_or(0);
                     let res = pipeline
                         .snapshot_buffer_readonly(
-                            library_root.join(".cache"),
+                            layout.cache_dir.clone(),
                             format!("peek-{millis}"),
                         )
                         .map_err(|e| format!("buffer peek unavailable: {e}"));
@@ -551,8 +599,8 @@ fn run_capture_thread(
             last_preview = Instant::now();
             if let Some((w, h, bgra)) = pipeline.preview_frame() {
                 preview_seq = preview_seq.wrapping_add(1);
-                let out_path = library_root
-                    .join(".cache")
+                let out_path = layout
+                    .cache_dir
                     .join(format!("live-preview-{}.png", preview_seq % 2));
                 if write_live_preview_png(&out_path, w, h, &bgra).is_ok() {
                     (callbacks.on_preview)(LivePreviewFramePayload {
@@ -575,7 +623,18 @@ fn run_capture_thread(
             }
             if config.free_space_floor_gib > 0 {
                 let floor_bytes = u64::from(config.free_space_floor_gib) * 1024 * 1024 * 1024;
-                if let Ok(free) = free_disk_bytes(&library_root) {
+                let free_buf = free_disk_bytes(&layout.buffer_dir).ok();
+                let free_clips = if layout.clips_root != layout.buffer_dir {
+                    free_disk_bytes(&layout.clips_root).ok()
+                } else {
+                    None
+                };
+                let min_free = match (free_buf, free_clips) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                if let Some(free) = min_free {
                     if free < floor_bytes {
                         let msg = format!(
                             "Free space below {} GiB floor — buffering stopped",
@@ -636,6 +695,12 @@ fn run_capture_thread(
     }
     drop(pipeline);
     queue.set_buffer_active(false);
+
+    if let Some(ref err) = final_error {
+        tracing::error!("capture stopped with error: {err}");
+    } else {
+        tracing::info!("capture stopped");
+    }
 
     let end_status = CaptureStatusDto {
         state: if final_error.is_some() {
@@ -708,12 +773,12 @@ fn write_live_preview_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> 
 fn trigger_save(
     pipeline: &mut Pipeline,
     replay_ns: i64,
-    library_root: &Path,
+    layout: &StorageLayout,
     save_tx: &mpsc::Sender<SaveSnapshot>,
     error_slot: &mut Option<String>,
 ) {
     let now_s = unix_now_s();
-    let dest_dir = bloop_store::dated_clip_dir(library_root, now_s);
+    let dest_dir = layout.clip_save_dir(now_s);
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -722,13 +787,16 @@ fn trigger_save(
         replay_ns,
         dest_dir,
         filename_stem: format!("clip-{millis}"),
+        sidecar_dir: layout.sidecar_dir.clone(),
     }) {
         Ok(snapshot) => {
             if save_tx.send(snapshot).is_err() {
+                tracing::error!("save worker exited unexpectedly");
                 *error_slot = Some("save worker exited unexpectedly".to_string());
             }
         }
         Err(err) => {
+            tracing::error!("save failed: {err}");
             *error_slot = Some(format!("save failed: {err}"));
         }
     }
@@ -743,9 +811,13 @@ fn trigger_toggle_recording(
     if matches!(pipeline.state(), State::Recording) {
         match pipeline.finish_recording() {
             Ok(saved) => on_saved(&saved, sdr_white_nits),
-            Err(err) => *error_slot = Some(format!("finish recording failed: {err}")),
+            Err(err) => {
+                tracing::error!("finish recording failed: {err}");
+                *error_slot = Some(format!("finish recording failed: {err}"));
+            }
         }
     } else if let Err(err) = pipeline.set_recording(true) {
+        tracing::error!("start recording failed: {err}");
         *error_slot = Some(format!("start recording failed: {err}"));
     }
 }

@@ -243,6 +243,7 @@ fn request(dir: &Path, replay_ns: i64, stem: &str) -> SaveRequest {
         replay_ns,
         dest_dir: dir.to_path_buf(),
         filename_stem: stem.to_string(),
+        sidecar_dir: None,
     }
 }
 
@@ -609,4 +610,44 @@ fn save_clip_preserves_multiple_audio_stems() {
         .filter_map(|line| line.strip_prefix("codec_name="))
         .collect();
     assert_eq!(codecs, vec!["hevc", "opus", "opus"]);
+}
+
+#[test]
+fn saves_sidecar_into_separate_dir_leaving_clip_dir_mkv_only() {
+    let dir = workdir("separate-sidecar");
+    let src = dir.join("src.mkv");
+    generate_source(&src);
+    let segments = segments_from_source(&src, &buffer(&dir), &[(0, 2_000), (2_000, 4_000)]);
+
+    let mut ring = RingIndex::new(3_000 * MS);
+    for segment in &segments {
+        let _ = ring.push(segment.clone());
+    }
+
+    let clips_dir = dir.join("clips");
+    let meta_dir = dir.join("data").join("metadata");
+    let saved = save_clip(
+        &ring,
+        4_000 * MS,
+        &SaveRequest {
+            replay_ns: 2_000 * MS,
+            dest_dir: clips_dir.clone(),
+            filename_stem: "clean-clip".to_string(),
+            sidecar_dir: Some(meta_dir.clone()),
+        },
+    )
+    .expect("save with separate sidecar dir succeeds");
+
+    let entries: Vec<String> = std::fs::read_dir(&clips_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["clean-clip.mkv".to_string()]);
+    assert!(!saved.path.with_extension("bloop.json").exists());
+
+    let sidecar_path = meta_dir.join("clean-clip.bloop.json");
+    assert!(sidecar_path.exists(), "sidecar must exist in metadata dir");
+    let raw = std::fs::read_to_string(&sidecar_path).unwrap();
+    assert!(raw.contains("\"transfer\":\"pq\""));
+    assert!(raw.contains("\"duration_ns\":"));
 }

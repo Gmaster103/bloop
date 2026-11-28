@@ -8,42 +8,34 @@ use std::sync::Arc;
 use bloop_core::save::save_clip;
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, default_trimmed_path, extract_comparison_frame, extract_poster,
-    generate_hdr_test_pattern, generate_proxy, probe_media, AudioMixOptions, DiscordPlan,
-    ExportPreset, FitEstimate, MediaProbe, ScreenshotRegion, TonemapConfig, TonemapCurve,
-    TrimRange, UploadCapTable,
+    compute_fit, extract_comparison_frame, extract_poster, generate_hdr_test_pattern,
+    generate_proxy, probe_media, AudioMixOptions, DiscordPlan, ExportPreset, FitEstimate,
+    MediaProbe, ScreenshotRegion, TonemapConfig, TonemapCurve, TrimRange, UploadCapTable,
 };
 use bloop_platform::{
     copy_image_to_clipboard, list_displays as platform_list_displays, list_running_processes,
     set_launch_at_login, supports_process_loopback,
 };
 use bloop_store::{
-    poster_path, ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport, ScreenshotRecord,
+    poster_path, sidecar_path_for, ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport,
+    ScreenshotRecord,
 };
 use tauri::{AppHandle, Manager, State};
 
 use crate::capture::CaptureCallbacks;
-use crate::settings::{export_hotkeys_json, import_hotkeys_json, save_settings as persist_settings, AppSettings};
+use crate::settings::{
+    export_hotkeys_json, import_hotkeys_json, save_settings as persist_settings, AppSettings,
+};
 use crate::state::{
-    default_export_path, unix_now_s, AppInfoDto, AppState, AudioProcessesDto,
-    CaptureStartConfigDto, CaptureStatusDto, DisplayDto, ExportPresetKindDto, ExportRequestDto,
-    JobRecord, RegionFreezeDto, RunningProcessDto, ScreenshotSavedPayload, SettingsSnapshotDto,
-    TonemapCompareDto, TopmostToastPayload, TrimRequestDto,
+    unix_now_s, AppInfoDto, AppState, AudioProcessesDto, CaptureStartConfigDto, CaptureStatusDto,
+    DisplayDto, ExportPresetKindDto, ExportRequestDto, JobRecord, RegionFreezeDto,
+    RunningProcessDto, ScreenshotSavedPayload, SettingsSnapshotDto, TonemapCompareDto,
+    TopmostToastPayload, TrimRequestDto,
 };
 
 #[tauri::command]
 pub async fn get_app_info(state: State<'_, Arc<AppState>>) -> Result<AppInfoDto, String> {
-    let root = state
-        .library_root
-        .lock()
-        .expect("root lock")
-        .to_string_lossy()
-        .into_owned();
-    Ok(AppInfoDto {
-        library_root: root,
-        allow_while_buffering: state.queue.allow_while_buffering(),
-        buffer_active: state.queue.is_buffer_active(),
-    })
+    Ok(state.app_info())
 }
 
 #[tauri::command]
@@ -69,28 +61,37 @@ pub async fn set_library_root(
     let app_clone = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        fs::create_dir_all(&new_root)
-            .map_err(|e| format!("failed to open {}: {e}", new_root.display()))?;
-        let new_store = LibraryStore::open(&new_root.join("library.db"))
+        let layout = {
+            let mut settings = state_clone.settings.lock().expect("settings lock");
+            settings.storage.clip_folder = new_root.clone();
+            let layout = settings.storage.resolve_layout();
+            layout
+                .ensure_dirs()
+                .map_err(|e| format!("failed to open {}: {e}", new_root.display()))?;
+            let _ = persist_settings(&state_clone.settings_path, &settings);
+            layout
+        };
+        let new_store = LibraryStore::open(&layout.db_path)
             .map_err(|e| format!("failed to open library index: {e}"))?;
-        let _ = new_store.scan_dir(&new_root);
+        let _ = new_store.scan_layout(
+            &layout.clips_root,
+            Some(&layout.scan_screenshots_root()),
+            layout.sidecar_dir.as_deref(),
+            layout.clean_mode,
+        );
 
         {
             let mut root_guard = state_clone.library_root.lock().expect("root lock");
-            *root_guard = new_root.clone();
+            *root_guard = layout.clips_root.clone();
         }
         {
             let mut store_guard = state_clone.store.lock().expect("store lock");
             *store_guard = new_store;
         }
-        {
-            let mut settings = state_clone.settings.lock().expect("settings lock");
-            settings.storage.clip_folder = new_root.clone();
-            let _ = persist_settings(&state_clone.settings_path, &settings);
-        }
-        let _ = app_clone
-            .asset_protocol_scope()
-            .allow_directory(&new_root, true);
+        let scope = app_clone.asset_protocol_scope();
+        let _ = scope.allow_directory(&layout.clips_root, true);
+        let _ = scope.allow_directory(&layout.data_root, true);
+        let _ = scope.allow_directory(&layout.screenshots_root, true);
 
         let clips = {
             let store_guard = state_clone.store.lock().expect("store lock");
@@ -103,11 +104,7 @@ pub async fn set_library_root(
         }
         state_clone.emit_event("library-updated", ());
 
-        Ok(AppInfoDto {
-            library_root: new_root.to_string_lossy().into_owned(),
-            allow_while_buffering: state_clone.queue.allow_while_buffering(),
-            buffer_active: state_clone.queue.is_buffer_active(),
-        })
+        Ok(state_clone.app_info())
     })
     .await
     .map_err(|e| format!("task failed: {e}"))?
@@ -141,10 +138,17 @@ pub async fn pick_library_folder(
 pub async fn scan_library(state: State<'_, Arc<AppState>>) -> Result<ScanReport, String> {
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let root = state_clone.library_root.lock().expect("root lock").clone();
+        let layout = state_clone.storage_layout();
         let report = {
             let store = state_clone.store.lock().expect("store lock");
-            store.scan_dir(&root).map_err(|e| e.to_string())?
+            store
+                .scan_layout(
+                    &layout.clips_root,
+                    Some(&layout.scan_screenshots_root()),
+                    layout.sidecar_dir.as_deref(),
+                    layout.clean_mode,
+                )
+                .map_err(|e| e.to_string())?
         };
         let clips = {
             let store = state_clone.store.lock().expect("store lock");
@@ -183,11 +187,7 @@ pub async fn list_clips(
                     clip.proxy_path = None;
                 }
             }
-            if clip
-                .poster_path
-                .as_ref()
-                .is_none_or(|p| !p.exists())
-            {
+            if clip.poster_path.as_ref().is_none_or(|p| !p.exists()) {
                 let _ = state_clone.enqueue_poster_if_missing(clip);
             }
         }
@@ -258,9 +258,7 @@ pub async fn compute_discord_fit(
         let total_duration_s = if clip.duration_ns > 0 {
             (clip.duration_ns as f64) / 1_000_000_000.0
         } else {
-            probe_media(&clip.path)
-                .map(|p| p.duration_s)
-                .unwrap_or(0.1)
+            probe_media(&clip.path).map(|p| p.duration_s).unwrap_or(0.1)
         };
         let duration_s = match range {
             Some(r) => r
@@ -417,13 +415,14 @@ pub async fn start_export(
             }
         };
 
+        let layout = state_clone.storage_layout();
         let output_path = request
             .output_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| default_export_path(&clip.path, default_suffix));
+            .unwrap_or_else(|| layout.default_export_path(&clip.path, default_suffix));
 
         Ok(state_clone.enqueue_export(&clip, output_path, preset, range, label))
     })
@@ -453,13 +452,14 @@ pub async fn trim_clip(
         let range = TrimRange::new(request.start_s, request.end_s)
             .and_then(|r| r.clamped_to(total_duration_s))
             .map_err(|e| e.to_string())?;
+        let layout = state_clone.storage_layout();
         let output_path = request
             .output_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| default_trimmed_path(&clip.path));
+            .unwrap_or_else(|| layout.default_trimmed_path(&clip.path));
         if output_path == clip.path {
             return Err("trimmed output path must differ from the original master".to_string());
         }
@@ -484,9 +484,7 @@ pub async fn pick_export_path(
                 dialog = dialog.set_directory(p);
             }
         }
-        dialog
-            .save_file()
-            .map(|p| p.to_string_lossy().into_owned())
+        dialog.save_file().map(|p| p.to_string_lossy().into_owned())
     })
     .await
     .map_err(|e| format!("save dialog failed: {e}"))
@@ -529,6 +527,10 @@ pub async fn delete_clip(
                 let _ = fs::remove_file(&clip.path);
                 let sidecar = clip.path.with_extension("bloop.json");
                 let _ = fs::remove_file(sidecar);
+                if let Some(sidecar_dir) = state_clone.storage_layout().sidecar_dir {
+                    let meta_sidecar = sidecar_path_for(&clip.path, Some(&sidecar_dir));
+                    let _ = fs::remove_file(meta_sidecar);
+                }
             }
             state_clone.emit_event("library-updated", ());
         }
@@ -561,7 +563,7 @@ pub async fn capture_start(
 ) -> Result<CaptureStatusDto, String> {
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let root = state_clone.library_root.lock().expect("root lock").clone();
+        let layout = state_clone.storage_layout();
         let queue = Arc::clone(&state_clone.queue);
         let weak_for_save = Arc::downgrade(&state_clone);
         let weak_for_status = Arc::downgrade(&state_clone);
@@ -591,7 +593,7 @@ pub async fn capture_start(
         };
 
         let mut capture = state_clone.capture.lock().expect("capture lock");
-        capture.start(config, root, queue, callbacks)
+        capture.start(config, layout, queue, callbacks)
     })
     .await
     .map_err(|e| format!("capture start failed: {e}"))?
@@ -776,8 +778,8 @@ pub async fn copy_screenshot_to_clipboard(
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("screenshot {screenshot_id} not found"))?
         };
-        let png_bytes =
-            fs::read(&shot.path).map_err(|e| format!("failed to read {}: {e}", shot.path.display()))?;
+        let png_bytes = fs::read(&shot.path)
+            .map_err(|e| format!("failed to read {}: {e}", shot.path.display()))?;
         let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
         let mut reader = decoder
             .read_info()
@@ -846,9 +848,7 @@ pub async fn delete_screenshot(
 }
 
 #[tauri::command]
-pub async fn get_settings(
-    state: State<'_, Arc<AppState>>,
-) -> Result<SettingsSnapshotDto, String> {
+pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsSnapshotDto, String> {
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let conflicts = state_clone
@@ -933,7 +933,9 @@ pub async fn prune_proxies_now(
 }
 
 #[tauri::command]
-pub async fn export_hotkeys_file(state: State<'_, Arc<AppState>>) -> Result<Option<String>, String> {
+pub async fn export_hotkeys_file(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<String>, String> {
     let hotkeys = state
         .settings
         .lock()
@@ -1016,14 +1018,24 @@ fn apply_settings_update(
     mut next: AppSettings,
 ) -> Result<SettingsSnapshotDto, String> {
     let conflicts = next.validate()?;
-    let (old_root, old_launch, old_hotkeys) = {
+    bloop_platform::set_capture_border_required(next.capture.show_capture_border);
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(err) = window.set_content_protected(next.capture.hide_from_capture) {
+            tracing::warn!("failed to update content protection on main window: {err}");
+        }
+    }
+    let (old_layout, old_launch, old_hotkeys) = {
         let current = state.settings.lock().expect("settings lock");
         (
-            current.storage.clip_folder.clone(),
+            current.storage.resolve_layout(),
             current.startup.launch_at_login,
             current.hotkeys.clone(),
         )
     };
+    if next.storage.clip_folder.as_os_str().is_empty() {
+        next.storage.clip_folder = old_layout.clips_root.clone();
+    }
+    let new_layout = next.storage.resolve_layout();
 
     if next.startup.launch_at_login != old_launch {
         let exe = std::env::current_exe()
@@ -1036,24 +1048,32 @@ fn apply_settings_update(
         .queue
         .set_allow_while_buffering(next.exports.allow_while_buffering);
 
-    let mut root_changed = false;
-    if next.storage.clip_folder != old_root && !next.storage.clip_folder.as_os_str().is_empty() {
-        let new_root = next.storage.clip_folder.clone();
-        fs::create_dir_all(&new_root)
-            .map_err(|e| format!("failed to create {}: {e}", new_root.display()))?;
-        let new_store = LibraryStore::open(&new_root.join("library.db"))
+    let mut layout_changed = false;
+    if new_layout != old_layout {
+        new_layout
+            .ensure_dirs()
+            .map_err(|e| format!("failed to prepare storage directories: {e}"))?;
+        let new_store = LibraryStore::open(&new_layout.db_path)
             .map_err(|e| format!("failed to open library index: {e}"))?;
-        let _ = new_store.scan_dir(&new_root);
+        let _ = new_store.scan_layout(
+            &new_layout.clips_root,
+            Some(&new_layout.scan_screenshots_root()),
+            new_layout.sidecar_dir.as_deref(),
+            new_layout.clean_mode,
+        );
         {
             let mut root_guard = state.library_root.lock().expect("root lock");
-            *root_guard = new_root.clone();
+            *root_guard = new_layout.clips_root.clone();
         }
         {
             let mut store_guard = state.store.lock().expect("store lock");
             *store_guard = new_store;
         }
-        let _ = app.asset_protocol_scope().allow_directory(&new_root, true);
-        root_changed = true;
+        let scope = app.asset_protocol_scope();
+        let _ = scope.allow_directory(&new_layout.clips_root, true);
+        let _ = scope.allow_directory(&new_layout.data_root, true);
+        let _ = scope.allow_directory(&new_layout.screenshots_root, true);
+        layout_changed = true;
     }
 
     if let Some(shot_dir) = &next.storage.screenshot_folder {
@@ -1076,7 +1096,7 @@ fn apply_settings_update(
 
     crate::rebuild_tray(app, &next);
 
-    if root_changed {
+    if layout_changed {
         let clips = {
             let store = state.store.lock().expect("store lock");
             store.list_clips(ColorFilter::All).unwrap_or_default()
@@ -1119,8 +1139,7 @@ pub async fn peek_buffer(state: State<'_, Arc<AppState>>) -> Result<String, Stri
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let cache_dir = state_clone.cache_dir();
-        fs::create_dir_all(&cache_dir)
-            .map_err(|e| format!("failed to prepare cache dir: {e}"))?;
+        fs::create_dir_all(&cache_dir).map_err(|e| format!("failed to prepare cache dir: {e}"))?;
 
         if let Ok(entries) = fs::read_dir(&cache_dir) {
             for entry in entries.flatten() {
@@ -1148,6 +1167,7 @@ pub async fn peek_buffer(state: State<'_, Arc<AppState>>) -> Result<String, Stri
         };
         let res = generate_proxy(&saved.path, &mp4_path, is_hdr, &tonemap);
         let _ = fs::remove_file(&saved.path);
+        let _ = fs::remove_file(saved.path.with_extension("bloop.json"));
         let out = res.map_err(|e| format!("buffer peek proxy failed: {e}"))?;
         Ok(out.to_string_lossy().into_owned())
     })
@@ -1226,17 +1246,22 @@ pub async fn generate_test_pattern_clip(
 ) -> Result<ClipRecord, String> {
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let root = state_clone.library_root.lock().expect("root lock").clone();
-        let out_path = root.join("hdr-test-pattern.mkv");
+        let layout = state_clone.storage_layout();
+        let out_path = layout.clips_root.join("hdr-test-pattern.mkv");
         generate_hdr_test_pattern(&out_path).map_err(|e| e.to_string())?;
-        let sidecar_path = out_path.with_extension("bloop.json");
+        let sidecar_path = sidecar_path_for(&out_path, layout.sidecar_dir.as_deref());
+        if let Some(parent) = sidecar_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let _ = fs::write(
             &sidecar_path,
             r#"{"color":{"primaries":"bt2020","transfer":"pq","matrix":"bt2020nc","range":"limited","peak_nits":1000.0},"start_ns":0,"duration_ns":1000000000,"truncated":false}"#,
         );
         let mut record = {
             let store = state_clone.store.lock().expect("store lock");
-            store.ingest_clip(&out_path).map_err(|e| e.to_string())?
+            store
+                .ingest_clip_with_sidecar_dir(&out_path, layout.sidecar_dir.as_deref())
+                .map_err(|e| e.to_string())?
         };
         let poster = poster_path(&state_clone.cache_dir(), record.id);
         let tonemap = TonemapConfig::default();

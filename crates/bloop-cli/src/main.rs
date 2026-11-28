@@ -284,6 +284,7 @@ fn run(args: Args) -> Result<(), ExitCode> {
             display_id: args.display_id,
             replay_ns,
             output_dir: args.out.clone(),
+            sidecar_dir: None,
             buffer_dir: args.out.join("buffer"),
             keyframe_interval_s: DEFAULT_KEYFRAME_INTERVAL_S,
             bitrate_bps: DEFAULT_BITRATE_BPS,
@@ -448,6 +449,7 @@ fn handle_action(
                     replay_ns,
                     dest_dir: out.to_path_buf(),
                     filename_stem: format!("clip-{millis}"),
+                    sidecar_dir: None,
                 })
                 .map_err(|error| {
                     eprintln!("save failed: {error}");

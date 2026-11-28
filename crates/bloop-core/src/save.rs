@@ -14,7 +14,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ffmpeg::format::context::Input;
 use ffmpeg::media;
@@ -40,10 +40,13 @@ const SEEK_TOLERANCE_NS: i64 = 1_000_000;
 pub struct SaveRequest {
     /// History the clip should cover; the ring truncates if it has less.
     pub replay_ns: i64,
-    /// Directory the clip and its sidecar are written into.
+    /// Directory the clip is written into.
     pub dest_dir: PathBuf,
     /// File name without the extension.
     pub filename_stem: String,
+    /// Optional separate directory for the `.bloop.json` sidecar (clean mode).
+    /// When `None`, the sidecar is written next to the MKV clip.
+    pub sidecar_dir: Option<PathBuf>,
 }
 
 /// A clip that was written to disk.
@@ -180,7 +183,7 @@ pub fn save_clip(
         bytes,
     };
 
-    if let Err(error) = write_sidecar(&saved) {
+    if let Err(error) = write_sidecar(&saved, req.sidecar_dir.as_deref()) {
         let _ = fs::remove_file(&path);
         return Err(SaveError::Io(error));
     }
@@ -422,9 +425,22 @@ fn audio_streams(input: &Input) -> Vec<(usize, Rational, usize)> {
     mapped
 }
 
-/// Write the sidecar that records what the clip is, next to the clip.
-fn write_sidecar(clip: &SavedClip) -> io::Result<()> {
-    let sidecar = clip.path.with_extension("bloop.json");
+/// Write the sidecar that records what the clip is, either inside `sidecar_dir`
+/// or next to the clip when `sidecar_dir` is `None`.
+fn write_sidecar(clip: &SavedClip, sidecar_dir: Option<&Path>) -> io::Result<()> {
+    let sidecar = match sidecar_dir {
+        Some(dir) => {
+            fs::create_dir_all(dir)?;
+            let stem = clip
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("clip");
+            dir.join(format!("{stem}.bloop.json"))
+        }
+        None => clip.path.with_extension("bloop.json"),
+    };
     let json = format!(
         "{{\"color\":{},\"start_ns\":{},\"duration_ns\":{},\"truncated\":{}}}",
         color_json(&clip.color),

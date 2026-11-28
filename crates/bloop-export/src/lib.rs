@@ -11,11 +11,12 @@ pub mod trim;
 
 pub use fit::{compute_fit, DiscordPlan, FitEstimate, UploadCapTable};
 pub use preset::{AudioMixOptions, ExportPreset, TikTokReframe};
-pub use queue::{ExportJobKind, ExportQueue, JobId, JobPriority, JobStatus};
+pub use queue::{ExportJobKind, ExportQueue, JobId, JobPriority, JobStatus, ProgressListener};
 pub use runner::{
-    export_clip, export_clip_range, extract_comparison_frame, extract_poster, ffmpeg_bin,
-    ffprobe_bin, generate_hdr_test_pattern, generate_proxy, probe_media, ExportError,
-    ExportResult, MediaProbe,
+    export_clip, export_clip_range, export_clip_range_with_progress, extract_comparison_frame,
+    extract_poster, ffmpeg_bin, ffprobe_bin, generate_hdr_test_pattern, generate_proxy,
+    generate_proxy_with_progress, probe_media, ExportError, ExportResult, JobProgress, MediaProbe,
+    ProgressEstimator, ProgressFn,
 };
 pub use screenshot::{
     crop_rgb, encode_bmp24_from_rgb, encode_hdr_pq_png, encode_sdr_png_from_rgb, f16_to_f32,
@@ -29,6 +30,6 @@ pub use tonemap::{
     build_tiktok_centre_crop_filter, TonemapConfig, TonemapCurve,
 };
 pub use trim::{
-    default_trimmed_path, probe_keyframes, snap_start_to_keyframe, trim_clip, TrimMode, TrimRange,
-    TrimResult,
+    default_trimmed_path, probe_keyframes, snap_start_to_keyframe, trim_clip,
+    trim_clip_with_options, TrimMode, TrimRange, TrimResult,
 };

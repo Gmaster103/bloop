@@ -1,5 +1,6 @@
 //! Versioned settings, capture profiles, consequence help strings, and atomic persistence.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -86,6 +87,8 @@ impl Default for CaptureProfile {
 #[serde(default)]
 pub struct StorageSettings {
     pub clip_folder: PathBuf,
+    pub clean_clip_folder: bool,
+    pub data_folder: Option<PathBuf>,
     pub screenshot_folder: Option<PathBuf>,
     pub proxy_retention_days: Option<u32>,
     pub free_space_floor_gib: u32,
@@ -95,10 +98,185 @@ impl Default for StorageSettings {
     fn default() -> Self {
         Self {
             clip_folder: PathBuf::from("bloop"),
+            clean_clip_folder: false,
+            data_folder: None,
             screenshot_folder: None,
             proxy_retention_days: None,
             free_space_floor_gib: 10,
         }
+    }
+}
+
+/// Default support/data root used when clean clip folder mode is enabled and
+/// no custom `data_folder` is configured.
+pub fn default_data_folder(clip_folder: &Path) -> PathBuf {
+    default_data_folder_from(
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("APPDATA"),
+        clip_folder,
+    )
+}
+
+fn default_data_folder_from(
+    local: Option<OsString>,
+    roaming: Option<OsString>,
+    clip_folder: &Path,
+) -> PathBuf {
+    let base = local
+        .filter(|v| !v.is_empty())
+        .or_else(|| roaming.filter(|v| !v.is_empty()))
+        .map(PathBuf::from);
+    match base {
+        Some(dir) => dir.join("bloop").join("data"),
+        None => clip_folder.join(".bloop-data"),
+    }
+}
+
+/// Resolved concrete directories for clips, support data, metadata sidecars,
+/// screenshots, and default exports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageLayout {
+    pub clean_mode: bool,
+    pub clips_root: PathBuf,
+    pub data_root: PathBuf,
+    pub db_path: PathBuf,
+    pub buffer_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub sidecar_dir: Option<PathBuf>,
+    pub exports_dir: Option<PathBuf>,
+    pub screenshots_root: PathBuf,
+    pub custom_screenshot_dir: Option<PathBuf>,
+}
+
+impl StorageSettings {
+    /// Resolve all concrete storage directories for the active mode.
+    pub fn resolve_layout(&self) -> StorageLayout {
+        let custom_screenshot_dir = self
+            .screenshot_folder
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned();
+        let clips_root = self.clip_folder.clone();
+
+        if !self.clean_clip_folder {
+            let screenshots_root = custom_screenshot_dir
+                .clone()
+                .unwrap_or_else(|| clips_root.clone());
+            return StorageLayout {
+                clean_mode: false,
+                data_root: clips_root.clone(),
+                db_path: clips_root.join("library.db"),
+                buffer_dir: clips_root.join("buffer"),
+                cache_dir: clips_root.join(".cache"),
+                sidecar_dir: None,
+                exports_dir: None,
+                screenshots_root,
+                custom_screenshot_dir,
+                clips_root,
+            };
+        }
+
+        let data_root = self
+            .data_folder
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+            .unwrap_or_else(|| default_data_folder(&clips_root));
+        let screenshots_root = custom_screenshot_dir
+            .clone()
+            .unwrap_or_else(|| data_root.join("screenshots"));
+
+        StorageLayout {
+            clean_mode: true,
+            clips_root,
+            db_path: data_root.join("library.db"),
+            buffer_dir: data_root.join("buffer"),
+            cache_dir: data_root.join("cache"),
+            sidecar_dir: Some(data_root.join("metadata")),
+            exports_dir: Some(data_root.join("exports")),
+            screenshots_root,
+            custom_screenshot_dir,
+            data_root,
+        }
+    }
+}
+
+impl StorageLayout {
+    pub fn clip_save_dir(&self, unix_s: i64) -> PathBuf {
+        if self.clean_mode {
+            self.clips_root.clone()
+        } else {
+            bloop_store::dated_clip_dir(&self.clips_root, unix_s)
+        }
+    }
+
+    pub fn recording_save_dir(&self) -> PathBuf {
+        self.clips_root.clone()
+    }
+
+    pub fn screenshot_save_dir(&self, unix_s: i64) -> PathBuf {
+        if let Some(dir) = &self.custom_screenshot_dir {
+            dir.clone()
+        } else if self.clean_mode {
+            bloop_store::dated_screenshot_dir(&self.data_root, unix_s)
+        } else {
+            bloop_store::dated_screenshot_dir(&self.clips_root, unix_s)
+        }
+    }
+
+    pub fn scan_screenshots_root(&self) -> PathBuf {
+        self.screenshots_root.clone()
+    }
+
+    pub fn default_export_path(&self, clip_path: &Path, suffix: &str) -> PathBuf {
+        let stem = clip_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("clip");
+        let clean_suffix = suffix.trim_start_matches('.');
+        let file_name = format!("{stem}.{clean_suffix}.mp4");
+        if let Some(exports_dir) = &self.exports_dir {
+            return exports_dir.join(file_name);
+        }
+        match clip_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+            _ => PathBuf::from(file_name),
+        }
+    }
+
+    pub fn default_trimmed_path(&self, clip_path: &Path) -> PathBuf {
+        if !self.clean_mode {
+            return bloop_export::default_trimmed_path(clip_path);
+        }
+        let stem = clip_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("clip");
+        let candidate = self.clips_root.join(format!("{stem}.trim.mkv"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        for n in 2..10_000 {
+            let numbered = self.clips_root.join(format!("{stem}.trim-{n}.mkv"));
+            if !numbered.exists() {
+                return numbered;
+            }
+        }
+        self.clips_root.join(format!("{stem}.trim-overflow.mkv"))
+    }
+
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        fs::create_dir_all(&self.clips_root)?;
+        fs::create_dir_all(&self.data_root)?;
+        if let Some(dir) = &self.sidecar_dir {
+            fs::create_dir_all(dir)?;
+        }
+        if let Some(dir) = &self.custom_screenshot_dir {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(())
     }
 }
 
@@ -196,8 +374,9 @@ impl HotkeySettings {
             if trimmed.is_empty() {
                 continue;
             }
-            let bind = parse_bind(trimmed)
-                .map_err(|err| format!("invalid hotkey for `{}` (`{trimmed}`): {err}", action.id()))?;
+            let bind = parse_bind(trimmed).map_err(|err| {
+                format!("invalid hotkey for `{}` (`{trimmed}`): {err}", action.id())
+            })?;
             parsed.push((action, bind));
         }
         Ok(parsed)
@@ -210,8 +389,9 @@ impl HotkeySettings {
             if trimmed.is_empty() {
                 continue;
             }
-            let bind = parse_bind(trimmed)
-                .map_err(|err| format!("invalid hotkey for `{}` (`{trimmed}`): {err}", action.id()))?;
+            let bind = parse_bind(trimmed).map_err(|err| {
+                format!("invalid hotkey for `{}` (`{trimmed}`): {err}", action.id())
+            })?;
             parsed.push((action, bind));
         }
         for (action, bind) in &parsed {
@@ -261,6 +441,22 @@ impl Default for StartupSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureSettings {
+    pub show_capture_border: bool,
+    pub hide_from_capture: bool,
+}
+
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            show_capture_border: true,
+            hide_from_capture: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -271,6 +467,7 @@ pub struct AppSettings {
     pub exports: ExportSettings,
     pub hotkeys: HotkeySettings,
     pub startup: StartupSettings,
+    pub capture: CaptureSettings,
 }
 
 impl Default for AppSettings {
@@ -300,6 +497,7 @@ impl AppSettings {
             exports: ExportSettings::default(),
             hotkeys: HotkeySettings::default(),
             startup: StartupSettings::default(),
+            capture: CaptureSettings::default(),
         }
     }
 
@@ -343,11 +541,7 @@ impl AppSettings {
             }
             profile.audio_apps = deduped;
         }
-        if !self
-            .profiles
-            .iter()
-            .any(|p| p.id == self.active_profile_id)
-        {
+        if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
             self.active_profile_id = self.profiles[0].id.clone();
         }
         self.storage.free_space_floor_gib = self.storage.free_space_floor_gib.clamp(0, 500);
@@ -461,6 +655,30 @@ pub const SETTINGS_HELP: &[HelpEntryDto] = &[
         tooltip: "Downscales the captured frame to 480×270 on GPU a few times per second so you can verify capture and colours.",
         caption: "Off by default to avoid periodic GPU readback; turn on when checking display HDR/SDR status.",
     },
+    HelpEntryDto {
+        id: "show_capture_border",
+        label: "Windows capture border",
+        tooltip: "Shows the yellow border Windows draws around the display while bloop is capturing. Hiding it requires Windows 11 (or Windows 10 build 20348+).",
+        caption: "On by default so you always know capture is active; turning it off hides the border from the next time buffering starts (screenshots apply it immediately).",
+    },
+    HelpEntryDto {
+        id: "hide_from_capture",
+        label: "Hide window from capture",
+        tooltip: "Flags the main bloop window with WDA_EXCLUDEFROMCAPTURE so it does not appear in bloop recordings or external screen shares such as Discord.",
+        caption: "Off by default so bloop remains visible in Discord streams; turn on to prevent hall-of-mirrors when using Live Preview on the same monitor. Takes effect immediately.",
+    },
+    HelpEntryDto {
+        id: "clean_clip_folder",
+        label: "Clean clip folder",
+        tooltip: "Keep only .mkv clips in the Clips folder and store database, sidecar metadata, ring buffer, cache, default screenshots, and default exports in a separate Support / Data folder.",
+        caption: "Off by default. Turning this on applies to new files without moving or deleting existing files.",
+    },
+    HelpEntryDto {
+        id: "data_folder",
+        label: "Support / Data folder",
+        tooltip: "Folder tree holding library.db, metadata sidecars, ring buffer segments, cache, and default screenshots/exports when Clean clip folder is enabled.",
+        caption: "Defaults to %LOCALAPPDATA%\\bloop\\data; choose another drive if you want buffer writes off your OS drive.",
+    },
 ];
 
 pub fn default_settings_path(fallback_root: &Path) -> PathBuf {
@@ -487,7 +705,8 @@ pub fn load_settings(path: &Path, fallback_root: &Path) -> AppSettings {
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("failed to create settings dir: {e}"))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create settings dir: {e}"))?;
         }
     }
     let json = serde_json::to_vec_pretty(settings)
@@ -520,9 +739,11 @@ pub fn export_hotkeys_json(hotkeys: &HotkeySettings, path: &Path) -> Result<(), 
     fs::write(path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-pub fn import_hotkeys_json(path: &Path) -> Result<(HotkeySettings, Vec<HotkeyConflictDto>), String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+pub fn import_hotkeys_json(
+    path: &Path,
+) -> Result<(HotkeySettings, Vec<HotkeyConflictDto>), String> {
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut parsed: HotkeySettings =
         serde_json::from_str(&raw).map_err(|e| format!("invalid hotkeys JSON: {e}"))?;
     let conflicts = parsed.normalize_all()?;
@@ -592,5 +813,88 @@ mod tests {
             assert!(!entry.tooltip.is_empty());
             assert!(!entry.caption.is_empty());
         }
+    }
+
+    #[test]
+    fn capture_border_defaults_on_and_round_trips_false() {
+        let from_empty: AppSettings = serde_json::from_str("{}").expect("deserialize empty json");
+        assert!(from_empty.capture.show_capture_border);
+        assert!(!from_empty.capture.hide_from_capture);
+
+        let mut cfg = AppSettings::default();
+        cfg.capture.show_capture_border = false;
+        cfg.capture.hide_from_capture = true;
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize");
+        assert!(!parsed.capture.show_capture_border);
+        assert!(parsed.capture.hide_from_capture);
+    }
+
+    #[test]
+    fn clean_clip_folder_defaults_off_and_resolves_separate_support_tree() {
+        let from_empty: AppSettings = serde_json::from_str("{}").expect("deserialize empty json");
+        assert!(!from_empty.storage.clean_clip_folder);
+        assert_eq!(from_empty.storage.data_folder, None);
+
+        let clips = PathBuf::from("D:\\Clips");
+        let legacy_layout = StorageSettings {
+            clip_folder: clips.clone(),
+            ..StorageSettings::default()
+        }
+        .resolve_layout();
+        assert!(!legacy_layout.clean_mode);
+        assert_eq!(legacy_layout.db_path, clips.join("library.db"));
+        assert_eq!(legacy_layout.buffer_dir, clips.join("buffer"));
+        assert_eq!(legacy_layout.cache_dir, clips.join(".cache"));
+        assert_eq!(legacy_layout.sidecar_dir, None);
+        assert_eq!(legacy_layout.exports_dir, None);
+        assert_eq!(
+            legacy_layout.clip_save_dir(1_795_737_600),
+            clips.join("clips").join("2026-11-27")
+        );
+
+        let custom_data = PathBuf::from("E:\\bloop-data");
+        let clean_layout = StorageSettings {
+            clip_folder: clips.clone(),
+            clean_clip_folder: true,
+            data_folder: Some(custom_data.clone()),
+            screenshot_folder: None,
+            proxy_retention_days: None,
+            free_space_floor_gib: 10,
+        }
+        .resolve_layout();
+        assert!(clean_layout.clean_mode);
+        assert_eq!(clean_layout.clips_root, clips);
+        assert_eq!(clean_layout.data_root, custom_data);
+        assert_eq!(clean_layout.db_path, custom_data.join("library.db"));
+        assert_eq!(clean_layout.buffer_dir, custom_data.join("buffer"));
+        assert_eq!(clean_layout.cache_dir, custom_data.join("cache"));
+        assert_eq!(
+            clean_layout.sidecar_dir,
+            Some(custom_data.join("metadata"))
+        );
+        assert_eq!(
+            clean_layout.exports_dir,
+            Some(custom_data.join("exports"))
+        );
+        assert_eq!(clean_layout.clip_save_dir(1_795_737_600), clips);
+        assert_eq!(
+            clean_layout.screenshot_save_dir(1_795_737_600),
+            custom_data.join("screenshots").join("2026-11-27")
+        );
+        assert_eq!(
+            clean_layout.default_export_path(&clips.join("clip-1.mkv"), "discord"),
+            custom_data.join("exports").join("clip-1.discord.mp4")
+        );
+        assert_eq!(
+            default_data_folder_from(
+                Some(OsString::from("C:\\Users\\test\\AppData\\Local")),
+                None,
+                &clips,
+            ),
+            PathBuf::from("C:\\Users\\test\\AppData\\Local")
+                .join("bloop")
+                .join("data")
+        );
     }
 }

@@ -305,6 +305,7 @@ fn pipeline_muxes_multiple_stems_rotates_and_saves_playable_mkv() {
             display_id: 0,
             replay_ns: 10 * SEC,
             output_dir: dir.join("clips"),
+            sidecar_dir: None,
             buffer_dir: dir.join("buffer"),
             keyframe_interval_s: 1,
             bitrate_bps: 8_000_000,
@@ -328,6 +329,7 @@ fn pipeline_muxes_multiple_stems_rotates_and_saves_playable_mkv() {
             replay_ns: 10 * SEC,
             dest_dir: dir.join("clips"),
             filename_stem: "first".to_string(),
+            sidecar_dir: None,
         })
         .expect("first save succeeds");
 
@@ -341,6 +343,7 @@ fn pipeline_muxes_multiple_stems_rotates_and_saves_playable_mkv() {
             replay_ns: 10 * SEC,
             dest_dir: dir.join("clips"),
             filename_stem: "second".to_string(),
+            sidecar_dir: None,
         })
         .expect("second save succeeds");
 
@@ -453,6 +456,7 @@ fn device_loss_pads_silence_and_restores_without_stopping_capture() {
             display_id: 0,
             replay_ns: 10 * SEC,
             output_dir: dir.join("clips"),
+            sidecar_dir: None,
             buffer_dir: dir.join("buffer"),
             keyframe_interval_s: 1,
             bitrate_bps: 8_000_000,
@@ -495,6 +499,7 @@ fn device_loss_pads_silence_and_restores_without_stopping_capture() {
             replay_ns: 10 * SEC,
             dest_dir: dir.join("clips"),
             filename_stem: "recovered".to_string(),
+            sidecar_dir: None,
         })
         .expect("save succeeds after device loss");
 

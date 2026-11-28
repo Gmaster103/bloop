@@ -305,6 +305,17 @@ impl LibraryStore {
     /// Read file stats and sibling `.bloop.json` sidecar (if present) for
     /// `mkv_path`, then upsert into the library index.
     pub fn ingest_clip(&self, mkv_path: &Path) -> Result<ClipRecord, StoreError> {
+        self.ingest_clip_with_sidecar_dir(mkv_path, None)
+    }
+
+    /// Read file stats and `.bloop.json` sidecar for `mkv_path` (checking
+    /// `sidecar_dir` first when provided, then falling back to a sibling sidecar),
+    /// then upsert into the library index.
+    pub fn ingest_clip_with_sidecar_dir(
+        &self,
+        mkv_path: &Path,
+        sidecar_dir: Option<&Path>,
+    ) -> Result<ClipRecord, StoreError> {
         let meta = fs::metadata(mkv_path)?;
         let bytes = meta.len();
         let created_at_s = meta
@@ -319,24 +330,39 @@ impl LibraryStore {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "clip".to_string());
 
-        let sidecar_path = mkv_path.with_extension("bloop.json");
-        let (is_hdr, peak_nits, sdr_white_nits, start_ns, duration_ns, truncated) = if sidecar_path
-            .exists()
-        {
-            let raw = fs::read_to_string(&sidecar_path)?;
-            let parsed: SidecarJson = serde_json::from_str(&raw)
-                .map_err(|err| StoreError::Sidecar(format!("{}: {err}", sidecar_path.display())))?;
-            (
-                parsed.color.transfer == "pq",
-                parsed.color.peak_nits,
-                parsed.sdr_white_nits,
-                parsed.start_ns,
-                parsed.duration_ns,
-                parsed.truncated,
-            )
+        let sibling_sidecar = mkv_path.with_extension("bloop.json");
+        let sidecar_path = if let Some(dir) = sidecar_dir {
+            let candidate = sidecar_path_for(mkv_path, Some(dir));
+            if candidate.exists() {
+                Some(candidate)
+            } else if sibling_sidecar.exists() {
+                Some(sibling_sidecar)
+            } else {
+                None
+            }
+        } else if sibling_sidecar.exists() {
+            Some(sibling_sidecar)
         } else {
-            (false, None, None, 0, 0, false)
+            None
         };
+
+        let (is_hdr, peak_nits, sdr_white_nits, start_ns, duration_ns, truncated) =
+            if let Some(sidecar_path) = sidecar_path {
+                let raw = fs::read_to_string(&sidecar_path)?;
+                let parsed: SidecarJson = serde_json::from_str(&raw).map_err(|err| {
+                    StoreError::Sidecar(format!("{}: {err}", sidecar_path.display()))
+                })?;
+                (
+                    parsed.color.transfer == "pq",
+                    parsed.color.peak_nits,
+                    parsed.sdr_white_nits,
+                    parsed.start_ns,
+                    parsed.duration_ns,
+                    parsed.truncated,
+                )
+            } else {
+                (false, None, None, 0, 0, false)
+            };
 
         self.upsert_clip(&NewClip {
             path: mkv_path.to_path_buf(),
@@ -356,10 +382,34 @@ impl LibraryStore {
     /// `buffer/` and `.cache/`, plus `.hdr.png` masters and temp files),
     /// ingesting new files and pruning rows whose files vanished.
     pub fn scan_dir(&self, root: &Path) -> Result<ScanReport, StoreError> {
+        self.scan_layout(root, Some(root), None, false)
+    }
+
+    /// Scan `clips_root` for `.mkv` clips and optional `screenshots_root` for
+    /// `.png` screenshots, reading sidecars from `sidecar_dir` first (with
+    /// sibling fallback) and optionally pruning rows outside the active roots.
+    pub fn scan_layout(
+        &self,
+        clips_root: &Path,
+        screenshots_root: Option<&Path>,
+        sidecar_dir: Option<&Path>,
+        prune_outside_roots: bool,
+    ) -> Result<ScanReport, StoreError> {
         let mut disk_mkvs = Vec::new();
         let mut disk_pngs = Vec::new();
-        if root.exists() {
-            collect_media(root, &mut disk_mkvs, &mut disk_pngs)?;
+        if clips_root.exists() {
+            if screenshots_root == Some(clips_root) {
+                collect_media(clips_root, &mut disk_mkvs, &mut disk_pngs)?;
+            } else {
+                let mut ignored_pngs = Vec::new();
+                collect_media(clips_root, &mut disk_mkvs, &mut ignored_pngs)?;
+            }
+        }
+        if let Some(sroot) = screenshots_root {
+            if sroot != clips_root && sroot.exists() {
+                let mut ignored_mkvs = Vec::new();
+                collect_media(sroot, &mut ignored_mkvs, &mut disk_pngs)?;
+            }
         }
 
         let mut existing: Vec<(i64, String)> = Vec::new();
@@ -376,7 +426,9 @@ impl LibraryStore {
         let mut existing_paths = HashSet::with_capacity(existing.len());
         let mut removed = 0usize;
         for (id, path_str) in existing {
-            if !Path::new(&path_str).exists() {
+            let p = Path::new(&path_str);
+            let out_of_scope = prune_outside_roots && !path_is_within(p, clips_root);
+            if !p.exists() || out_of_scope {
                 self.conn
                     .execute("DELETE FROM clips WHERE id = ?1", params![id])?;
                 removed += 1;
@@ -389,7 +441,7 @@ impl LibraryStore {
         for path in disk_mkvs {
             let key = path_to_string(&path);
             if !existing_paths.contains(&key) {
-                self.ingest_clip(&path)?;
+                self.ingest_clip_with_sidecar_dir(&path, sidecar_dir)?;
                 added += 1;
             }
         }
@@ -407,7 +459,10 @@ impl LibraryStore {
 
         let mut existing_shot_paths = HashSet::with_capacity(existing_shots.len());
         for (id, path_str) in existing_shots {
-            if !Path::new(&path_str).exists() {
+            let p = Path::new(&path_str);
+            let out_of_scope = prune_outside_roots
+                && screenshots_root.is_some_and(|sroot| !path_is_within(p, sroot));
+            if !p.exists() || out_of_scope {
                 self.conn
                     .execute("DELETE FROM screenshots WHERE id = ?1", params![id])?;
                 removed += 1;
@@ -730,6 +785,22 @@ impl LibraryStore {
     }
 }
 
+/// Sidecar `.bloop.json` path for `mkv_path`, either inside `sidecar_dir` or
+/// as a sibling next to `mkv_path` when `sidecar_dir` is `None`.
+pub fn sidecar_path_for(mkv_path: &Path, sidecar_dir: Option<&Path>) -> PathBuf {
+    match sidecar_dir {
+        Some(dir) => {
+            let stem = mkv_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("clip");
+            dir.join(format!("{stem}.bloop.json"))
+        }
+        None => mkv_path.with_extension("bloop.json"),
+    }
+}
+
 /// Directory for clips saved at `unix_s`: `<root>/clips/YYYY-MM-DD`.
 pub fn dated_clip_dir(root: &Path, unix_s: i64) -> PathBuf {
     let (year, month, day) = utc_date_from_unix_s(unix_s);
@@ -839,7 +910,10 @@ fn collect_media(
         let path = entry.path();
         if path.is_dir() {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name == "buffer" || name == ".cache" {
+            if matches!(
+                name,
+                "buffer" | ".cache" | "cache" | "metadata" | "exports"
+            ) {
                 continue;
             }
             collect_media(&path, mkvs, pngs)?;
@@ -860,6 +934,23 @@ fn collect_media(
 
 fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn normalized_components(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::CurDir => None,
+            other => Some(other.as_os_str().to_string_lossy().to_ascii_lowercase()),
+        })
+        .collect()
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let root_parts = normalized_components(root);
+    let path_parts = normalized_components(path);
+    !root_parts.is_empty()
+        && path_parts.len() >= root_parts.len()
+        && path_parts[..root_parts.len()] == root_parts[..]
 }
 
 /// Convert Unix seconds to `(year, month, day)` in UTC using Howard Hinnant's

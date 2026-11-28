@@ -252,6 +252,7 @@ fn config(dir: PathBuf, replay_ns: i64) -> PipelineConfig {
         display_id: 0,
         replay_ns,
         output_dir: dir.join("clips"),
+        sidecar_dir: None,
         buffer_dir: dir,
         keyframe_interval_s: 1,
         bitrate_bps: 20_000_000,
@@ -520,6 +521,7 @@ fn a_save_seals_the_segment_and_the_next_keyframe_starts_a_new_one() {
         replay_ns: 10 * SEC,
         dest_dir: dir.join("clips"),
         filename_stem: "first".to_string(),
+        sidecar_dir: None,
     };
     pipeline.save_now(&request).expect("first save succeeds");
     let count_after_first = pipeline.ring().segments().len();
@@ -550,6 +552,7 @@ fn a_save_seals_the_segment_and_the_next_keyframe_starts_a_new_one() {
         replay_ns: 10 * SEC,
         dest_dir: dir.join("clips"),
         filename_stem: "second".to_string(),
+        sidecar_dir: None,
     };
     pipeline.save_now(&second).expect("second save succeeds");
     assert_eq!(
@@ -582,6 +585,7 @@ fn sealing_twice_without_new_frames_adds_one_segment() {
         replay_ns: 10 * SEC,
         dest_dir: dir.join("clips"),
         filename_stem: "clip".to_string(),
+        sidecar_dir: None,
     };
     pipeline.save_now(&request).expect("first save succeeds");
     let after_first = pipeline.ring().segments().len();
@@ -621,6 +625,7 @@ fn a_save_asks_the_encoder_for_a_keyframe() {
         replay_ns: 10 * SEC,
         dest_dir: dir.join("clips"),
         filename_stem: "clip".to_string(),
+        sidecar_dir: None,
     };
     pipeline.save_now(&request).expect("first save succeeds");
     assert_eq!(keyframe_requests.get(), 1);
@@ -713,6 +718,7 @@ fn prepare_save_pins_evicted_segments_until_snapshot_drops() {
             replay_ns: 10 * SEC,
             dest_dir: dir.join("clips"),
             filename_stem: "bg".to_string(),
+            sidecar_dir: None,
         })
         .expect("prepare_save succeeds");
 
@@ -775,6 +781,7 @@ fn vfr_slow_frames_still_trigger_timed_keyframes() {
             replay_ns: 10 * SEC,
             dest_dir: dir.join("clips"),
             filename_stem: "vfr".to_string(),
+            sidecar_dir: None,
         })
         .expect("save succeeds");
     let all_keys: Vec<i64> = pipeline

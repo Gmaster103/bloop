@@ -222,3 +222,73 @@ fn upserts_scans_filters_and_deletes_screenshots() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scans_clean_layout_with_separate_metadata_and_prunes_on_folder_switch() {
+    let dir = temp_dir("clean-layout");
+    let clips_a = dir.join("clips_a");
+    let clips_b = dir.join("clips_b");
+    let data = dir.join("data");
+    let meta = data.join("metadata");
+    let shots = data.join("screenshots");
+    fs::create_dir_all(&clips_a).unwrap();
+    fs::create_dir_all(&clips_b).unwrap();
+    fs::create_dir_all(&meta).unwrap();
+    fs::create_dir_all(&shots).unwrap();
+
+    // Clean clip in clips_a with metadata only in `data/metadata/`.
+    let clean_mkv = clips_a.join("clean.mkv");
+    fs::write(&clean_mkv, b"fake-clean-mkv").unwrap();
+    fs::write(
+        meta.join("clean.bloop.json"),
+        r#"{"color":{"primaries":"bt2020","transfer":"pq","matrix":"bt2020nc","range":"limited","peak_nits":1000},"start_ns":0,"duration_ns":12000000000,"truncated":false}"#,
+    )
+    .unwrap();
+
+    // Legacy clip in clips_a with sibling sidecar fallback.
+    let legacy_mkv = clips_a.join("legacy.mkv");
+    fs::write(&legacy_mkv, b"fake-legacy-mkv").unwrap();
+    fs::write(
+        legacy_mkv.with_extension("bloop.json"),
+        r#"{"color":{"primaries":"bt709","transfer":"srgb","matrix":"bt709","range":"limited","peak_nits":null},"start_ns":0,"duration_ns":4000000000,"truncated":true}"#,
+    )
+    .unwrap();
+
+    // Screenshot in data/screenshots.
+    let mut fake_png = Vec::from(*b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+    fake_png.extend_from_slice(&1280u32.to_be_bytes());
+    fake_png.extend_from_slice(&720u32.to_be_bytes());
+    fs::write(shots.join("shot.png"), &fake_png).unwrap();
+
+    let store = LibraryStore::open(&data.join("library.db")).expect("open sqlite store");
+    let report_a = store
+        .scan_layout(&clips_a, Some(&shots), Some(&meta), true)
+        .expect("scan clips_a");
+    assert_eq!(report_a.added, 3);
+    assert_eq!(report_a.removed, 0);
+
+    let items_a = store.list_clips(ColorFilter::All).unwrap();
+    assert_eq!(items_a.len(), 2);
+    let clean = items_a.iter().find(|c| c.title == "clean").unwrap();
+    assert!(clean.is_hdr);
+    assert_eq!(clean.peak_nits, Some(1000.0));
+    assert_eq!(clean.duration_ns, 12_000_000_000);
+    let legacy = items_a.iter().find(|c| c.title == "legacy").unwrap();
+    assert!(!legacy.is_hdr);
+    assert!(legacy.truncated);
+
+    // Switch to clips_b: clips_a rows are pruned even though files still exist on disk.
+    let clip_b = clips_b.join("second.mkv");
+    fs::write(&clip_b, b"fake-b-mkv").unwrap();
+    let report_b = store
+        .scan_layout(&clips_b, Some(&shots), Some(&meta), true)
+        .expect("scan clips_b");
+    assert_eq!(report_b.added, 1);
+    assert_eq!(report_b.removed, 2);
+    let items_b = store.list_clips(ColorFilter::All).unwrap();
+    assert_eq!(items_b.len(), 1);
+    assert_eq!(items_b[0].title, "second");
+    assert_eq!(store.list_screenshots(ColorFilter::All).unwrap().len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -53,10 +53,7 @@ mod tests {
             PathBuf::from("D:\\temp\\bloop-m2")
         );
         assert_eq!(
-            parse_initial_out(
-                &["--out=D:\\temp\\bloop-m3".to_string()],
-                fallback
-            ),
+            parse_initial_out(&["--out=D:\\temp\\bloop-m3".to_string()], fallback),
             PathBuf::from("D:\\temp\\bloop-m3")
         );
     }

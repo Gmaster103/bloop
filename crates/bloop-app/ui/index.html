@@ -104,7 +104,8 @@
             aria-expanded="false"
             data-tooltip="View background poster, 720p proxy, and MP4 export jobs."
           >
-            Queue <span class="badge-pill" id="queue-badge">0</span>
+            Queue <span id="queue-eta-inline" class="queue-eta-inline hidden"></span>
+            <span class="badge-pill" id="queue-badge">0</span>
           </button>
           <button
             id="btn-settings-toggle"
@@ -128,7 +129,7 @@
             <div class="empty-icon" aria-hidden="true"></div>
             <h2 id="empty-title">No clips indexed yet</h2>
             <p id="empty-body">
-              Save a replay with <strong>F13</strong> while buffering, or switch to a folder that
+              Save a replay while buffering, or switch to a folder that
               already holds bloop MKV clips.
             </p>
             <div class="empty-actions">
@@ -954,22 +955,59 @@
                   <input type="checkbox" id="prof-health-warnings" checked />
                   <span>Show capture-health warnings (black / frozen detection)</span>
                 </label>
+
+                <div class="field-row"><span class="sub-heading">All Profiles</span></div>
+                <label class="checkbox-row" data-tooltip="Shows the yellow border Windows draws around the display while bloop is capturing. Hiding it requires Windows 11 (or Windows 10 build 20348+).">
+                  <input type="checkbox" id="set-show-capture-border" checked />
+                  <span>Show Windows capture border while buffering / recording</span>
+                </label>
+                <p class="setting-caption">Applies the next time buffering starts; screenshots use it immediately.</p>
+                <label class="checkbox-row" data-tooltip="Flags the main bloop window with WDA_EXCLUDEFROMCAPTURE so it does not appear in bloop recordings or external screen shares such as Discord.">
+                  <input type="checkbox" id="set-hide-from-capture" />
+                  <span>Hide bloop window from screen capture / streams</span>
+                </label>
+                <p class="setting-caption">Off by default so bloop is visible in Discord streams; takes effect immediately.</p>
               </section>
 
               <!-- Storage -->
               <section id="settings-tab-storage" class="settings-pane hidden">
                 <div class="field-col">
-                  <label for="set-clip-folder">Clips &amp; Buffer Folder</label>
+                  <label for="set-clip-folder">Clips Folder</label>
                   <div class="path-picker-row">
-                    <input id="set-clip-folder" type="text" spellcheck="false" data-tooltip="Root folder holding clips/, buffer/, library.db, and .cache/." />
+                    <input id="set-clip-folder" type="text" spellcheck="false" data-tooltip="Folder holding saved .mkv clips (and support files unless Clean clip folder is enabled)." />
                     <button id="btn-browse-clip-folder" type="button" class="btn btn-secondary">Browse…</button>
+                  </div>
+                </div>
+
+                <label
+                  class="checkbox-row"
+                  data-tooltip="Keep only .mkv clips in the Clips folder and put library.db, sidecar metadata, ring buffer, cache, default screenshots, and default exports in the Support / Data folder below."
+                >
+                  <input type="checkbox" id="set-clean-clip-folder" />
+                  <span>Clean clip folder (store only .mkv clips here)</span>
+                </label>
+                <p class="setting-caption">
+                  Off by default. When enabled, new clips save flat as .mkv only while support files live in the Data folder below. Existing files are not moved.
+                </p>
+
+                <div id="set-data-folder-wrap" class="field-col">
+                  <label for="set-data-folder">Support / Data Folder (Clean mode)</label>
+                  <div class="path-picker-row">
+                    <input
+                      id="set-data-folder"
+                      type="text"
+                      placeholder="Default: %LOCALAPPDATA%\bloop\data"
+                      spellcheck="false"
+                      data-tooltip="Holds library.db, metadata sidecars, buffer/, cache/, and default screenshots/exports when Clean clip folder is enabled."
+                    />
+                    <button id="btn-browse-data-folder" type="button" class="btn btn-secondary">Browse…</button>
                   </div>
                 </div>
 
                 <div class="field-col">
                   <label for="set-shot-folder">Screenshot Folder (optional override)</label>
                   <div class="path-picker-row">
-                    <input id="set-shot-folder" type="text" placeholder="Default: <Clips Folder>\screenshots\YYYY-MM-DD" spellcheck="false" data-tooltip="Leave blank to store screenshots inside the active library folder." />
+                    <input id="set-shot-folder" type="text" placeholder="Default: <Clips Folder>\screenshots\YYYY-MM-DD" spellcheck="false" data-tooltip="Leave blank to store screenshots inside the active library or Data folder." />
                     <button id="btn-browse-shot-folder" type="button" class="btn btn-secondary">Browse…</button>
                   </div>
                 </div>
