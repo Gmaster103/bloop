@@ -7,6 +7,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$PrevRustFlags = $env:RUSTFLAGS
+$HasPrevRustFlags = Test-Path Env:RUSTFLAGS
 Push-Location $RepoRoot
 try {
     if ([string]::IsNullOrWhiteSpace($FfmpegBinDir)) {
@@ -41,7 +43,39 @@ try {
     }
 
     if (-not $SkipBuild) {
-        Write-Host "Building release binaries (bloop-app, bloop-cli)..."
+        $RemapArgs = [System.Collections.Generic.List[string]]::new()
+        $AddRemap = {
+            param([string]$SourcePath, [string]$TargetName)
+            if ([string]::IsNullOrWhiteSpace($SourcePath)) { return }
+            $Clean = $SourcePath.TrimEnd('\', '/')
+            $RemapArgs.Add("--remap-path-prefix=$Clean=$TargetName")
+            $Fwd = $Clean.Replace('\', '/')
+            if ($Fwd -ne $Clean) {
+                $RemapArgs.Add("--remap-path-prefix=$Fwd=$TargetName")
+            }
+        }
+
+        $UserProfile = $env:USERPROFILE
+        $CargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) { $env:CARGO_HOME } elseif ($UserProfile) { Join-Path $UserProfile ".cargo" } else { "" }
+        $RustupHome = if (-not [string]::IsNullOrWhiteSpace($env:RUSTUP_HOME)) { $env:RUSTUP_HOME } elseif ($UserProfile) { Join-Path $UserProfile ".rustup" } else { "" }
+
+        & $AddRemap $UserProfile "build"
+        & $AddRemap $CargoHome "cargo"
+        & $AddRemap $RustupHome "rustup"
+        & $AddRemap $RepoRoot "bloop"
+        $RemapArgs.Add("-C")
+        $RemapArgs.Add("link-arg=/PDBALTPATH:%_PDB%")
+
+        $AddedFlags = ($RemapArgs | ForEach-Object {
+            if ($_ -match '\s') { "`"$_`"" } else { $_ }
+        }) -join " "
+        $env:RUSTFLAGS = if ([string]::IsNullOrWhiteSpace($PrevRustFlags)) {
+            $AddedFlags
+        } else {
+            "$PrevRustFlags $AddedFlags"
+        }
+
+        Write-Host "Building release binaries (bloop-app, bloop-cli) with path remapping..."
         cargo build --release -p bloop-app -p bloop-cli
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release failed with exit code $LASTEXITCODE"
@@ -54,14 +88,44 @@ try {
     if (-not (Test-Path $AppExe)) { throw "Missing release binary: $AppExe" }
     if (-not (Test-Path $CliExe)) { throw "Missing release binary: $CliExe" }
 
+    $ForbiddenPatterns = [System.Collections.Generic.List[object]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $CleanProfile = $env:USERPROFILE.TrimEnd('\', '/')
+        $FwdProfile = $CleanProfile.Replace('\', '/')
+        $ForbiddenPatterns.Add(@{ Label = $CleanProfile; Pattern = [regex]::Escape($CleanProfile) })
+        if ($FwdProfile -ne $CleanProfile) {
+            $ForbiddenPatterns.Add(@{ Label = $FwdProfile; Pattern = [regex]::Escape($FwdProfile) })
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERNAME) -and $env:USERNAME.Length -ge 3) {
+        $EscUser = [regex]::Escape($env:USERNAME)
+        $ForbiddenPatterns.Add(@{ Label = "path-bounded '$env:USERNAME'"; Pattern = "[\\/]$EscUser(?=[\\/]|$)" })
+    }
+    $ForbiddenPatterns.Add(@{ Label = "Windows Users path"; Pattern = "[A-Za-z]:[\\/]Users[\\/]" })
+
+    foreach ($ExePath in @($AppExe, $CliExe)) {
+        $Bytes = [System.IO.File]::ReadAllBytes($ExePath)
+        $AsciiText = [System.Text.Encoding]::ASCII.GetString($Bytes)
+        $Utf16Text = [System.Text.Encoding]::Unicode.GetString($Bytes)
+        foreach ($Check in $ForbiddenPatterns) {
+            $AsciiHits = [regex]::Matches($AsciiText, $Check.Pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).Count
+            $Utf16Hits = [regex]::Matches($Utf16Text, $Check.Pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).Count
+            if ($AsciiHits -gt 0 -or $Utf16Hits -gt 0) {
+                throw "Privacy check failed for ${ExePath}: matched $($Check.Label) (ASCII=$AsciiHits, UTF-16LE=$Utf16Hits). Rebuild without -SkipBuild so path remapping applies."
+            }
+        }
+    }
+    Write-Host "Privacy check passed: 0 leaked username or user-profile path matches in release binaries."
+
     $DistRoot = Join-Path $RepoRoot "dist"
     $PackageName = "bloop-$Version-win64"
-    $StageDir = Join-Path $DistRoot $PackageName
+    $StageParent = Join-Path $DistRoot ".stage-$PID"
+    $StageDir = Join-Path $StageParent $PackageName
     $ZipPath = Join-Path $DistRoot "$PackageName.zip"
     $ShaPath = "$ZipPath.sha256"
 
-    if (Test-Path $StageDir) {
-        Remove-Item -Recurse -Force $StageDir
+    if (Test-Path $StageParent) {
+        Remove-Item -Recurse -Force $StageParent
     }
     if (Test-Path $ZipPath) {
         Remove-Item -Force $ZipPath
@@ -92,5 +156,13 @@ try {
     Write-Host "SHA-256:  $Hash"
     Write-Host "Checksum: $ShaPath"
 } finally {
+    if ($StageParent -and (Test-Path $StageParent)) {
+        Remove-Item -Recurse -Force $StageParent -ErrorAction SilentlyContinue
+    }
+    if ($HasPrevRustFlags) {
+        $env:RUSTFLAGS = $PrevRustFlags
+    } else {
+        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }
