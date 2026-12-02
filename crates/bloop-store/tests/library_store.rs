@@ -292,3 +292,70 @@ fn scans_clean_layout_with_separate_metadata_and_prunes_on_folder_switch() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn batch_deletes_multiple_clips_and_screenshots() {
+    let store = LibraryStore::open_in_memory().expect("in-memory store opens");
+
+    let make_clip = |name: &str, created_at_s: i64| NewClip {
+        path: PathBuf::from(format!("D:\\clips\\{name}.mkv")),
+        title: name.to_string(),
+        created_at_s,
+        start_ns: 0,
+        duration_ns: 5_000_000_000,
+        bytes: 1_000_000,
+        is_hdr: false,
+        peak_nits: None,
+        sdr_white_nits: None,
+        truncated: false,
+    };
+    let c1 = store.upsert_clip(&make_clip("c1", 100)).unwrap();
+    let c2 = store.upsert_clip(&make_clip("c2", 200)).unwrap();
+    let c3 = store.upsert_clip(&make_clip("c3", 300)).unwrap();
+
+    assert!(store.delete_clips(&[]).unwrap().is_empty());
+
+    let removed_clips = store
+        .delete_clips(&[c1.id, c3.id, c1.id, 999_999])
+        .expect("batch delete clips");
+    assert_eq!(removed_clips.len(), 2);
+    let removed_clip_ids: Vec<i64> = removed_clips.iter().map(|c| c.id).collect();
+    assert!(removed_clip_ids.contains(&c1.id));
+    assert!(removed_clip_ids.contains(&c3.id));
+
+    let remaining_clips = store.list_clips(ColorFilter::All).unwrap();
+    assert_eq!(remaining_clips.len(), 1);
+    assert_eq!(remaining_clips[0].id, c2.id);
+
+    let make_shot = |name: &str, created_at_s: i64| NewScreenshot {
+        path: PathBuf::from(format!("D:\\shots\\{name}.png")),
+        hdr_master_path: None,
+        title: name.to_string(),
+        created_at_s,
+        width: 1920,
+        height: 1080,
+        bytes: 100_000,
+        hdr_bytes: None,
+        is_hdr: false,
+        peak_nits: None,
+        sdr_white_nits: None,
+        is_region: false,
+    };
+    let s1 = store.upsert_screenshot(&make_shot("s1", 100)).unwrap();
+    let s2 = store.upsert_screenshot(&make_shot("s2", 200)).unwrap();
+    let s3 = store.upsert_screenshot(&make_shot("s3", 300)).unwrap();
+
+    assert!(store.delete_screenshots(&[]).unwrap().is_empty());
+
+    let removed_shots = store
+        .delete_screenshots(&[s1.id, s2.id, s2.id, 999_999])
+        .expect("batch delete screenshots");
+    assert_eq!(removed_shots.len(), 2);
+    let removed_shot_ids: Vec<i64> = removed_shots.iter().map(|s| s.id).collect();
+    assert!(removed_shot_ids.contains(&s1.id));
+    assert!(removed_shot_ids.contains(&s2.id));
+
+    let remaining_shots = store.list_screenshots(ColorFilter::All).unwrap();
+    assert_eq!(remaining_shots.len(), 1);
+    assert_eq!(remaining_shots[0].id, s3.id);
+}

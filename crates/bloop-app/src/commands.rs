@@ -504,6 +504,39 @@ pub async fn set_allow_while_buffering(
     Ok(state.queue.allow_while_buffering())
 }
 
+fn cleanup_deleted_clip_files(
+    clip: &ClipRecord,
+    sidecar_dir: Option<&Path>,
+    delete_files: bool,
+) {
+    if let Some(poster) = &clip.poster_path {
+        let _ = fs::remove_file(poster);
+    }
+    if let Some(proxy) = &clip.proxy_path {
+        let _ = fs::remove_file(proxy);
+    }
+    if delete_files {
+        let _ = fs::remove_file(&clip.path);
+        let sidecar = clip.path.with_extension("bloop.json");
+        let _ = fs::remove_file(sidecar);
+        if let Some(dir) = sidecar_dir {
+            let meta_sidecar = sidecar_path_for(&clip.path, Some(dir));
+            let _ = fs::remove_file(meta_sidecar);
+        }
+    }
+}
+
+fn cleanup_deleted_screenshot_files(shot: &ScreenshotRecord, delete_files: bool) {
+    if delete_files {
+        let _ = fs::remove_file(&shot.path);
+        if let Some(hdr) = &shot.hdr_master_path {
+            let _ = fs::remove_file(hdr);
+        }
+        let sidecar = shot.path.with_extension("bloop.json");
+        let _ = fs::remove_file(sidecar);
+    }
+}
+
 #[tauri::command]
 pub async fn delete_clip(
     state: State<'_, Arc<AppState>>,
@@ -517,27 +550,43 @@ pub async fn delete_clip(
             store.delete_clip(clip_id).map_err(|e| e.to_string())?
         };
         if let Some(clip) = removed {
-            if let Some(poster) = clip.poster_path {
-                let _ = fs::remove_file(poster);
-            }
-            if let Some(proxy) = clip.proxy_path {
-                let _ = fs::remove_file(proxy);
-            }
-            if delete_files {
-                let _ = fs::remove_file(&clip.path);
-                let sidecar = clip.path.with_extension("bloop.json");
-                let _ = fs::remove_file(sidecar);
-                if let Some(sidecar_dir) = state_clone.storage_layout().sidecar_dir {
-                    let meta_sidecar = sidecar_path_for(&clip.path, Some(&sidecar_dir));
-                    let _ = fs::remove_file(meta_sidecar);
-                }
-            }
+            let sidecar_dir = state_clone.storage_layout().sidecar_dir;
+            cleanup_deleted_clip_files(&clip, sidecar_dir.as_deref(), delete_files);
             state_clone.emit_event("library-updated", ());
         }
         Ok(())
     })
     .await
     .map_err(|e| format!("delete clip task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_clips(
+    state: State<'_, Arc<AppState>>,
+    clip_ids: Vec<i64>,
+    delete_files: bool,
+) -> Result<usize, String> {
+    if clip_ids.is_empty() {
+        return Ok(0);
+    }
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let removed = {
+            let store = state_clone.store.lock().expect("store lock");
+            store.delete_clips(&clip_ids).map_err(|e| e.to_string())?
+        };
+        let count = removed.len();
+        if count > 0 {
+            let sidecar_dir = state_clone.storage_layout().sidecar_dir;
+            for clip in &removed {
+                cleanup_deleted_clip_files(clip, sidecar_dir.as_deref(), delete_files);
+            }
+            state_clone.emit_event("library-updated", ());
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("delete clips task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -831,20 +880,43 @@ pub async fn delete_screenshot(
                 .map_err(|e| e.to_string())?
         };
         if let Some(shot) = removed {
-            if delete_files {
-                let _ = fs::remove_file(&shot.path);
-                if let Some(hdr) = shot.hdr_master_path {
-                    let _ = fs::remove_file(hdr);
-                }
-                let sidecar = shot.path.with_extension("bloop.json");
-                let _ = fs::remove_file(sidecar);
-            }
+            cleanup_deleted_screenshot_files(&shot, delete_files);
             state_clone.emit_event("library-updated", ());
         }
         Ok(())
     })
     .await
     .map_err(|e| format!("delete screenshot task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_screenshots(
+    state: State<'_, Arc<AppState>>,
+    screenshot_ids: Vec<i64>,
+    delete_files: bool,
+) -> Result<usize, String> {
+    if screenshot_ids.is_empty() {
+        return Ok(0);
+    }
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let removed = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .delete_screenshots(&screenshot_ids)
+                .map_err(|e| e.to_string())?
+        };
+        let count = removed.len();
+        if count > 0 {
+            for shot in &removed {
+                cleanup_deleted_screenshot_files(shot, delete_files);
+            }
+            state_clone.emit_event("library-updated", ());
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("delete screenshots task failed: {e}"))?
 }
 
 #[tauri::command]

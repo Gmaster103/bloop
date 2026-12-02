@@ -12,6 +12,10 @@ const state = {
   selectedClipId: null,
   selectedScreenshotId: null,
   selectedProbe: null,
+  selectionMode: false,
+  multiSelectedIds: new Set(),
+  lastSelectionAnchorId: null,
+  bulkDeleting: false,
   preset: "discord",
   outputEditedManually: false,
   jobs: [],
@@ -277,6 +281,7 @@ async function refreshLibrary() {
 
   state.clips = filteredClips ?? allClips;
   state.screenshots = filteredShots ?? allShots;
+  pruneMultiSelection();
   renderLibraryGrid();
 
   if (state.view === "clips" && state.selectedClipId !== null) {
@@ -358,10 +363,232 @@ function renderEmptyBody(mode) {
   }
 }
 
+function activeVisibleItems() {
+  return state.view === "screenshots" ? state.screenshots : state.clips;
+}
+
+function itemTotalBytes(item) {
+  if (state.view === "screenshots") {
+    return (item.bytes || 0) + (item.hdr_bytes || 0);
+  }
+  return item.bytes || 0;
+}
+
+function isMultiSelectActive() {
+  return state.selectionMode || state.multiSelectedIds.size > 0;
+}
+
+function mediaNoun(count) {
+  if (state.view === "screenshots") {
+    return count === 1 ? "screenshot" : "screenshots";
+  }
+  return count === 1 ? "clip" : "clips";
+}
+
+function pruneMultiSelection() {
+  const visibleIds = new Set(activeVisibleItems().map((item) => item.id));
+  for (const id of Array.from(state.multiSelectedIds)) {
+    if (!visibleIds.has(id)) {
+      state.multiSelectedIds.delete(id);
+    }
+  }
+  if (state.lastSelectionAnchorId !== null && !visibleIds.has(state.lastSelectionAnchorId)) {
+    state.lastSelectionAnchorId = null;
+  }
+  if (state.multiSelectedIds.size === 0) {
+    el("bulk-delete-confirm").classList.add("hidden");
+  }
+}
+
+function clearMultiSelection({ render = true } = {}) {
+  state.selectionMode = false;
+  state.multiSelectedIds.clear();
+  state.lastSelectionAnchorId = null;
+  el("bulk-delete-confirm").classList.add("hidden");
+  updateSelectionBar();
+  if (render) {
+    renderLibraryGrid();
+  }
+}
+
+function updateSelectionBar() {
+  const wrap = el("library-toolbar-wrap");
+  const items = activeVisibleItems();
+  if (items.length === 0) {
+    wrap.classList.add("hidden");
+    wrap.classList.remove("is-selecting");
+    el("bulk-delete-confirm").classList.add("hidden");
+    return;
+  }
+
+  wrap.classList.remove("hidden");
+  const selecting = isMultiSelectActive();
+  wrap.classList.toggle("is-selecting", selecting);
+
+  const summaryEl = el("library-toolbar-summary");
+  const btnSelectAll = el("btn-select-all");
+  const btnToggleMode = el("btn-toggle-select-mode");
+  const btnBulkDelete = el("btn-bulk-delete");
+  const btnCancel = el("btn-selection-cancel");
+
+  if (!selecting) {
+    const totalBytes = items.reduce((sum, item) => sum + itemTotalBytes(item), 0);
+    summaryEl.textContent = `${items.length} ${mediaNoun(items.length)} · ${formatBytes(totalBytes)}`;
+    btnToggleMode.classList.remove("hidden");
+    btnSelectAll.classList.add("hidden");
+    btnBulkDelete.classList.add("hidden");
+    btnCancel.classList.add("hidden");
+    el("bulk-delete-confirm").classList.add("hidden");
+    return;
+  }
+
+  const selectedItems = items.filter((item) => state.multiSelectedIds.has(item.id));
+  const count = selectedItems.length;
+  const selectedBytes = selectedItems.reduce((sum, item) => sum + itemTotalBytes(item), 0);
+
+  summaryEl.textContent =
+    count > 0
+      ? `${count} ${mediaNoun(count)} selected (${formatBytes(selectedBytes)})`
+      : `Select ${state.view === "screenshots" ? "screenshots" : "clips"} to delete`;
+
+  btnToggleMode.classList.add("hidden");
+  btnSelectAll.classList.remove("hidden");
+  btnBulkDelete.classList.remove("hidden");
+  btnCancel.classList.remove("hidden");
+
+  const allSelected = count === items.length && items.length > 0;
+  btnSelectAll.textContent = allSelected ? "Deselect All" : "Select All";
+  btnBulkDelete.disabled = count === 0 || state.bulkDeleting;
+  btnBulkDelete.textContent = count > 0 ? `Delete Selected (${count})` : "Delete Selected";
+
+  const confirmBox = el("bulk-delete-confirm");
+  if (!confirmBox.classList.contains("hidden")) {
+    if (count === 0) {
+      confirmBox.classList.add("hidden");
+    } else {
+      el("bulk-delete-confirm-title").textContent = `Remove ${count} ${mediaNoun(count)} from the library?`;
+      el("btn-bulk-delete-confirm").textContent = `Confirm Delete (${count})`;
+    }
+  }
+}
+
+function openBulkDeleteConfirm() {
+  const count = state.multiSelectedIds.size;
+  if (count === 0 || state.bulkDeleting) return;
+  el("chk-bulk-delete-files").checked = false;
+  el("bulk-delete-confirm-title").textContent = `Remove ${count} ${mediaNoun(count)} from the library?`;
+  el("chk-bulk-delete-files-label").textContent =
+    state.view === "screenshots"
+      ? count === 1
+        ? "Also delete PNG, HDR master, and sidecar from disk"
+        : "Also delete PNGs, HDR masters, and sidecars from disk"
+      : count === 1
+        ? "Also delete the MKV master and sidecar from disk"
+        : "Also delete the MKV masters and sidecars from disk";
+  el("btn-bulk-delete-confirm").textContent = `Confirm Delete (${count})`;
+  el("bulk-delete-confirm").classList.remove("hidden");
+}
+
+function selectRangeTo(targetId) {
+  const items = activeVisibleItems();
+  const targetIdx = items.findIndex((item) => item.id === targetId);
+  if (targetIdx === -1) return;
+
+  const anchorId =
+    state.lastSelectionAnchorId ??
+    (state.view === "screenshots" ? state.selectedScreenshotId : state.selectedClipId);
+  const anchorIdx = anchorId === null ? -1 : items.findIndex((item) => item.id === anchorId);
+  if (anchorIdx === -1) {
+    state.multiSelectedIds.add(targetId);
+    state.lastSelectionAnchorId = targetId;
+    return;
+  }
+
+  const from = Math.min(anchorIdx, targetIdx);
+  const to = Math.max(anchorIdx, targetIdx);
+  for (let i = from; i <= to; i += 1) {
+    state.multiSelectedIds.add(items[i].id);
+  }
+}
+
+function toggleMultiSelectItem(id, { shiftKey = false, seedInspected = false } = {}) {
+  if (seedInspected && state.multiSelectedIds.size === 0) {
+    const currentSingle =
+      state.view === "screenshots" ? state.selectedScreenshotId : state.selectedClipId;
+    if (
+      currentSingle !== null &&
+      currentSingle !== id &&
+      activeVisibleItems().some((item) => item.id === currentSingle)
+    ) {
+      state.multiSelectedIds.add(currentSingle);
+      if (state.lastSelectionAnchorId === null) {
+        state.lastSelectionAnchorId = currentSingle;
+      }
+    }
+  }
+
+  if (shiftKey) {
+    selectRangeTo(id);
+  } else {
+    if (state.multiSelectedIds.has(id)) {
+      state.multiSelectedIds.delete(id);
+    } else {
+      state.multiSelectedIds.add(id);
+    }
+    state.lastSelectionAnchorId = id;
+  }
+
+  if (state.multiSelectedIds.size > 0) {
+    closeInspector({ render: false });
+  }
+  updateSelectionBar();
+  renderLibraryGrid();
+}
+
+function handleCardClick(id, event) {
+  if (event.shiftKey) {
+    event.preventDefault();
+    toggleMultiSelectItem(id, { shiftKey: true, seedInspected: true });
+    return;
+  }
+  if (event.ctrlKey || event.metaKey) {
+    event.preventDefault();
+    toggleMultiSelectItem(id, { shiftKey: false, seedInspected: true });
+    return;
+  }
+  if (isMultiSelectActive()) {
+    toggleMultiSelectItem(id, { shiftKey: false, seedInspected: false });
+    return;
+  }
+  state.lastSelectionAnchorId = id;
+  if (state.view === "screenshots") {
+    selectScreenshot(id);
+  } else {
+    selectClip(id);
+  }
+}
+
+function createCardSelectButton(item) {
+  const checked = state.multiSelectedIds.has(item.id);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = `card-select-btn${checked ? " is-checked" : ""}`;
+  btn.textContent = "✓";
+  btn.setAttribute("aria-pressed", String(checked));
+  btn.setAttribute("aria-label", `Select ${item.title}`);
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMultiSelectItem(item.id, { shiftKey: e.shiftKey, seedInspected: false });
+  });
+  return btn;
+}
+
 function renderLibraryGrid() {
   const grid = el("library-grid");
   const empty = el("library-empty");
   grid.innerHTML = "";
+  updateSelectionBar();
+  grid.classList.toggle("is-selecting", isMultiSelectActive());
 
   if (state.view === "screenshots") {
     if (state.screenshots.length === 0) {
@@ -372,10 +599,22 @@ function renderLibraryGrid() {
     }
     empty.classList.add("hidden");
     for (const shot of state.screenshots) {
-      const card = document.createElement("button");
-      card.type = "button";
-      card.className = `clip-card${shot.id === state.selectedScreenshotId ? " is-selected" : ""}`;
-      card.addEventListener("click", () => selectScreenshot(shot.id));
+      const isMultiSelected = state.multiSelectedIds.has(shot.id);
+      const isInspected = shot.id === state.selectedScreenshotId;
+      const card = document.createElement("div");
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
+      card.className = `clip-card${isInspected ? " is-selected" : ""}${
+        isMultiSelected ? " is-multi-selected" : ""
+      }`;
+      card.setAttribute("aria-selected", String(isMultiSelected || isInspected));
+      card.addEventListener("click", (e) => handleCardClick(shot.id, e));
+      card.addEventListener("keydown", (e) => {
+        if (e.target === card && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          handleCardClick(shot.id, e);
+        }
+      });
 
       const thumbWrap = document.createElement("div");
       thumbWrap.className = "clip-thumb-wrap";
@@ -406,6 +645,8 @@ function renderLibraryGrid() {
       resBadge.textContent = `${shot.width}×${shot.height}`;
       thumbWrap.appendChild(resBadge);
 
+      thumbWrap.appendChild(createCardSelectButton(shot));
+
       const body = document.createElement("div");
       body.className = "clip-card-body";
       const title = document.createElement("div");
@@ -435,10 +676,22 @@ function renderLibraryGrid() {
   empty.classList.add("hidden");
 
   for (const clip of state.clips) {
-    const card = document.createElement("button");
-    card.type = "button";
-    card.className = `clip-card${clip.id === state.selectedClipId ? " is-selected" : ""}`;
-    card.addEventListener("click", () => selectClip(clip.id));
+    const isMultiSelected = state.multiSelectedIds.has(clip.id);
+    const isInspected = clip.id === state.selectedClipId;
+    const card = document.createElement("div");
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
+    card.className = `clip-card${isInspected ? " is-selected" : ""}${
+      isMultiSelected ? " is-multi-selected" : ""
+    }`;
+    card.setAttribute("aria-selected", String(isMultiSelected || isInspected));
+    card.addEventListener("click", (e) => handleCardClick(clip.id, e));
+    card.addEventListener("keydown", (e) => {
+      if (e.target === card && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        handleCardClick(clip.id, e);
+      }
+    });
 
     const thumbWrap = document.createElement("div");
     thumbWrap.className = "clip-thumb-wrap";
@@ -487,6 +740,8 @@ function renderLibraryGrid() {
     durBadge.textContent = formatDuration(clip.duration_ns);
     thumbWrap.appendChild(durBadge);
 
+    thumbWrap.appendChild(createCardSelectButton(clip));
+
     const body = document.createElement("div");
     body.className = "clip-card-body";
     const title = document.createElement("div");
@@ -507,6 +762,7 @@ function renderLibraryGrid() {
 }
 
 async function selectClip(clipId) {
+  clearMultiSelection({ render: false });
   state.selectedClipId = clipId;
   state.selectedScreenshotId = null;
   state.selectedProbe = null;
@@ -556,6 +812,7 @@ async function selectClip(clipId) {
 function selectScreenshot(shotId) {
   const shot = state.screenshots.find((s) => s.id === shotId);
   if (!shot) return;
+  clearMultiSelection({ render: false });
   state.selectedScreenshotId = shotId;
   state.selectedClipId = null;
   state.selectedProbe = null;
@@ -609,15 +866,18 @@ function updateScreenshotInspectorDetails(shot) {
   addRow("Saved", formatDate(shot.created_at_s));
 }
 
-function closeInspector() {
+function closeInspector({ render = true } = {}) {
   state.selectedClipId = null;
   state.selectedScreenshotId = null;
   state.selectedProbe = null;
   const video = el("preview-video");
   video.pause();
   video.removeAttribute("src");
+  video.load();
   el("inspector-pane").classList.add("hidden");
-  renderLibraryGrid();
+  if (render) {
+    renderLibraryGrid();
+  }
 }
 
 function updateInspectorPreview(clip) {
@@ -1122,7 +1382,8 @@ function bindEvents() {
         b.classList.toggle("is-active", active);
         b.setAttribute("aria-selected", String(active));
       });
-      closeInspector();
+      clearMultiSelection({ render: false });
+      closeInspector({ render: false });
       refreshLibrary();
     });
   });
@@ -1142,8 +1403,8 @@ function bindEvents() {
   el("btn-switch-folder").addEventListener("click", async () => {
     const info = await invoke("pick_library_folder");
     if (info) {
-      state.selectedClipId = null;
-      el("inspector-pane").classList.add("hidden");
+      clearMultiSelection({ render: false });
+      closeInspector({ render: false });
       await refreshAppInfo();
       await refreshLibrary();
     }
@@ -1569,6 +1830,137 @@ function bindEvents() {
       await refreshLibrary();
     } catch (err) {
       showToast("Delete failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-toggle-select-mode").addEventListener("click", () => {
+    state.selectionMode = true;
+    closeInspector({ render: false });
+    updateSelectionBar();
+    renderLibraryGrid();
+  });
+
+  el("btn-selection-cancel").addEventListener("click", () => {
+    clearMultiSelection();
+  });
+
+  el("btn-select-all").addEventListener("click", () => {
+    const items = activeVisibleItems();
+    if (items.length === 0) return;
+    const allSelected = items.every((item) => state.multiSelectedIds.has(item.id));
+    if (allSelected) {
+      state.multiSelectedIds.clear();
+      state.lastSelectionAnchorId = null;
+      state.selectionMode = true;
+      el("bulk-delete-confirm").classList.add("hidden");
+    } else {
+      for (const item of items) {
+        state.multiSelectedIds.add(item.id);
+      }
+      state.selectionMode = true;
+      state.lastSelectionAnchorId = items[items.length - 1].id;
+      closeInspector({ render: false });
+    }
+    updateSelectionBar();
+    renderLibraryGrid();
+  });
+
+  el("btn-bulk-delete").addEventListener("click", () => {
+    const confirmBox = el("bulk-delete-confirm");
+    if (confirmBox.classList.contains("hidden")) {
+      openBulkDeleteConfirm();
+    } else {
+      confirmBox.classList.add("hidden");
+    }
+  });
+
+  el("btn-bulk-delete-cancel").addEventListener("click", () => {
+    el("bulk-delete-confirm").classList.add("hidden");
+  });
+
+  el("btn-bulk-delete-confirm").addEventListener("click", async () => {
+    if (state.bulkDeleting || state.multiSelectedIds.size === 0) return;
+    const ids = Array.from(state.multiSelectedIds);
+    const deleteFiles = el("chk-bulk-delete-files").checked;
+    const isShots = state.view === "screenshots";
+
+    state.bulkDeleting = true;
+    el("btn-bulk-delete-confirm").disabled = true;
+    el("btn-bulk-delete-confirm").textContent = "Deleting…";
+    el("btn-bulk-delete").disabled = true;
+
+    try {
+      const deleted = isShots
+        ? await invoke("delete_screenshots", { screenshotIds: ids, deleteFiles })
+        : await invoke("delete_clips", { clipIds: ids, deleteFiles });
+      const noun = isShots
+        ? deleted === 1
+          ? "screenshot"
+          : "screenshots"
+        : deleted === 1
+          ? "clip"
+          : "clips";
+      clearMultiSelection({ render: false });
+      await refreshLibrary();
+      showToast(
+        `Deleted ${deleted} ${noun}`,
+        deleteFiles
+          ? "Removed from library index and deleted files from disk."
+          : "Removed from library index (files kept on disk)."
+      );
+    } catch (err) {
+      showToast("Bulk delete failed", String(err), { error: true });
+    } finally {
+      state.bulkDeleting = false;
+      el("btn-bulk-delete-confirm").disabled = false;
+      updateSelectionBar();
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (state.recordingInputId) return;
+    const modalOpen =
+      !el("settings-modal").classList.contains("hidden") ||
+      !el("peek-modal").classList.contains("hidden") ||
+      !el("compare-modal").classList.contains("hidden");
+    if (modalOpen) return;
+
+    if (e.key === "Escape") {
+      const confirmBox = el("bulk-delete-confirm");
+      if (!confirmBox.classList.contains("hidden")) {
+        confirmBox.classList.add("hidden");
+        return;
+      }
+      if (isMultiSelectActive()) {
+        clearMultiSelection();
+        return;
+      }
+    }
+
+    const activeEl = document.activeElement;
+    const tag = activeEl?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) {
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
+      const items = activeVisibleItems();
+      if (items.length === 0) return;
+      e.preventDefault();
+      for (const item of items) {
+        state.multiSelectedIds.add(item.id);
+      }
+      state.selectionMode = true;
+      state.lastSelectionAnchorId = items[items.length - 1].id;
+      closeInspector({ render: false });
+      updateSelectionBar();
+      renderLibraryGrid();
+      return;
+    }
+
+    if (e.key === "Delete" && state.multiSelectedIds.size > 0) {
+      e.preventDefault();
+      openBulkDeleteConfirm();
     }
   });
 

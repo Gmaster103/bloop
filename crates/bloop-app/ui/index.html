@@ -124,6 +124,74 @@
 
       <main class="workspace">
         <section class="library-pane" aria-label="Clip library">
+          <div id="library-toolbar-wrap" class="library-toolbar-wrap hidden">
+            <div id="library-toolbar" class="library-toolbar">
+              <div class="library-toolbar-left">
+                <span id="library-toolbar-summary" class="library-toolbar-summary"></span>
+                <button
+                  id="btn-select-all"
+                  type="button"
+                  class="btn btn-secondary btn-xs hidden"
+                  data-tooltip="Select or deselect every visible item in the current view (Ctrl+A)."
+                >
+                  Select All
+                </button>
+              </div>
+              <div class="library-toolbar-right">
+                <button
+                  id="btn-toggle-select-mode"
+                  type="button"
+                  class="btn btn-secondary btn-xs"
+                  data-tooltip="Select multiple items to delete them at once (or use Ctrl+click / Shift+click)."
+                >
+                  Select
+                </button>
+                <button
+                  id="btn-bulk-delete"
+                  type="button"
+                  class="btn btn-danger btn-xs hidden"
+                  disabled
+                  data-tooltip="Remove all selected items from the library and optionally delete their files from disk (Delete)."
+                >
+                  Delete Selected
+                </button>
+                <button
+                  id="btn-selection-cancel"
+                  type="button"
+                  class="btn btn-ghost btn-xs hidden"
+                  data-tooltip="Clear selection and exit selection mode (Esc)."
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+
+            <div
+              id="bulk-delete-confirm"
+              class="bulk-delete-confirm hidden"
+              role="alertdialog"
+              aria-label="Confirm bulk delete"
+            >
+              <div class="bulk-delete-confirm-body">
+                <p id="bulk-delete-confirm-title">Remove selected items from the library?</p>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="chk-bulk-delete-files" />
+                  <span id="chk-bulk-delete-files-label">
+                    Also delete the MKV masters and sidecars from disk
+                  </span>
+                </label>
+              </div>
+              <div class="delete-confirm-actions">
+                <button id="btn-bulk-delete-cancel" type="button" class="btn btn-secondary btn-xs">
+                  Cancel
+                </button>
+                <button id="btn-bulk-delete-confirm" type="button" class="btn btn-danger btn-xs">
+                  Confirm Delete
+                </button>
+              </div>
+            </div>
+          </div>
+
           <div id="library-grid" class="library-grid"></div>
           <div id="library-empty" class="empty-state hidden">
             <div class="empty-icon" aria-hidden="true"></div>

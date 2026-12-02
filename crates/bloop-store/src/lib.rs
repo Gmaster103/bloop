@@ -551,6 +551,37 @@ impl LibraryStore {
         Ok(existing)
     }
 
+    /// Delete multiple clip rows from the index in a single transaction and
+    /// return the removed records.
+    pub fn delete_clips(&self, ids: &[i64]) -> Result<Vec<ClipRecord>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut removed = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let existing = tx
+                .query_row(
+                    "SELECT id, path, title, created_at_s, start_ns, duration_ns, bytes, \
+                     is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status \
+                     FROM clips WHERE id = ?1",
+                    params![id],
+                    row_to_record,
+                )
+                .optional()?;
+            if let Some(clip) = existing {
+                tx.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+                removed.push(clip);
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// Insert or refresh a screenshot row keyed by its unique SDR PNG path.
     pub fn upsert_screenshot(&self, shot: &NewScreenshot) -> Result<ScreenshotRecord, StoreError> {
         let path_str = path_to_string(&shot.path);
@@ -725,6 +756,37 @@ impl LibraryStore {
                 .execute("DELETE FROM screenshots WHERE id = ?1", params![id])?;
         }
         Ok(existing)
+    }
+
+    /// Delete multiple screenshot rows from the index in a single transaction
+    /// and return the removed records.
+    pub fn delete_screenshots(&self, ids: &[i64]) -> Result<Vec<ScreenshotRecord>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut removed = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let existing = tx
+                .query_row(
+                    "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
+                     bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region \
+                     FROM screenshots WHERE id = ?1",
+                    params![id],
+                    row_to_screenshot_record,
+                )
+                .optional()?;
+            if let Some(shot) = existing {
+                tx.execute("DELETE FROM screenshots WHERE id = ?1", params![id])?;
+                removed.push(shot);
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Remove ready proxy files older than `max_age_s` relative to `now_s`,
