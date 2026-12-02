@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "bloop-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bloop-core",
  "bloop-export",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "bloop-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bloop-core",
  "bloop-export",
@@ -418,14 +418,14 @@ dependencies = [
 
 [[package]]
 name = "bloop-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ffmpeg-next",
 ]
 
 [[package]]
 name = "bloop-export"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bloop-core",
  "png",
@@ -435,14 +435,14 @@ dependencies = [
 
 [[package]]
 name = "bloop-hotkeys"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "windows 0.58.0",
 ]
 
 [[package]]
 name = "bloop-platform"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bloop-core",
  "ffmpeg-next",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "bloop-store"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bloop-core",
  "rusqlite",
