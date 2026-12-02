@@ -129,6 +129,17 @@ pub trait FrameSource {
     fn preview_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
+
+    /// Display refresh rate in Hz used as the encoder's framerate fallback when
+    /// `cap_fps` is `None`.
+    fn display_refresh_hz(&self) -> u32 {
+        60
+    }
+
+    /// Wait up to `timeout` for the next frame to arrive from the capture source.
+    fn wait_for_frame(&self, timeout: Duration) {
+        std::thread::sleep(timeout.min(Duration::from_millis(2)));
+    }
 }
 
 /// Why a frame source failed.
@@ -524,6 +535,11 @@ impl Pipeline {
     /// Optional live preview SDR BGRA thumbnail `(width, height, bgra)`.
     pub fn preview_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
         self.source.preview_frame()
+    }
+
+    /// Wait up to `timeout` for the next frame from the capture source.
+    pub fn wait_for_frame(&self, timeout: Duration) {
+        self.source.wait_for_frame(timeout);
     }
 
     /// Current live status of every configured audio stem.
@@ -1247,6 +1263,7 @@ impl Pipeline {
             bitrate_bps: self.cfg.bitrate_bps,
             keyframe_interval_s: self.cfg.keyframe_interval_s,
             cap_fps: self.cfg.cap_fps,
+            source_fps: self.source.display_refresh_hz(),
         };
         let encoder = (self.encoder_factory)(&config).map_err(PipelineError::Encoder)?;
 

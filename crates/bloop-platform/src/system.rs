@@ -14,6 +14,14 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
+    SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+    THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
 use crate::PlatformError;
 
@@ -224,6 +232,44 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
             .then_with(|| a.pid.cmp(&b.pid))
     });
     out
+}
+
+/// Opt the capture thread and process out of Windows 11 EcoQoS / background
+/// timer-resolution throttling so minimized or occluded recording stays smooth.
+pub fn elevate_capture_thread() {
+    // Windows 11 22H2+ `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`.
+    const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+    // SAFETY: `GetCurrentThread` and `GetCurrentProcess` return valid pseudo-handles
+    // and both structs carry their exact `size_of` and documented version.
+    unsafe {
+        let thread = GetCurrentThread();
+        let _ = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+
+        let thread_throttle = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            (&raw const thread_throttle).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+
+        let process_throttle = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const process_throttle).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
 }
 
 #[cfg(test)]

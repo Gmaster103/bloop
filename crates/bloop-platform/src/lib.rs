@@ -37,8 +37,8 @@ pub use screenshot::{
 pub use source::CaptureSource;
 pub use surface::D3d11SurfacePool;
 pub use system::{
-    format_run_command, free_disk_bytes, get_launch_at_login, list_running_processes, power_source,
-    set_launch_at_login, PowerSource, RunningProcessInfo,
+    elevate_capture_thread, format_run_command, free_disk_bytes, get_launch_at_login,
+    list_running_processes, power_source, set_launch_at_login, PowerSource, RunningProcessInfo,
 };
 
 /// Why the platform layer could not do what was asked.

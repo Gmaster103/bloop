@@ -36,18 +36,71 @@ pub enum Verdict {
     SuspendDetected,
 }
 
+/// Phase-accumulating frame rate pacer.
+///
+/// Instead of comparing `pts - last_pts < period` (which drops 60 Hz frames on
+/// sub-millisecond DWM jitter and locks 144 Hz @ 60 cap to 48 fps), this tracks
+/// the next due presentation timestamp on a fixed grid with a small jitter
+/// tolerance (`period / 8`).
+#[derive(Debug, Clone)]
+pub struct FramePacer {
+    period_ns: Option<i64>,
+    tolerance_ns: i64,
+    next_due_ns: Option<i64>,
+}
+
+impl FramePacer {
+    /// Build a pacer for `cap_fps` (`None` or `Some(0)` means uncapped).
+    pub fn new(cap_fps: Option<u32>) -> Self {
+        let period_ns = cap_fps
+            .filter(|fps| *fps > 0)
+            .map(|fps| 1_000_000_000 / i64::from(fps));
+        let tolerance_ns = period_ns.map_or(0, |p| p / 8);
+        Self {
+            period_ns,
+            tolerance_ns,
+            next_due_ns: None,
+        }
+    }
+
+    /// Return `true` if a frame at `pts_ns` should be delivered.
+    pub fn allow(&mut self, pts_ns: i64) -> bool {
+        let Some(period_ns) = self.period_ns else {
+            return true;
+        };
+        let Some(next_due) = self.next_due_ns else {
+            self.next_due_ns = Some(pts_ns + period_ns);
+            return true;
+        };
+        if pts_ns + self.tolerance_ns < next_due {
+            return false;
+        }
+        // If we are resuming after a pause/static desktop (>= 1 full period late),
+        // re-anchor from `pts_ns` so we never burst-deliver stale catch-up frames.
+        if pts_ns >= next_due + period_ns {
+            self.next_due_ns = Some(pts_ns + period_ns);
+        } else {
+            self.next_due_ns = Some(next_due + period_ns);
+        }
+        true
+    }
+
+    /// Forget the phase anchor so the next frame starts fresh.
+    pub fn reset(&mut self) {
+        self.next_due_ns = None;
+    }
+}
+
 /// A variable-rate frame clock with an optional rate cap and suspend detection.
 ///
 /// Timestamps are capture timestamps in nanoseconds. The first frame of a
 /// session always delivers, because there is no earlier frame to compare with.
 #[derive(Debug, Clone)]
 pub struct FrameClock {
-    /// Minimum spacing between delivered frames, or `None` when no rate applies.
-    min_spacing_ns: Option<i64>,
+    /// Phase-accumulating rate cap.
+    pacer: FramePacer,
     /// Timestamp of the most recent frame observed, whatever its verdict.
     last_pts: Option<i64>,
-    /// Timestamp of the most recent delivered frame.
-    last_delivered_pts: Option<i64>,
     counters: Counters,
 }
 
@@ -57,11 +110,8 @@ impl FrameClock {
     /// treated as uncapped.
     pub fn new(cap_fps: Option<u32>) -> Self {
         Self {
-            min_spacing_ns: cap_fps
-                .filter(|fps| *fps > 0)
-                .map(|fps| 1_000_000_000 / i64::from(fps)),
+            pacer: FramePacer::new(cap_fps),
             last_pts: None,
-            last_delivered_pts: None,
             counters: Counters::default(),
         }
     }
@@ -83,17 +133,12 @@ impl FrameClock {
         }
         self.last_pts = Some(pts_ns);
 
-        if let (Some(min_spacing), Some(last_delivered)) =
-            (self.min_spacing_ns, self.last_delivered_pts)
-        {
-            if pts_ns - last_delivered < min_spacing {
-                self.counters.dropped_cap += 1;
-                return Verdict::DropForCap;
-            }
+        if !self.pacer.allow(pts_ns) {
+            self.counters.dropped_cap += 1;
+            return Verdict::DropForCap;
         }
 
         self.counters.delivered += 1;
-        self.last_delivered_pts = Some(pts_ns);
         Verdict::Deliver
     }
 
@@ -106,7 +151,7 @@ impl FrameClock {
     /// new one. Counters are kept: they describe the whole recording.
     pub fn reset_session(&mut self) {
         self.last_pts = None;
-        self.last_delivered_pts = None;
+        self.pacer.reset();
     }
 
     /// Fold frames dropped by a source's pre-conversion rate gate into the
@@ -217,5 +262,64 @@ mod tests {
             counters.captured,
             counters.delivered + counters.dropped_cap + counters.dropped_stall
         );
+    }
+
+    #[test]
+    fn pacer_60hz_with_jitter_delivers_all_frames() {
+        let mut pacer = FramePacer::new(Some(60));
+        let period = 1_000_000_000_i64 / 60;
+        let jitters = [0_i64, -500_000, 400_000, -300_000, 500_000, -450_000];
+        let mut delivered = 0;
+        for i in 0..120_i64 {
+            let pts = i * period + jitters[(i as usize) % jitters.len()];
+            if pacer.allow(pts) {
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 120);
+    }
+
+    #[test]
+    fn pacer_120hz_capped_at_60_delivers_evenly() {
+        let mut pacer = FramePacer::new(Some(60));
+        let step_120 = 1_000_000_000_i64 / 120;
+        let jitters = [0_i64, 250_000, -250_000, 150_000];
+        let mut indices = Vec::new();
+        for i in 0..12_i64 {
+            let pts = i * step_120 + jitters[(i as usize) % jitters.len()];
+            if pacer.allow(pts) {
+                indices.push(i);
+            }
+        }
+        assert_eq!(indices, vec![0, 2, 4, 6, 8, 10]);
+    }
+
+    #[test]
+    fn pacer_144hz_capped_at_60_delivers_60fps() {
+        let mut pacer = FramePacer::new(Some(60));
+        let step_144 = 1_000_000_000_i64 / 144;
+        let mut delivered = 0;
+        for i in 0..144_i64 {
+            if pacer.allow(i * step_144) {
+                delivered += 1;
+            }
+        }
+        assert!(
+            (59..=61).contains(&delivered),
+            "expected ~60 fps from 144 Hz stream, got {delivered}"
+        );
+    }
+
+    #[test]
+    fn pacer_after_pause_does_not_burst() {
+        let mut pacer = FramePacer::new(Some(60));
+        let step = 1_000_000_000_i64 / 60;
+        assert!(pacer.allow(0));
+        assert!(pacer.allow(step));
+        // 500 ms static desktop pause, then two rapid frames 4 ms apart.
+        let resume = 500_000_000_i64;
+        assert!(pacer.allow(resume));
+        assert!(!pacer.allow(resume + 4_000_000));
+        assert!(pacer.allow(resume + step));
     }
 }

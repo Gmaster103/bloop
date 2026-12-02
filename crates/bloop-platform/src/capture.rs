@@ -9,12 +9,11 @@
 //! thread and message pump.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, OnceLock};
-use std::thread;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{factory, IInspectable, Interface};
-use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Foundation::{EventRegistrationToken, TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
     GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -27,9 +26,6 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use crate::device::DeviceHandle;
 use crate::display::{output_desc, DisplayInfo};
 use crate::PlatformError;
-
-/// How long `next_frame` waits before asking the pool again.
-const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// A SystemRelativeTime tick is one hundred nanoseconds.
 const NS_PER_TICK: i64 = 100;
@@ -74,8 +70,8 @@ fn apply_border_preference(session: &GraphicsCaptureSession) {
 
 /// A frame handed over by the capture session.
 ///
-/// The texture stays alive for as long as this value does, so the encoder must
-/// be done with it before the frame is dropped.
+/// The texture and underlying WGC frame stay alive for as long as this value
+/// does, so DWM cannot recycle the slot before GPU shaders finish reading it.
 pub struct CapturedFrame {
     /// Presentation time in nanoseconds, from the frame's system-relative time.
     pub pts_ns: i64,
@@ -84,6 +80,13 @@ pub struct CapturedFrame {
     /// Capture height in pixels, which is the whole display, not the content.
     pub height: u32,
     texture: ID3D11Texture2D,
+    _frame: Direct3D11CaptureFrame,
+}
+
+impl Drop for CapturedFrame {
+    fn drop(&mut self) {
+        let _ = self._frame.Close();
+    }
 }
 
 impl CapturedFrame {
@@ -114,6 +117,8 @@ pub struct CaptureSession {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     display: DisplayInfo,
+    arrived: Arc<(Mutex<bool>, Condvar)>,
+    frame_arrived_token: Option<EventRegistrationToken>,
 }
 
 impl CaptureSession {
@@ -151,7 +156,23 @@ impl CaptureSession {
 
         let session = pool.CreateCaptureSession(&item).map_err(capture_error)?;
         apply_border_preference(&session);
-        session.StartCapture().map_err(capture_error)?;
+
+        let arrived = Arc::new((Mutex::new(false), Condvar::new()));
+        let arrived_cb = Arc::clone(&arrived);
+        let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+            move |_, _| {
+                if let Ok(mut ready) = arrived_cb.0.lock() {
+                    *ready = true;
+                    arrived_cb.1.notify_one();
+                }
+                Ok(())
+            },
+        );
+        let token = pool.FrameArrived(&handler).map_err(capture_error)?;
+        if let Err(err) = session.StartCapture().map_err(capture_error) {
+            let _ = pool.RemoveFrameArrived(token);
+            return Err(err);
+        }
 
         Ok(Self {
             _item: item,
@@ -159,15 +180,29 @@ impl CaptureSession {
             pool,
             session,
             display,
+            arrived,
+            frame_arrived_token: Some(token),
         })
     }
 
     /// Take the newest frame if one is ready right now, without waiting.
     pub fn try_next_frame(&self) -> Result<Option<CapturedFrame>, PlatformError> {
+        *self.arrived.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
         match self.pool.TryGetNextFrame() {
             Ok(frame) => self.describe(frame).map(Some),
             Err(_) => Ok(None),
         }
+    }
+
+    /// Block until WGC signals `FrameArrived` or `timeout` elapses.
+    pub fn wait_for_frame(&self, timeout: Duration) {
+        let guard = self.arrived.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, _) = self
+            .arrived
+            .1
+            .wait_timeout_while(guard, timeout, |ready| !*ready)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = false;
     }
 
     /// The next presented frame, waiting until the compositor produces one.
@@ -176,7 +211,7 @@ impl CaptureSession {
             if let Some(frame) = self.try_next_frame()? {
                 return Ok(frame);
             }
-            thread::sleep(POLL_INTERVAL);
+            self.wait_for_frame(Duration::from_millis(16));
         }
     }
 
@@ -264,6 +299,8 @@ impl CaptureSession {
             pool,
             session,
             display,
+            arrived: Arc::new((Mutex::new(false), Condvar::new())),
+            frame_arrived_token: None,
         })
     }
 
@@ -289,12 +326,16 @@ impl CaptureSession {
             width,
             height,
             texture,
+            _frame: frame,
         })
     }
 }
 
 impl Drop for CaptureSession {
     fn drop(&mut self) {
+        if let Some(token) = self.frame_arrived_token.take() {
+            let _ = self.pool.RemoveFrameArrived(token);
+        }
         // Stop delivering frames before the pool goes away; failures here only
         // mean the session was already closing.
         let _ = self.session.Close();

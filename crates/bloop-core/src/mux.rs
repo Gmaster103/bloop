@@ -185,7 +185,8 @@ impl SegmentWriter {
         let Some(&(input_tb, output_tb)) = self.stream_time_bases.get(packet.stream()) else {
             return Err(MuxError::Ffmpeg(ffmpeg::Error::InvalidData));
         };
-        if packet.stream() == self.video_stream_index && packet.is_key() {
+        let is_video_key = packet.stream() == self.video_stream_index && packet.is_key();
+        if is_video_key {
             if let Some(pts) = packet.pts() {
                 self.keyframes_ns.push(pts.rescale(input_tb, NS_TIME_BASE));
             }
@@ -203,9 +204,14 @@ impl SegmentWriter {
         packet.rescale_ts(input_tb, output_tb);
         let result = packet.write_interleaved(output);
         // libavformat records an I/O failure on the AVIO context, and some muxers
-        // still report the packet write as a success. Flushing here makes the
-        // failure visible while the packet is still in hand.
-        let io_failure = take_io_error(output);
+        // still report the packet write as a success. Flush on video keyframes
+        // (~1/sec, aligned with Matroska clusters) and only check `(*pb).error` on
+        // delta/audio packets so we don't force 150+ synchronous syscalls/sec.
+        let io_failure = if is_video_key {
+            flush_and_take_io_error(output)
+        } else {
+            check_io_error(output)
+        };
 
         match result {
             Ok(()) if io_failure.is_none() => Ok(()),
@@ -237,7 +243,7 @@ impl SegmentWriter {
             .take()
             .expect("the output stays open until finalize");
         let result = output.write_trailer();
-        let io_failure = take_io_error(&mut output);
+        let io_failure = flush_and_take_io_error(&mut output);
         drop(output);
 
         if let Some(error) = io_failure {
@@ -372,8 +378,26 @@ fn stream_time_base(output: &Output, index: usize) -> Rational {
     }
 }
 
+/// Check `(*pb).error` on the muxer's AVIO context without flushing.
+fn check_io_error(output: &mut Output) -> Option<io::Error> {
+    // SAFETY: the output owns a live AVIO context for as long as it is open.
+    unsafe {
+        let raw = output.as_mut_ptr();
+        let pb = (*raw).pb;
+        if pb.is_null() {
+            return None;
+        }
+        let code = (*pb).error;
+        if code >= 0 {
+            return None;
+        }
+        (*pb).error = 0;
+        Some(io::Error::from_raw_os_error(-code))
+    }
+}
+
 /// Flush the muxer's buffer and take the I/O error libavformat recorded, if any.
-fn take_io_error(output: &mut Output) -> Option<io::Error> {
+fn flush_and_take_io_error(output: &mut Output) -> Option<io::Error> {
     // SAFETY: the output owns a live AVIO context for as long as it is open.
     unsafe {
         let raw = output.as_mut_ptr();

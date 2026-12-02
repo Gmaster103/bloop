@@ -101,6 +101,19 @@ pub(crate) fn find(id: u32) -> Option<(DXGI_OUTPUT_DESC1, DisplayInfo)> {
     Some((desc, info))
 }
 
+/// Lightweight colour-space and desktop-size query for hot-path display
+/// polling, skipping `EnumDisplaySettingsW` and `QueryDisplayConfig`.
+pub(crate) fn color_and_size(id: u32) -> Option<(ColorInfo, (u32, u32))> {
+    let desc = output_desc(id)?;
+    let color = color_of(desc.ColorSpace, desc.MaxLuminance)?;
+    let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
+    let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((color, (width, height)))
+}
+
 /// The DXGI adapter driving display `id`, verified to own that output.
 pub(crate) fn adapter_for(id: u32) -> Result<IDXGIAdapter, PlatformError> {
     let adapter_index = id >> ADAPTER_SHIFT;

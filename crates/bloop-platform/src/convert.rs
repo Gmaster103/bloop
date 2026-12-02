@@ -18,16 +18,17 @@ use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11ComputeShader, ID3D11ShaderResourceView, ID3D11Texture2D,
     ID3D11UnorderedAccessView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_UAV, D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_TEXTURE2D,
-    D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
-    D3D11_USAGE_STAGING,
+    D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT,
+    D3D11_MAP_READ, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_UAV, D3D11_TEXTURE2D_DESC,
+    D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
     DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
     DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
 use bloop_core::encode::GpuFormat;
 
@@ -186,10 +187,14 @@ pub struct Converter {
     output_pool: Vec<OutputSlot>,
     health: ID3D11Texture2D,
     health_view: ID3D11UnorderedAccessView,
-    health_staging: ID3D11Texture2D,
+    health_staging: [ID3D11Texture2D; 2],
+    health_write_idx: usize,
+    health_pending: [bool; 2],
     preview: Option<ID3D11Texture2D>,
     preview_view: Option<ID3D11UnorderedAccessView>,
-    preview_staging: Option<ID3D11Texture2D>,
+    preview_staging: Option<[ID3D11Texture2D; 2]>,
+    preview_write_idx: usize,
+    preview_pending: [bool; 2],
 }
 
 impl Converter {
@@ -273,7 +278,10 @@ impl Converter {
             D3D11_BIND_UNORDERED_ACCESS.0 as u32,
         )?;
         let health_view = plane_view(device, &health, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-        let health_staging = create_staging_bgra(device, HEALTH_WIDTH, HEALTH_HEIGHT)?;
+        let health_staging = [
+            create_staging_bgra(device, HEALTH_WIDTH, HEALTH_HEIGHT)?,
+            create_staging_bgra(device, HEALTH_WIDTH, HEALTH_HEIGHT)?,
+        ];
 
         Ok(Self {
             device: device.clone(),
@@ -289,9 +297,13 @@ impl Converter {
             health,
             health_view,
             health_staging,
+            health_write_idx: 0,
+            health_pending: [false, false],
             preview: None,
             preview_view: None,
             preview_staging: None,
+            preview_write_idx: 0,
+            preview_pending: [false, false],
         })
     }
 
@@ -357,6 +369,56 @@ impl Converter {
     /// bytes are PQ codes, which is dark but never zero - enough for the check,
     /// and cheaper than decoding.
     pub fn sample_health(&mut self, source: &ID3D11Texture2D) -> Result<Vec<u8>, PlatformError> {
+        self.dispatch_health(source)?;
+        read_bgra(
+            &self.device,
+            &self.health,
+            &self.health_staging[0],
+            HEALTH_WIDTH,
+            HEALTH_HEIGHT,
+        )
+    }
+
+    /// Non-blocking double-buffered health readback.
+    ///
+    /// Reads the previously copied staging texture with `D3D11_MAP_FLAG_DO_NOT_WAIT`
+    /// before queuing the next `Health` compute + `CopyResource` onto the alternate
+    /// staging texture, so the capture thread never stalls waiting on the GPU.
+    pub fn sample_health_nonblocking(
+        &mut self,
+        source: &ID3D11Texture2D,
+    ) -> Result<Option<Vec<u8>>, PlatformError> {
+        let read_idx = 1 - self.health_write_idx;
+        let result = if self.health_pending[read_idx] {
+            match try_read_bgra_nowait(
+                &self.device,
+                &self.health_staging[read_idx],
+                HEALTH_WIDTH,
+                HEALTH_HEIGHT,
+            )? {
+                Some(bytes) => {
+                    self.health_pending[read_idx] = false;
+                    Some(bytes)
+                }
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
+
+        self.dispatch_health(source)?;
+        let write_idx = self.health_write_idx;
+        let context = self.device.context();
+        // SAFETY: both textures have the same dimensions and format.
+        unsafe {
+            context.CopyResource(&self.health_staging[write_idx], &self.health);
+        }
+        self.health_pending[write_idx] = true;
+        self.health_write_idx = read_idx;
+        Ok(result)
+    }
+
+    fn dispatch_health(&mut self, source: &ID3D11Texture2D) -> Result<(), PlatformError> {
         let view = source_view(&self.device, source)?;
         let context = self.device.context();
         let target: [Option<ID3D11UnorderedAccessView>; 1] = [Some(self.health_view.clone())];
@@ -378,21 +440,18 @@ impl Converter {
             context.CSSetConstantBuffers(0, Some(&[None]));
             context.CSSetShader(None, None);
         }
-
-        read_bgra(
-            &self.device,
-            &self.health,
-            &self.health_staging,
-            HEALTH_WIDTH,
-            HEALTH_HEIGHT,
-        )
+        Ok(())
     }
 
-    /// Downscale and tonemap one frame to 480x270 BGRA for optional live preview.
+    /// Downscale and tonemap one frame to 480x270 BGRA for optional live preview
+    /// without stalling the GPU pipeline.
     ///
     /// Preview surfaces are allocated lazily on first call so preview-off runs
     /// pay zero extra VRAM.
-    pub fn sample_preview(&mut self, source: &ID3D11Texture2D) -> Result<Vec<u8>, PlatformError> {
+    pub fn sample_preview(
+        &mut self,
+        source: &ID3D11Texture2D,
+    ) -> Result<Option<Vec<u8>>, PlatformError> {
         self.check(source)?;
         if self.preview.is_none() {
             let tex = create_texture(
@@ -403,11 +462,36 @@ impl Converter {
                 D3D11_BIND_UNORDERED_ACCESS.0 as u32,
             )?;
             let uav = plane_view(&self.device, &tex, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-            let staging = create_staging_bgra(&self.device, PREVIEW_WIDTH, PREVIEW_HEIGHT)?;
+            let staging = [
+                create_staging_bgra(&self.device, PREVIEW_WIDTH, PREVIEW_HEIGHT)?,
+                create_staging_bgra(&self.device, PREVIEW_WIDTH, PREVIEW_HEIGHT)?,
+            ];
             self.preview = Some(tex);
             self.preview_view = Some(uav);
             self.preview_staging = Some(staging);
         }
+
+        let read_idx = 1 - self.preview_write_idx;
+        let result = if self.preview_pending[read_idx] {
+            let staging = self
+                .preview_staging
+                .as_ref()
+                .expect("preview staging initialized");
+            match try_read_bgra_nowait(
+                &self.device,
+                &staging[read_idx],
+                PREVIEW_WIDTH,
+                PREVIEW_HEIGHT,
+            )? {
+                Some(bytes) => {
+                    self.preview_pending[read_idx] = false;
+                    Some(bytes)
+                }
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
 
         let preview = self.preview.as_ref().expect("preview initialized");
         let preview_view = self.preview_view.as_ref().expect("preview UAV initialized");
@@ -419,6 +503,7 @@ impl Converter {
         let view = source_view(&self.device, source)?;
         let context = self.device.context();
         let target: [Option<ID3D11UnorderedAccessView>; 1] = [Some(preview_view.clone())];
+        let write_idx = self.preview_write_idx;
 
         // SAFETY: all bound resources outlive the dispatch and slots are unbound cleanly.
         unsafe {
@@ -435,15 +520,12 @@ impl Converter {
             context.CSSetShaderResources(0, Some(&[None]));
             context.CSSetConstantBuffers(0, Some(&[None]));
             context.CSSetShader(None, None);
+            context.CopyResource(&preview_staging[write_idx], preview);
         }
 
-        read_bgra(
-            &self.device,
-            preview,
-            preview_staging,
-            PREVIEW_WIDTH,
-            PREVIEW_HEIGHT,
-        )
+        self.preview_pending[write_idx] = true;
+        self.preview_write_idx = read_idx;
+        Ok(result)
     }
 
     /// A source of the wrong layout would be recorded with the wrong colour and
@@ -763,4 +845,49 @@ fn read_bgra(
         context.Unmap(staging, 0);
     }
     Ok(pixels)
+}
+
+/// Non-blocking map of an already-copied BGRA staging texture; returns `Ok(None)`
+/// when the GPU has not finished writing it yet (`DXGI_ERROR_WAS_STILL_DRAWING`).
+fn try_read_bgra_nowait(
+    device: &DeviceHandle,
+    staging: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+) -> Result<Option<Vec<u8>>, PlatformError> {
+    let context = device.context();
+    let mut mapped = Default::default();
+    // SAFETY: `staging` allows CPU reads; `D3D11_MAP_FLAG_DO_NOT_WAIT` avoids
+    // stalling the GPU pipeline when the previous `CopyResource` is still in flight.
+    let map_res = unsafe {
+        context.Map(
+            staging,
+            0,
+            D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+            Some(&mut mapped),
+        )
+    };
+    if let Err(err) = map_res {
+        if err.code() == DXGI_ERROR_WAS_STILL_DRAWING {
+            return Ok(None);
+        }
+        return Err(PlatformError::Win(err));
+    }
+
+    let row_bytes = (width * 4) as usize;
+    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+    // SAFETY: the mapping covers `RowPitch * Height` bytes and every row read
+    // starts inside it.
+    unsafe {
+        for row in 0..height {
+            let start = mapped
+                .pData
+                .cast::<u8>()
+                .add((row * mapped.RowPitch) as usize);
+            pixels.extend_from_slice(std::slice::from_raw_parts(start, row_bytes));
+        }
+        context.Unmap(staging, 0);
+    }
+    Ok(Some(pixels))
 }

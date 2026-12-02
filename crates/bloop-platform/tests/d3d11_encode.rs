@@ -50,6 +50,7 @@ fn sixty_frames_of_p010_produce_a_decodable_hdr_bitstream() {
         bitrate_bps: 8_000_000,
         keyframe_interval_s: 1,
         cap_fps: Some(FPS as u32),
+        source_fps: FPS as u32,
     };
     let mut encoder =
         D3d11Encoder::new(device.lease(), Box::new(pool(&device, &color)), kind, &cfg)
@@ -140,6 +141,7 @@ fn a_requested_keyframe_becomes_an_idr() {
         // Long enough that no periodic keyframe can be mistaken for the forced one.
         keyframe_interval_s: 10,
         cap_fps: Some(FPS as u32),
+        source_fps: FPS as u32,
     };
     let mut encoder =
         D3d11Encoder::new(device.lease(), Box::new(pool(&device, &color)), kind, &cfg)
@@ -202,6 +204,7 @@ fn an_hdr_config_is_refused_by_an_eight_bit_encoder() {
         bitrate_bps: 8_000_000,
         keyframe_interval_s: 1,
         cap_fps: Some(30),
+        source_fps: 30,
     };
     match D3d11Encoder::new(
         device.lease(),
@@ -231,6 +234,7 @@ fn a_frame_in_the_wrong_layout_is_refused() {
         bitrate_bps: 8_000_000,
         keyframe_interval_s: 1,
         cap_fps: Some(FPS as u32),
+        source_fps: FPS as u32,
     };
     let mut encoder =
         D3d11Encoder::new(device.lease(), Box::new(pool(&device, &color)), kind, &cfg)

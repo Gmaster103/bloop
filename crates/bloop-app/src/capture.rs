@@ -21,8 +21,9 @@ use bloop_core::save::{save_clip, SaveRequest, SavedClip};
 use bloop_core::screenshot::CapturedStill;
 use bloop_export::ExportQueue;
 use bloop_platform::{
-    free_disk_bytes, list_running_processes, power_source, supports_process_loopback,
-    CaptureSource, D3d11SurfacePool, DisplayInfo, PowerSource, WasapiAudioSource,
+    elevate_capture_thread, free_disk_bytes, list_running_processes, power_source,
+    supports_process_loopback, CaptureSource, D3d11SurfacePool, DisplayInfo, PowerSource,
+    WasapiAudioSource,
 };
 
 use crate::settings::{AudioMixerMode, CodecPreference, StorageLayout};
@@ -236,6 +237,8 @@ fn run_capture_thread(
     display_info_arc: Arc<Mutex<Option<DisplayInfo>>>,
     callbacks: CaptureCallbacks,
 ) {
+    elevate_capture_thread();
+
     let source = match CaptureSource::start(config.display_id, config.cap_fps) {
         Ok(src) => src,
         Err(err) => {
@@ -421,9 +424,16 @@ fn run_capture_thread(
     };
 
     let color_label = format_color_label(&color);
+    let display_width = display.width;
+    let display_height = display.height;
+    let display_hz = display.refresh_hz;
 
     tracing::info!(
         display_id = config.display_id,
+        width = display_width,
+        height = display_height,
+        display_hz,
+        cap_fps = ?config.cap_fps,
         encoder = kind.codec_name(),
         %color_label,
         replay_s = config.replay_s,
@@ -487,6 +497,30 @@ fn run_capture_thread(
         }
     };
 
+    let (preview_tx, preview_rx) =
+        mpsc::sync_channel::<(u32, u32, Vec<u8>, std::path::PathBuf, u64)>(1);
+    let on_preview_worker = Arc::clone(&callbacks.on_preview);
+    let preview_worker = match thread::Builder::new()
+        .name("bloop-preview-worker".to_string())
+        .spawn(move || {
+            while let Ok((w, h, bgra, out_path, seq)) = preview_rx.recv() {
+                if write_live_preview_png(&out_path, w, h, &bgra).is_ok() {
+                    on_preview_worker(LivePreviewFramePayload {
+                        path: out_path.to_string_lossy().into_owned(),
+                        width: w,
+                        height: h,
+                        seq,
+                    });
+                }
+            }
+        }) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::error!("failed to spawn preview worker thread: {err}");
+            None
+        }
+    };
+
     let mut last_emit = Instant::now();
     let mut last_guard_check = Instant::now();
     let mut last_preview = Instant::now();
@@ -498,15 +532,30 @@ fn run_capture_thread(
     let mut last_health = String::from("ok");
     let mut final_error: Option<String> = None;
 
+    let mut stats_window_start = Instant::now();
+    let mut stats_prev_counters = pipeline.counters();
+    let mut stats_slow_ticks: u64 = 0;
+    let mut stats_max_tick_ms: f64 = 0.0;
+
     'capture: loop {
-        match pipeline.tick() {
-            Ok(TickOutcome::Dropped) => thread::sleep(Duration::from_millis(2)),
-            Ok(_) => {}
+        let tick_started = Instant::now();
+        let tick_outcome = match pipeline.tick() {
+            Ok(outcome) => outcome,
             Err(err) => {
                 final_error = Some(err.to_string());
                 (callbacks.on_notice)("Capture stopped".to_string(), err.to_string(), true);
                 break 'capture;
             }
+        };
+        let tick_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
+        if tick_ms > stats_max_tick_ms {
+            stats_max_tick_ms = tick_ms;
+        }
+        if tick_ms > 33.0 {
+            stats_slow_ticks += 1;
+        }
+        if matches!(tick_outcome, TickOutcome::Dropped) {
+            pipeline.wait_for_frame(Duration::from_millis(15));
         }
 
         for ev in pipeline.take_audio_events() {
@@ -602,15 +651,37 @@ fn run_capture_thread(
                 let out_path = layout
                     .cache_dir
                     .join(format!("live-preview-{}.png", preview_seq % 2));
-                if write_live_preview_png(&out_path, w, h, &bgra).is_ok() {
-                    (callbacks.on_preview)(LivePreviewFramePayload {
-                        path: out_path.to_string_lossy().into_owned(),
-                        width: w,
-                        height: h,
-                        seq: preview_seq,
-                    });
-                }
+                let _ = preview_tx.try_send((w, h, bgra, out_path, preview_seq));
             }
+        }
+
+        if stats_window_start.elapsed() >= Duration::from_secs(10) {
+            let elapsed_s = stats_window_start.elapsed().as_secs_f64().max(0.001);
+            let now_counters = pipeline.counters();
+            let delivered = now_counters
+                .delivered
+                .saturating_sub(stats_prev_counters.delivered);
+            let dropped_cap = now_counters
+                .dropped_cap
+                .saturating_sub(stats_prev_counters.dropped_cap);
+            let dropped_stall = now_counters
+                .dropped_stall
+                .saturating_sub(stats_prev_counters.dropped_stall);
+            tracing::info!(
+                delivered,
+                dropped_cap,
+                dropped_stall,
+                actual_fps = format_args!("{:.1}", delivered as f64 / elapsed_s),
+                slow_ticks = stats_slow_ticks,
+                max_tick_ms = format_args!("{:.2}", stats_max_tick_ms),
+                display_hz,
+                cap_fps = ?config.cap_fps,
+                "capture pacing"
+            );
+            stats_window_start = Instant::now();
+            stats_prev_counters = now_counters;
+            stats_slow_ticks = 0;
+            stats_max_tick_ms = 0.0;
         }
 
         if last_guard_check.elapsed() >= Duration::from_secs(2) {
@@ -689,6 +760,35 @@ fn run_capture_thread(
         }
     }
 
+    let stop_counters = pipeline.counters();
+    let stop_elapsed_s = stats_window_start.elapsed().as_secs_f64();
+    if stop_elapsed_s >= 0.5 {
+        let delivered = stop_counters
+            .delivered
+            .saturating_sub(stats_prev_counters.delivered);
+        let dropped_cap = stop_counters
+            .dropped_cap
+            .saturating_sub(stats_prev_counters.dropped_cap);
+        let dropped_stall = stop_counters
+            .dropped_stall
+            .saturating_sub(stats_prev_counters.dropped_stall);
+        tracing::info!(
+            delivered,
+            dropped_cap,
+            dropped_stall,
+            actual_fps = format_args!("{:.1}", delivered as f64 / stop_elapsed_s),
+            slow_ticks = stats_slow_ticks,
+            max_tick_ms = format_args!("{:.2}", stats_max_tick_ms),
+            display_hz,
+            cap_fps = ?config.cap_fps,
+            "capture pacing final"
+        );
+    }
+
+    drop(preview_tx);
+    if let Some(worker) = preview_worker {
+        let _ = worker.join();
+    }
     drop(save_tx);
     if let Some(worker) = save_worker {
         let _ = worker.join();

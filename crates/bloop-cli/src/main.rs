@@ -207,6 +207,7 @@ fn main() -> ExitCode {
 /// Run the headless capture, encode, and hotkey loop.
 fn run(args: Args) -> Result<(), ExitCode> {
     let _ = args.headless;
+    bloop_platform::elevate_capture_thread();
     let source = CaptureSource::start(args.display_id, args.cap_fps).map_err(|error| {
         eprintln!("capture could not start: {error}");
         ExitCode::from(1)
@@ -336,7 +337,7 @@ fn run(args: Args) -> Result<(), ExitCode> {
         }
 
         match pipeline.tick() {
-            Ok(TickOutcome::Dropped) => std::thread::sleep(Duration::from_millis(1)),
+            Ok(TickOutcome::Dropped) => pipeline.wait_for_frame(Duration::from_millis(15)),
             Ok(_) => {}
             Err(error) => {
                 eprintln!("pipeline failed: {error}");

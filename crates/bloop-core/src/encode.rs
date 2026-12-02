@@ -124,6 +124,8 @@ pub struct EncoderConfig {
     pub keyframe_interval_s: u32,
     /// Frame rate cap, when the display refreshes faster than we encode.
     pub cap_fps: Option<u32>,
+    /// Display refresh rate fallback when `cap_fps` is `None`; `0` falls back to 60.
+    pub source_fps: u32,
 }
 
 /// The GPU surface layout a frame carries into the encoder.

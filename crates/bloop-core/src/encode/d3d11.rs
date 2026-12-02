@@ -206,7 +206,12 @@ impl Module {
         cfg: &EncoderConfig,
         pool: Box<dyn SurfacePool>,
     ) -> Result<D3d11Encoder, EncodeError> {
-        let fps = cfg.cap_fps.unwrap_or(DEFAULT_FPS);
+        let fps = match cfg.cap_fps {
+            Some(cap) if cap > 0 => cap,
+            _ if cfg.source_fps > 0 => cfg.source_fps,
+            _ => DEFAULT_FPS,
+        }
+        .clamp(1, 360);
         let name = CString::new(kind.codec_name()).expect("encoder names have no NUL");
         // SAFETY: the name is NUL-terminated and lives for the call.
         let codec = unsafe { ffi::avcodec_find_encoder_by_name(name.as_ptr()) };
@@ -237,6 +242,8 @@ impl Module {
             context.pix_fmt = ffi::AVPixelFormat::AV_PIX_FMT_D3D11;
             context.hw_frames_ctx = ffi::av_buffer_ref(self.frames);
             context.bit_rate = cfg.bitrate_bps as i64;
+            context.rc_max_rate = (cfg.bitrate_bps as i64).saturating_mul(3) / 2;
+            context.rc_buffer_size = cfg.bitrate_bps.min(i32::MAX as u64) as i32;
             context.gop_size = (fps * cfg.keyframe_interval_s) as i32;
             context.max_b_frames = 0;
             context.profile = profile(kind, &cfg.color);
@@ -249,7 +256,10 @@ impl Module {
 
         let mut options: *mut ffi::AVDictionary = ptr::null_mut();
         set_option(&mut options, "forced-idr", "1");
-        set_option(&mut options, "preset", "p5");
+        set_option(&mut options, "preset", "p4");
+        set_option(&mut options, "tune", "ll");
+        set_option(&mut options, "multipass", "disabled");
+        set_option(&mut options, "rc", "vbr");
         // SAFETY: the codec is the encoder found above and `ctx` was allocated
         // for it; the dictionary is freed right after.
         let opened = unsafe { ffi::avcodec_open2(ctx, codec, &mut options) };

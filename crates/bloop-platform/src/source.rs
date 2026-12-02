@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIFactory1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+};
 
+use bloop_core::clock::FramePacer;
 use bloop_core::color::ColorInfo;
 use bloop_core::encode::{Frame, FrameHandle, GpuFormat};
 use bloop_core::pipeline::{FrameSource, FrameSourceError};
@@ -16,7 +19,7 @@ use bloop_core::pipeline::{FrameSource, FrameSourceError};
 use crate::capture::{CaptureSession, CapturedFrame};
 use crate::convert::{Converter, DxgiInput};
 use crate::device::DeviceHandle;
-use crate::display::{find, DisplayInfo};
+use crate::display::DisplayInfo;
 use crate::hdr::HdrTransform;
 use crate::screenshot::{readback_still_cached, StagingCache};
 use crate::PlatformError;
@@ -25,12 +28,15 @@ use crate::PlatformError;
 const DEFAULT_PEAK_NITS: f32 = 1000.0;
 /// Minimum interval between display colour-space polls.
 const COLOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Fallback full display check interval even when `IDXGIFactory1::IsCurrent` is true.
+const FULL_COLOR_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Number of frames buffered in WGC's frame pool (4 absorbs DWM/game jitter).
+const WGC_POOL_FRAMES: i32 = 4;
 
 /// A [`FrameSource`] backed by Windows Graphics Capture and GPU shaders.
 pub struct CaptureSource {
     device: DeviceHandle,
     display_id: u32,
-    cap_fps: Option<u32>,
     state: RefCell<State>,
 }
 
@@ -40,11 +46,14 @@ struct State {
     sdr_white_nits: Option<f32>,
     display_size: (u32, u32),
     last_color_check: Instant,
+    last_full_color_check: Instant,
+    dxgi_factory: Option<IDXGIFactory1>,
     transform: Option<HdrTransform>,
     converter: Option<Converter>,
     size: Option<(u32, u32)>,
-    last_pts_ns: Option<i64>,
+    pacer: FramePacer,
     pre_dropped: u64,
+    health_primed: bool,
     /// Previous captured frame kept alive so WGC does not recycle its texture
     /// before the GPU finishes reading it, and sampled by `health_sample`.
     held: Option<CapturedFrame>,
@@ -57,27 +66,32 @@ impl CaptureSource {
     /// `cap_fps` before running GPU conversion.
     pub fn start(display_id: u32, cap_fps: Option<u32>) -> Result<Self, PlatformError> {
         let device = DeviceHandle::for_display(display_id)?;
-        let session = CaptureSession::start(&device, display_id, 2)?;
+        let session = CaptureSession::start(&device, display_id, WGC_POOL_FRAMES)?;
         let display = session.display();
         let color = display.color;
         let sdr_white_nits = display.sdr_white_nits;
         let display_size = (display.width, display.height);
+        // SAFETY: creating a read-only DXGI factory for `IsCurrent()` checks.
+        let dxgi_factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().ok() };
+        let now = Instant::now();
 
         Ok(Self {
             device,
             display_id,
-            cap_fps,
             state: RefCell::new(State {
                 session,
                 color,
                 sdr_white_nits,
                 display_size,
-                last_color_check: Instant::now(),
+                last_color_check: now,
+                last_full_color_check: now,
+                dxgi_factory,
                 transform: None,
                 converter: None,
                 size: None,
-                last_pts_ns: None,
+                pacer: FramePacer::new(cap_fps),
                 pre_dropped: 0,
+                health_primed: false,
                 held: None,
                 readback_staging: StagingCache::default(),
             }),
@@ -109,10 +123,21 @@ impl FrameSource for CaptureSource {
         let mut state = self.state.borrow_mut();
         if state.last_color_check.elapsed() >= COLOR_POLL_INTERVAL {
             state.last_color_check = Instant::now();
-            if let Some((_, info)) = find(self.display_id) {
-                let new_size = (info.width, info.height);
-                if info.color != state.color || new_size != state.display_size {
-                    let _ = restart_session(&self.device, self.display_id, &mut state);
+            // SAFETY: `IsCurrent` is a lightweight flag read on the DXGI factory.
+            let factory_current = state
+                .dxgi_factory
+                .as_ref()
+                .is_some_and(|f| unsafe { f.IsCurrent().as_bool() });
+            if !factory_current || state.last_full_color_check.elapsed() >= FULL_COLOR_POLL_INTERVAL
+            {
+                // SAFETY: refreshes the DXGI factory for subsequent `IsCurrent()` checks.
+                state.dxgi_factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().ok() };
+                state.last_full_color_check = Instant::now();
+                if let Some((new_color, new_size)) = crate::display::color_and_size(self.display_id)
+                {
+                    if new_color != state.color || new_size != state.display_size {
+                        let _ = restart_session(&self.device, self.display_id, &mut state);
+                    }
                 }
             }
         }
@@ -121,10 +146,6 @@ impl FrameSource for CaptureSource {
 
     fn next_frame(&self) -> Result<Option<Frame>, FrameSourceError> {
         let mut state = self.state.borrow_mut();
-        let min_spacing_ns = self
-            .cap_fps
-            .filter(|fps| *fps > 0)
-            .map(|fps| 1_000_000_000 / i64::from(fps));
 
         loop {
             let captured = match state.session.try_next_frame() {
@@ -149,11 +170,9 @@ impl FrameSource for CaptureSource {
                     .map_err(source_error)?;
             }
 
-            if let (Some(min_spacing), Some(last_pts)) = (min_spacing_ns, state.last_pts_ns) {
-                if captured.pts_ns - last_pts < min_spacing {
-                    state.pre_dropped += 1;
-                    continue;
-                }
+            if !state.pacer.allow(captured.pts_ns) {
+                state.pre_dropped += 1;
+                continue;
             }
 
             let format = GpuFormat::for_color(&color);
@@ -177,7 +196,6 @@ impl FrameSource for CaptureSource {
             };
 
             let pts_ns = captured.pts_ns;
-            state.last_pts_ns = Some(pts_ns);
             state.held = Some(captured);
 
             return Ok(Some(Frame {
@@ -199,11 +217,17 @@ impl FrameSource for CaptureSource {
         let State {
             ref mut converter,
             ref held,
+            ref mut health_primed,
             ..
         } = *state;
         let converter = converter.as_mut()?;
         let held = held.as_ref()?;
-        converter.sample_health(held.texture()).ok()
+        if !*health_primed {
+            *health_primed = true;
+            converter.sample_health(held.texture()).ok()
+        } else {
+            converter.sample_health_nonblocking(held.texture()).ok().flatten()
+        }
     }
 
     fn take_dropped_before_delivery(&self) -> u64 {
@@ -247,7 +271,16 @@ impl FrameSource for CaptureSource {
         converter
             .sample_preview(src_tex)
             .ok()
+            .flatten()
             .map(|bytes| (crate::convert::PREVIEW_WIDTH, crate::convert::PREVIEW_HEIGHT, bytes))
+    }
+
+    fn display_refresh_hz(&self) -> u32 {
+        self.state.borrow().session.display().refresh_hz
+    }
+
+    fn wait_for_frame(&self, timeout: Duration) {
+        self.state.borrow().session.wait_for_frame(timeout);
     }
 }
 
@@ -257,7 +290,7 @@ fn restart_session(
     display_id: u32,
     state: &mut State,
 ) -> Result<(), PlatformError> {
-    let new_session = CaptureSession::start(device, display_id, 2)?;
+    let new_session = CaptureSession::start(device, display_id, WGC_POOL_FRAMES)?;
     let display = new_session.display();
     state.color = display.color;
     state.sdr_white_nits = display.sdr_white_nits;
@@ -266,7 +299,8 @@ fn restart_session(
     state.transform = None;
     state.converter = None;
     state.size = None;
-    state.last_pts_ns = None;
+    state.pacer.reset();
+    state.health_primed = false;
     state.held = None;
     state.readback_staging.clear();
     Ok(())

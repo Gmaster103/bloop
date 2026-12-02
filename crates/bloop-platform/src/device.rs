@@ -99,6 +99,12 @@ impl DeviceHandle {
         }
 
         let dxgi_device: IDXGIDevice = device.cast().map_err(PlatformError::Win)?;
+        // Prioritize GPU scheduling for capture/encode over background tasks;
+        // best-effort (non-admin callers may be capped, so ignore errors).
+        // SAFETY: `dxgi_device` is live and `SetGPUThreadPriority` accepts -7..=7.
+        unsafe {
+            let _ = dxgi_device.SetGPUThreadPriority(5);
+        }
         // SAFETY: `dxgi_device` is a live IDXGIDevice; the returned inspectable
         // is the WinRT projection of the same underlying device.
         let inspectable: IInspectable =
