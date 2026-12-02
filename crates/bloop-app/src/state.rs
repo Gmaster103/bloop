@@ -1116,6 +1116,7 @@ impl AppState {
     }
 
     pub fn dispatch_hotkey_action(self: &Arc<Self>, action: Action) {
+        tracing::info!(action = action.id(), "global hotkey triggered");
         match action {
             Action::SaveClip => {
                 let res = {

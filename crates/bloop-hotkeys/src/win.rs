@@ -433,9 +433,57 @@ fn sync_modifiers(held: &mut [bool; 256], skip_vk: Option<usize>) {
         if Some(idx) == skip_vk || idx >= held.len() {
             continue;
         }
-        // SAFETY: `GetAsyncKeyState` queries async virtual-key bitmask with no side effects.
-        let down = (unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000) != 0;
-        held[idx] = down;
+        held[idx] = is_vk_async_down(idx);
+    }
+}
+
+fn is_modifier_vk(vk: usize) -> bool {
+    MODIFIER_VKS.iter().any(|key| key.0 as usize == vk)
+}
+
+fn is_vk_async_down(vk: usize) -> bool {
+    if vk >= 256 {
+        return false;
+    }
+    // SAFETY: `GetAsyncKeyState` queries async virtual-key bitmask with no side effects.
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
+/// Reconcile non-modifier keys referenced by active bindings against live Win32
+/// state so a missed key-up (for example across focus switches) cannot keep a
+/// target key stuck in `HELD`.
+fn sync_matcher_keys(held: &mut [bool; 256], matchers: &[Matcher], skip_vk: Option<usize>) {
+    for matcher in matchers {
+        for &key in &matcher.keys {
+            if Some(key) == skip_vk || key >= held.len() {
+                continue;
+            }
+            held[key] = is_vk_async_down(key);
+        }
+    }
+}
+
+/// Evaluate keyboard bindings for a newly pressed `trigger_vk` without allocating.
+fn for_each_key_match(
+    matchers: &[Matcher],
+    held: &[bool; 256],
+    trigger_vk: usize,
+    mut on_match: impl FnMut(Action),
+) {
+    if is_modifier_vk(trigger_vk) {
+        return;
+    }
+    let modifiers = mask_of(held);
+    let down = |key: usize| held.get(key).copied().unwrap_or(false);
+    for matcher in matchers {
+        if matcher.mouse.is_none()
+            && !matcher.keys.is_empty()
+            && matcher.keys.contains(&trigger_vk)
+            && matcher.modifiers == modifiers
+            && matcher.keys.iter().all(|key| down(*key))
+        {
+            on_match(matcher.action);
+        }
     }
 }
 
@@ -476,15 +524,6 @@ fn mask_of(held: &[bool; 256]) -> u8 {
     mask
 }
 
-/// Which modifiers are held right now.
-fn modifier_mask() -> u8 {
-    HELD.with(|held| {
-        let mut held = held.borrow_mut();
-        sync_modifiers(&mut held, None);
-        mask_of(&held)
-    })
-}
-
 /// The low-level keyboard hook.
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
@@ -508,29 +547,22 @@ fn key_down(vk: usize) {
 
     HELD.with(|held| {
         let mut held = held.borrow_mut();
-        if held[vk] {
+        if held[vk] && is_vk_async_down(vk) {
             // Auto-repeat: the binding already fired when the key went down.
             return;
         }
         held[vk] = true;
         sync_modifiers(&mut held, Some(vk));
-        let modifiers = mask_of(&held);
-        let down = |key: usize| held.get(key).copied().unwrap_or(false);
 
         ACTIVE.with(|slot| {
             let slot = slot.borrow();
             let Some(binds) = slot.as_ref() else {
                 return;
             };
-            for matcher in &binds.matchers {
-                if matcher.mouse.is_none()
-                    && !matcher.keys.is_empty()
-                    && matcher.modifiers == modifiers
-                    && matcher.keys.iter().all(|key| down(*key))
-                {
-                    let _ = binds.sender.try_send(matcher.action);
-                }
-            }
+            sync_matcher_keys(&mut held, &binds.matchers, Some(vk));
+            for_each_key_match(&binds.matchers, &held, vk, |action| {
+                let _ = binds.sender.try_send(action);
+            });
         });
     });
 }
@@ -540,7 +572,17 @@ fn key_up(vk: usize) {
     if vk >= 256 {
         return;
     }
-    HELD.with(|held| held.borrow_mut()[vk] = false);
+    HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        held[vk] = false;
+        if vk == VK_LMENU.0 as usize || vk == VK_RMENU.0 as usize {
+            held[VK_MENU.0 as usize] = false;
+        } else if vk == VK_LCONTROL.0 as usize || vk == VK_RCONTROL.0 as usize {
+            held[VK_CONTROL.0 as usize] = false;
+        } else if vk == VK_LSHIFT.0 as usize || vk == VK_RSHIFT.0 as usize {
+            held[VK_SHIFT.0 as usize] = false;
+        }
+    });
 }
 
 /// The hidden window's procedure: raw input arrives here, everything else is
@@ -591,31 +633,35 @@ unsafe fn raw_mouse(lparam: LPARAM) {
 
 /// Fire every binding that uses `button`, with exactly its modifiers held.
 fn mouse_down(button: MouseButton) {
-    let modifiers = modifier_mask();
-    let held = HELD.with(|held| *held.borrow());
-
     ACTIVE.with(|slot| {
         let slot = slot.borrow();
         let Some(binds) = slot.as_ref() else {
             return;
         };
-        for matcher in &binds.matchers {
-            if matcher.mouse == Some(button)
-                && matcher.modifiers == modifiers
-                && matcher
-                    .keys
-                    .iter()
-                    .all(|key| held.get(*key).copied().unwrap_or(false))
-            {
-                let _ = binds.sender.try_send(matcher.action);
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            sync_modifiers(&mut held, None);
+            sync_matcher_keys(&mut held, &binds.matchers, None);
+            let modifiers = mask_of(&held);
+            for matcher in &binds.matchers {
+                if matcher.mouse == Some(button)
+                    && matcher.modifiers == modifiers
+                    && matcher
+                        .keys
+                        .iter()
+                        .all(|key| held.get(*key).copied().unwrap_or(false))
+                {
+                    let _ = binds.sender.try_send(matcher.action);
+                }
             }
-        }
+        });
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse_bind;
 
     #[test]
     fn maps_numpad_named_keys_to_windows_virtual_keys() {
@@ -644,5 +690,66 @@ mod tests {
         assert_eq!(normalize_hook_vk(0x26, 1), 0x26);
         assert_eq!(normalize_hook_vk(0x21, 1), 0x21);
         assert_eq!(normalize_hook_vk(0x2E, 1), 0x2E);
+    }
+
+    #[test]
+    fn modifier_keydown_never_fires_combo_even_if_target_key_is_held() {
+        let matchers = vec![matcher(
+            Action::ScreenshotFull,
+            &parse_bind("Alt+F8").expect("Alt+F8 parses"),
+        )];
+        let mut held = [false; 256];
+        held[VK_LMENU.0 as usize] = true;
+        held[0x77] = true; // VK_F8
+
+        let mut fired = Vec::new();
+        for_each_key_match(&matchers, &held, VK_LMENU.0 as usize, |a| fired.push(a));
+        assert!(
+            fired.is_empty(),
+            "pressing Alt alone must not fire Alt+F8 even if F8 is held"
+        );
+
+        for_each_key_match(&matchers, &held, 0x77, |a| fired.push(a));
+        assert_eq!(fired, vec![Action::ScreenshotFull]);
+    }
+
+    #[test]
+    fn unrelated_key_never_refires_held_combo() {
+        let matchers = vec![matcher(
+            Action::ScreenshotFull,
+            &parse_bind("Alt+F8").expect("Alt+F8 parses"),
+        )];
+        let mut held = [false; 256];
+        held[VK_LMENU.0 as usize] = true;
+        held[0x77] = true; // VK_F8
+        held[0x51] = true; // 'Q'
+
+        let mut fired = Vec::new();
+        for_each_key_match(&matchers, &held, 0x51, |a| fired.push(a));
+        assert!(fired.is_empty());
+    }
+
+    #[test]
+    fn multi_key_chord_fires_only_on_chord_keys() {
+        let matchers = vec![matcher(
+            Action::SaveClip,
+            &parse_bind("A+B").expect("A+B parses"),
+        )];
+        let mut held = [false; 256];
+        held[0x41] = true; // 'A'
+        held[0x42] = true; // 'B'
+        held[0x43] = true; // 'C'
+
+        let mut fired_a = Vec::new();
+        for_each_key_match(&matchers, &held, 0x41, |a| fired_a.push(a));
+        assert_eq!(fired_a, vec![Action::SaveClip]);
+
+        let mut fired_b = Vec::new();
+        for_each_key_match(&matchers, &held, 0x42, |a| fired_b.push(a));
+        assert_eq!(fired_b, vec![Action::SaveClip]);
+
+        let mut fired_c = Vec::new();
+        for_each_key_match(&matchers, &held, 0x43, |a| fired_c.push(a));
+        assert!(fired_c.is_empty());
     }
 }
