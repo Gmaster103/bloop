@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.dev/config/2",
   "productName": "bloop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "identifier": "dev.bloop.app",
   "build": {
     "frontendDist": "ui"

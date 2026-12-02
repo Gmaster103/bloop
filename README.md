@@ -15,6 +15,19 @@ A small, offline-first Windows 10/11 replay buffer, screen recorder, and screens
 
 ---
 
+## Screenshots
+
+### Library & Live Capture Bar
+![bloop library and live HDR capture bar](docs/images/library.png)
+
+### Clip Inspector, Trim & Colour-Managed Export
+![bloop clip inspector with Fast/Exact trim and Discord/YouTube/TikTok export presets](docs/images/inspector-export.png)
+
+### Capture Profiles & Settings
+![bloop capture profiles and settings modal](docs/images/settings.png)
+
+---
+
 ## Default Global Hotkeys
 
 All bindings use a low-level keyboard hook + `RIDEV_INPUTSINK` raw mouse input (works unfocused and supports `F13`–`F24` and `Mouse3`–`Mouse5`):
