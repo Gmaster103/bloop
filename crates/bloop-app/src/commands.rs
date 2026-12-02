@@ -900,6 +900,23 @@ pub async fn set_active_profile(
 }
 
 #[tauri::command]
+pub async fn set_active_display(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    display_id: u32,
+) -> Result<SettingsSnapshotDto, String> {
+    let state_clone = Arc::clone(&state);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut next = state_clone.settings.lock().expect("settings lock").clone();
+        next.active_profile_mut().display_id = display_id;
+        apply_settings_update(&app_clone, &state_clone, next)
+    })
+    .await
+    .map_err(|e| format!("switch display task failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn prune_proxies_now(
     state: State<'_, Arc<AppState>>,
     days: Option<u32>,
@@ -1024,12 +1041,13 @@ fn apply_settings_update(
             tracing::warn!("failed to update content protection on main window: {err}");
         }
     }
-    let (old_layout, old_launch, old_hotkeys) = {
+    let (old_layout, old_launch, old_hotkeys, old_display_id) = {
         let current = state.settings.lock().expect("settings lock");
         (
             current.storage.resolve_layout(),
             current.startup.launch_at_login,
             current.hotkeys.clone(),
+            current.active_profile().display_id,
         )
     };
     if next.storage.clip_folder.as_os_str().is_empty() {
@@ -1088,10 +1106,15 @@ fn apply_settings_update(
         hk_mgr.reload(&next.hotkeys, Arc::clone(state))?;
     }
 
+    let new_display_id = next.active_profile().display_id;
     persist_settings(&state.settings_path, &next)?;
     {
         let mut slot = state.settings.lock().expect("settings lock");
         *slot = next.clone();
+    }
+
+    if new_display_id != old_display_id {
+        bloop_platform::warm_one_shot_capture(new_display_id);
     }
 
     crate::rebuild_tray(app, &next);

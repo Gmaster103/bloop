@@ -967,6 +967,9 @@ function applyCaptureStatus(status) {
   el("btn-toggle-rec").textContent =
     status.state === "recording" ? `Finish Rec (${recKey})` : `Record (${recKey})`;
   el("transport-display").disabled = active;
+  if (active && state.displays.some((d) => d.id === status.display_id)) {
+    el("transport-display").value = String(status.display_id);
+  }
   el("transport-replay-s").disabled = active;
   el("transport-audio-system").disabled = active;
   el("transport-audio-mic").disabled = active;
@@ -1435,7 +1438,16 @@ function bindEvents() {
     }
   });
 
-  el("transport-display").addEventListener("change", updateTransportColorPill);
+  el("transport-display").addEventListener("change", async () => {
+    updateTransportColorPill();
+    const displayId = Number(el("transport-display").value) || 0;
+    try {
+      const snap = await invoke("set_active_display", { displayId });
+      applySettingsSnapshot(snap);
+    } catch (err) {
+      showToast("Display switch failed", String(err), { error: true });
+    }
+  });
 
   el("btn-toggle-buffer").addEventListener("click", async () => {
     const active =

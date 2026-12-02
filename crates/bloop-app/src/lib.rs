@@ -203,6 +203,7 @@ pub fn run(initial_root: PathBuf) {
             commands::get_settings,
             commands::save_settings,
             commands::set_active_profile,
+            commands::set_active_display,
             commands::prune_proxies_now,
             commands::export_hotkeys_file,
             commands::import_hotkeys_file,
@@ -361,12 +362,7 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
             "screenshot_full" => {
                 let state = Arc::clone(&app.state::<Arc<AppState>>());
                 std::thread::spawn(move || {
-                    let display_id = state
-                        .settings
-                        .lock()
-                        .expect("settings lock")
-                        .active_profile()
-                        .display_id;
+                    let display_id = state.active_display_id();
                     match state.grab_still_for_display(display_id) {
                         Ok((still, _)) => {
                             if let Err(err) = state.finalize_screenshot(still, None, None) {
@@ -382,12 +378,7 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
             "screenshot_region" => {
                 let state = Arc::clone(&app.state::<Arc<AppState>>());
                 std::thread::spawn(move || {
-                    let display_id = state
-                        .settings
-                        .lock()
-                        .expect("settings lock")
-                        .active_profile()
-                        .display_id;
+                    let display_id = state.active_display_id();
                     match state.grab_still_for_display(display_id) {
                         Ok((still, display)) => {
                             if let Err(err) = state.begin_region_screenshot(still, display) {

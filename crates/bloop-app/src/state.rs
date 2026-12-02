@@ -933,13 +933,21 @@ impl AppState {
         let _ = self.enqueue_export(clip, out_path, preset, None, "Auto Discord MP4".to_string());
     }
 
+    pub fn active_display_id(&self) -> u32 {
+        self.settings
+            .lock()
+            .expect("settings lock")
+            .active_profile()
+            .display_id
+    }
+
     pub fn grab_still_for_display(
         &self,
         display_id: u32,
     ) -> Result<(CapturedStill, DisplayInfo), String> {
         let active_capture = {
             let capture = self.capture.lock().expect("capture lock");
-            if capture.is_active() {
+            if capture.is_active() && capture.status().display_id == display_id {
                 let active_id = capture.status().display_id;
                 let cached_display = capture.display_info();
                 let still = capture.capture_still()?;
@@ -1128,10 +1136,7 @@ impl AppState {
                 }
             }
             Action::ScreenshotFull => {
-                let display_id = {
-                    let s = self.settings.lock().expect("settings lock");
-                    s.active_profile().display_id
-                };
+                let display_id = self.active_display_id();
                 let state = Arc::clone(self);
                 std::thread::spawn(move || match state.grab_still_for_display(display_id) {
                     Ok((still, _)) => {
@@ -1145,10 +1150,7 @@ impl AppState {
                 });
             }
             Action::ScreenshotRegion => {
-                let display_id = {
-                    let s = self.settings.lock().expect("settings lock");
-                    s.active_profile().display_id
-                };
+                let display_id = self.active_display_id();
                 let state = Arc::clone(self);
                 std::thread::spawn(move || match state.grab_still_for_display(display_id) {
                     Ok((still, display)) => {

@@ -509,6 +509,19 @@ impl AppSettings {
             .expect("AppSettings always holds at least one profile")
     }
 
+    pub fn active_profile_mut(&mut self) -> &mut CaptureProfile {
+        if let Some(idx) = self
+            .profiles
+            .iter()
+            .position(|p| p.id == self.active_profile_id)
+        {
+            return &mut self.profiles[idx];
+        }
+        self.profiles
+            .first_mut()
+            .expect("AppSettings always holds at least one profile")
+    }
+
     pub fn validate(&mut self) -> Result<Vec<HotkeyConflictDto>, String> {
         self.version = SETTINGS_VERSION;
         if self.profiles.is_empty() {
@@ -896,5 +909,16 @@ mod tests {
                 .join("bloop")
                 .join("data")
         );
+    }
+
+    #[test]
+    fn active_profile_mut_updates_active_profile_display_id() {
+        let mut settings = AppSettings::default_for_root(PathBuf::from("clips"));
+        settings.active_profile_id = "high-quality-2m".to_string();
+        settings.active_profile_mut().display_id = 65537;
+
+        assert_eq!(settings.active_profile().display_id, 65537);
+        assert_eq!(settings.profiles[0].display_id, 0);
+        assert_eq!(settings.profiles[1].display_id, 65537);
     }
 }
