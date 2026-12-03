@@ -14,11 +14,11 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
-    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 
 use bloop_core::encode::GpuFormat;
-use bloop_platform::hdr::pq_encode;
+use bloop_platform::hdr::{master_pq, pq_encode};
 use bloop_platform::{Converter, DeviceHandle, DxgiInput};
 
 const WIDTH: u32 = 8;
@@ -180,20 +180,160 @@ fn converter_reuses_released_surface_and_preserves_in_flight_ones() {
     assert_eq!(fourth.as_raw(), first_ptr);
 }
 
+#[test]
+fn scrgb_fp16_fused_p010_matches_master_pq() {
+    let device = DeviceHandle::get().expect("a device");
+    let mut converter = Converter::new_with_peak_nits(
+        &device,
+        DxgiInput::ScrgbFp16,
+        GpuFormat::P010,
+        WIDTH,
+        HEIGHT,
+        1000.0,
+    )
+    .expect("a fused scRGB HDR converter");
+
+    // 1.0 scRGB white = 80 nits PQ.
+    let white_src = fp16_texture(&device, WIDTH, HEIGHT, [1.0, 1.0, 1.0, 1.0]);
+    let white_out = converter.convert(&white_src).expect("convert white");
+    let white_img = read_p010(&device, &white_out);
+    let pq_white = master_pq([1.0, 1.0, 1.0], 1000.0)[0];
+    let want_y_white = (64.0 + 876.0 * pq_white).round() as i32;
+    assert!(
+        (white_img.y(0, 0) as i32 - want_y_white).abs() <= 4,
+        "1.0 scRGB white Y={}, expected ~{}",
+        white_img.y(0, 0),
+        want_y_white
+    );
+    drop(white_out);
+
+    // Pure BT.709 red at 12.5 scRGB (= 1000 nits) through BT.2087 matrix + PQ + P010.
+    let red_src = fp16_texture(&device, WIDTH, HEIGHT, [12.5, 0.0, 0.0, 1.0]);
+    let red_out = converter.convert(&red_src).expect("convert red");
+    let red_img = read_p010(&device, &red_out);
+    let pq_red = master_pq([12.5, 0.0, 0.0], 1000.0);
+    let (kr, kg, kb) = (0.2627_f32, 0.6780_f32, 0.0593_f32);
+    let y = kr * pq_red[0] + kg * pq_red[1] + kb * pq_red[2];
+    let want_y = (64.0 + 876.0 * y).round() as i32;
+    let want_cb = (512.0 + 896.0 * (pq_red[2] - y) / (2.0 * (1.0 - kb))).round() as i32;
+    let want_cr = (512.0 + 896.0 * (pq_red[0] - y) / (2.0 * (1.0 - kr))).round() as i32;
+    let got_y = red_img.y(0, 0) as i32;
+    let (got_cb, got_cr) = red_img.uv(0, 0);
+    for (got, want, name) in [
+        (got_y, want_y, "Y"),
+        (got_cb as i32, want_cb, "Cb"),
+        (got_cr as i32, want_cr, "Cr"),
+    ] {
+        assert!(
+            (got - want).abs() <= 8,
+            "{name} is {got}, expected about {want}"
+        );
+    }
+    drop(red_out);
+
+    // NaN and negative values clamp to studio black (Y=64).
+    let bad_src = fp16_texture(&device, WIDTH, HEIGHT, [f32::NAN, -5.0, -1.0, 1.0]);
+    let bad_out = converter.convert(&bad_src).expect("convert poisoned");
+    let bad_img = read_p010(&device, &bad_out);
+    assert!(
+        (60..=68).contains(&bad_img.y(0, 0)),
+        "poisoned scRGB Y={} did not clamp to studio black",
+        bad_img.y(0, 0)
+    );
+}
+
+#[test]
+fn sdr_video_processor_nv12_matches_bt709_studio_range() {
+    const W: u32 = 64;
+    const H: u32 = 64;
+    let device = DeviceHandle::get().expect("a device");
+    let mut converter = Converter::new(&device, DxgiInput::SrgbBgra, GpuFormat::Nv12, W, H)
+        .expect("an SDR converter");
+    assert!(
+        converter.uses_video_processor(),
+        "expected 64x64 SDR converter to use hardware ID3D11VideoProcessor"
+    );
+
+    let black = bgra_texture_sized(&device, W, H, [0, 0, 0, 255]);
+    let black_out = converter.convert(&black).expect("convert black");
+    let black_img = Nv12(read_back_sized(&device, &black_out, DXGI_FORMAT_NV12, W, H));
+    assert!((14..=20).contains(&black_img.y(0, 0)), "black Y={}", black_img.y(0, 0));
+    let (bu, bv) = black_img.uv(0, 0);
+    assert!((122..=134).contains(&bu) && (122..=134).contains(&bv), "black UV={bu}/{bv}");
+    drop(black_out);
+
+    let white = bgra_texture_sized(&device, W, H, [255, 255, 255, 255]);
+    let white_out = converter.convert(&white).expect("convert white");
+    let white_img = Nv12(read_back_sized(&device, &white_out, DXGI_FORMAT_NV12, W, H));
+    assert!((231..=239).contains(&white_img.y(0, 0)), "white Y={}", white_img.y(0, 0));
+    drop(white_out);
+
+    // Pure BT.709 red (BGRA = [0, 0, 255, 255]):
+    // Y ≈ 16 + 219 * 0.2126 = 62.6, Cb ≈ 128 - 224 * 0.2126 / 1.8556 = 102.3, Cr ≈ 240.
+    let red = bgra_texture_sized(&device, W, H, [0, 0, 255, 255]);
+    let red_out = converter.convert(&red).expect("convert red");
+    let red_img = Nv12(read_back_sized(&device, &red_out, DXGI_FORMAT_NV12, W, H));
+    let (ru, rv) = red_img.uv(0, 0);
+    assert!((55..=70).contains(&red_img.y(0, 0)), "red Y={}", red_img.y(0, 0));
+    assert!((96..=108).contains(&ru), "red Cb={ru}");
+    assert!((232..=248).contains(&rv), "red Cr={rv}");
+}
+
 // --- helpers --------------------------------------------------------------
 
 fn bgra_texture(device: &DeviceHandle, bgra: [u8; 4]) -> ID3D11Texture2D {
+    bgra_texture_sized(device, WIDTH, HEIGHT, bgra)
+}
+
+fn bgra_texture_sized(
+    device: &DeviceHandle,
+    width: u32,
+    height: u32,
+    bgra: [u8; 4],
+) -> ID3D11Texture2D {
     let row: Vec<u8> = bgra
         .iter()
         .copied()
         .cycle()
-        .take((WIDTH * 4) as usize)
+        .take((width * 4) as usize)
         .collect();
-    let mut pixels = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
-    for _ in 0..HEIGHT {
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..height {
         pixels.extend_from_slice(&row);
     }
-    upload(device, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels, WIDTH * 4)
+    upload_sized(device, DXGI_FORMAT_B8G8R8A8_UNORM, width, height, &pixels, width * 4)
+}
+
+fn fp16_texture(
+    device: &DeviceHandle,
+    width: u32,
+    height: u32,
+    texel: [f32; 4],
+) -> ID3D11Texture2D {
+    let mut bytes = Vec::with_capacity((width * height * 8) as usize);
+    for _ in 0..(width * height) {
+        for ch in texel {
+            bytes.extend_from_slice(&to_half(ch).to_le_bytes());
+        }
+    }
+    upload_sized(device, DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, &bytes, width * 8)
+}
+
+fn to_half(value: f32) -> u16 {
+    if value.is_nan() {
+        return 0x7e00;
+    }
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x7f_ffff;
+    if exponent <= 0 {
+        return sign;
+    }
+    if exponent >= 0x1f {
+        return sign | 0x7c00;
+    }
+    sign | ((exponent as u16) << 10) | (mantissa >> 13) as u16
 }
 
 fn rgb10_texture(device: &DeviceHandle, rgb: [u32; 3]) -> ID3D11Texture2D {
@@ -209,9 +349,20 @@ fn rgb10_texture(device: &DeviceHandle, rgb: [u32; 3]) -> ID3D11Texture2D {
 }
 
 fn upload(device: &DeviceHandle, format: DXGI_FORMAT, bytes: &[u8], pitch: u32) -> ID3D11Texture2D {
+    upload_sized(device, format, WIDTH, HEIGHT, bytes, pitch)
+}
+
+fn upload_sized(
+    device: &DeviceHandle,
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    pitch: u32,
+) -> ID3D11Texture2D {
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: WIDTH,
-        Height: HEIGHT,
+        Width: width,
+        Height: height,
         MipLevels: 1,
         ArraySize: 1,
         Format: format,
@@ -220,7 +371,7 @@ fn upload(device: &DeviceHandle, format: DXGI_FORMAT, bytes: &[u8], pitch: u32) 
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0) as u32,
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
@@ -250,10 +401,20 @@ struct Planes {
 }
 
 fn read_back(device: &DeviceHandle, texture: &ID3D11Texture2D, format: DXGI_FORMAT) -> Planes {
+    read_back_sized(device, texture, format, WIDTH, HEIGHT)
+}
+
+fn read_back_sized(
+    device: &DeviceHandle,
+    texture: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+) -> Planes {
     let context = unsafe { device.d3d_device().GetImmediateContext() }.expect("a context");
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: WIDTH,
-        Height: HEIGHT,
+        Width: width,
+        Height: height,
         MipLevels: 1,
         ArraySize: 1,
         Format: format,

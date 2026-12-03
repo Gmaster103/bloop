@@ -26,10 +26,9 @@ use crate::PlatformError;
 
 /// How many surfaces the pool holds.
 ///
-/// NVENC keeps at most four frames inside itself (its surface count is
-/// `max(4, frameIntervalP * 4)` and bloop configures no B-frames). Two extra
-/// mean a copy never has to wait for an encode to finish.
-const SURFACES: usize = 6;
+/// NVENC is configured with 12 surfaces so up to ~11 frames can be queued
+/// asynchronously on the GPU without stalling the capture/encode thread.
+const SURFACES: usize = 12;
 
 /// A pool of `SURFACES` textures, all created the same way.
 pub struct D3d11SurfacePool {

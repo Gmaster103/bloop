@@ -260,6 +260,7 @@ impl Module {
         set_option(&mut options, "tune", "ll");
         set_option(&mut options, "multipass", "disabled");
         set_option(&mut options, "rc", "vbr");
+        set_option(&mut options, "surfaces", "12");
         // SAFETY: the codec is the encoder found above and `ctx` was allocated
         // for it; the dictionary is freed right after.
         let opened = unsafe { ffi::avcodec_open2(ctx, codec, &mut options) };

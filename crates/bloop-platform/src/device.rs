@@ -35,7 +35,12 @@ pub struct DeviceHandle {
     #[allow(dead_code)]
     context: ID3D11DeviceContext,
     rt_device: IDirect3DDevice,
+    gpu_priority_elevated: bool,
 }
+
+// SAFETY: `SetMultithreadProtected(TRUE)` is enabled on creation, and
+// `ID3D11Device` / `IDirect3DDevice` are free-threaded COM objects.
+unsafe impl Send for DeviceHandle {}
 
 impl DeviceHandle {
     /// Create the hardware device on the default adapter, with the features
@@ -100,11 +105,9 @@ impl DeviceHandle {
 
         let dxgi_device: IDXGIDevice = device.cast().map_err(PlatformError::Win)?;
         // Prioritize GPU scheduling for capture/encode over background tasks;
-        // best-effort (non-admin callers may be capped, so ignore errors).
+        // best-effort (non-admin callers may be capped, so record whether it succeeded).
         // SAFETY: `dxgi_device` is live and `SetGPUThreadPriority` accepts -7..=7.
-        unsafe {
-            let _ = dxgi_device.SetGPUThreadPriority(5);
-        }
+        let gpu_priority_elevated = unsafe { dxgi_device.SetGPUThreadPriority(5) }.is_ok();
         // SAFETY: `dxgi_device` is a live IDXGIDevice; the returned inspectable
         // is the WinRT projection of the same underlying device.
         let inspectable: IInspectable =
@@ -116,7 +119,13 @@ impl DeviceHandle {
             device,
             context,
             rt_device,
+            gpu_priority_elevated,
         })
+    }
+
+    /// Whether `IDXGIDevice::SetGPUThreadPriority` succeeded on this device.
+    pub fn gpu_priority_elevated(&self) -> bool {
+        self.gpu_priority_elevated
     }
 
     /// The device as an opaque pointer, for passing across the crate boundary.

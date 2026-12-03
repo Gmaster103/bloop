@@ -205,6 +205,11 @@ impl CaptureSession {
         *guard = false;
     }
 
+    /// Return a handle that can wake `wait_for_frame` from another thread.
+    pub(crate) fn notifier(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.arrived)
+    }
+
     /// The next presented frame, waiting until the compositor produces one.
     pub fn next_frame(&self) -> Result<CapturedFrame, PlatformError> {
         loop {

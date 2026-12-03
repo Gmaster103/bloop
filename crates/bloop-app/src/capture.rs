@@ -427,6 +427,7 @@ fn run_capture_thread(
     let display_width = display.width;
     let display_height = display.height;
     let display_hz = display.refresh_hz;
+    let gpu_priority_elevated = device.gpu_priority_elevated();
 
     tracing::info!(
         display_id = config.display_id,
@@ -434,6 +435,7 @@ fn run_capture_thread(
         height = display_height,
         display_hz,
         cap_fps = ?config.cap_fps,
+        gpu_priority_elevated,
         encoder = kind.codec_name(),
         %color_label,
         replay_s = config.replay_s,
@@ -442,6 +444,11 @@ fn run_capture_thread(
         audio_mic = config.audio_mic,
         "capture pipeline started"
     );
+    if !gpu_priority_elevated {
+        tracing::warn!(
+            "DXGI GPU thread priority elevation denied (non-admin); if recording stutters at 99% GPU load in HDR, try running bloop as Administrator"
+        );
+    }
 
     let initial_status = CaptureStatusDto {
         state: "buffering".to_string(),
@@ -667,10 +674,12 @@ fn run_capture_thread(
             let dropped_stall = now_counters
                 .dropped_stall
                 .saturating_sub(stats_prev_counters.dropped_stall);
+            let queue_dropped = pipeline.take_queue_dropped();
             tracing::info!(
                 delivered,
                 dropped_cap,
                 dropped_stall,
+                queue_dropped,
                 actual_fps = format_args!("{:.1}", delivered as f64 / elapsed_s),
                 slow_ticks = stats_slow_ticks,
                 max_tick_ms = format_args!("{:.2}", stats_max_tick_ms),
@@ -772,10 +781,12 @@ fn run_capture_thread(
         let dropped_stall = stop_counters
             .dropped_stall
             .saturating_sub(stats_prev_counters.dropped_stall);
+        let queue_dropped = pipeline.take_queue_dropped();
         tracing::info!(
             delivered,
             dropped_cap,
             dropped_stall,
+            queue_dropped,
             actual_fps = format_args!("{:.1}", delivered as f64 / stop_elapsed_s),
             slow_ticks = stats_slow_ticks,
             max_tick_ms = format_args!("{:.2}", stats_max_tick_ms),

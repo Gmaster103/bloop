@@ -116,6 +116,12 @@ pub trait FrameSource {
         0
     }
 
+    /// Return and clear the number of converted frames evicted from the
+    /// source's bounded capture-to-encode queue since the previous poll.
+    fn take_queue_dropped(&self) -> u64 {
+        0
+    }
+
     /// Read back the newest captured frame as a full-resolution still image.
     ///
     /// Returns `Ok(None)` when the source has not captured a frame yet or does
@@ -540,6 +546,12 @@ impl Pipeline {
     /// Wait up to `timeout` for the next frame from the capture source.
     pub fn wait_for_frame(&self, timeout: Duration) {
         self.source.wait_for_frame(timeout);
+    }
+
+    /// Return and clear the number of frames dropped from the source's
+    /// capture-to-encode queue since the previous poll.
+    pub fn take_queue_dropped(&self) -> u64 {
+        self.source.take_queue_dropped()
     }
 
     /// Current live status of every configured audio stem.

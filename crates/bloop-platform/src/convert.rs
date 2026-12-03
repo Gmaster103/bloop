@@ -12,21 +12,32 @@
 //! sample, which exists precisely to be read back.
 
 use std::any::Any;
+use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::sync::Arc;
 
+use windows::core::Interface;
+use windows::Win32::Foundation::{RECT, TRUE};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Buffer, ID3D11ComputeShader, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11UnorderedAccessView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT,
-    D3D11_MAP_READ, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_UAV, D3D11_TEXTURE2D_DESC,
+    ID3D11Buffer, ID3D11ComputeShader, ID3D11Resource, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11UnorderedAccessView, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC,
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEX2D_UAV, D3D11_TEX2D_VPIV, D3D11_TEXTURE2D_DESC,
     D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING,
+    D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
-    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
-    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
@@ -51,8 +62,11 @@ const THREADS: u32 = 8;
 pub enum DxgiInput {
     /// The SDR desktop: 8-bit BGRA, BT.709, sRGB transfer.
     SrgbBgra,
-    /// The HDR transform's output: PQ codes in BT.2020 primaries.
+    /// Pre-transformed PQ codes in BT.2020 primaries (`R10G10B10A2_UNORM`).
     PqRgb10,
+    /// Raw WGC HDR desktop: linear scRGB FP16 (`R16G16B16A16_FLOAT`), converted
+    /// directly to PQ BT.2020 + P010 in a single compute pass.
+    ScrgbFp16,
 }
 
 impl DxgiInput {
@@ -61,12 +75,17 @@ impl DxgiInput {
         match self {
             DxgiInput::SrgbBgra => DXGI_FORMAT_B8G8R8A8_UNORM,
             DxgiInput::PqRgb10 => DXGI_FORMAT_R10G10B10A2_UNORM,
+            DxgiInput::ScrgbFp16 => DXGI_FORMAT_R16G16B16A16_FLOAT,
         }
     }
 
-    /// Whether the luma weights are BT.2020's rather than BT.709's.
-    fn is_hdr(self) -> bool {
-        self == DxgiInput::PqRgb10
+    /// Shader mode flag (`0` = SDR BT.709, `1` = PQ BT.2020, `2` = scRGB FP16).
+    fn hdr_mode(self) -> u32 {
+        match self {
+            DxgiInput::SrgbBgra => 0,
+            DxgiInput::PqRgb10 => 1,
+            DxgiInput::ScrgbFp16 => 2,
+        }
     }
 }
 
@@ -130,7 +149,7 @@ fn range(format: GpuFormat) -> Range {
 struct Params {
     width: u32,
     height: u32,
-    /// 1 when the source is PQ codes in BT.2020, 0 when it is BT.709 codes.
+    /// 0 = SDR BT.709, 1 = PQ BT.2020, 2 = scRGB FP16.
     hdr: u32,
     pad: u32,
     luma_offset: f32,
@@ -138,7 +157,8 @@ struct Params {
     chroma_offset: f32,
     chroma_scale: f32,
     word_scale: f32,
-    pad2: [f32; 3],
+    peak_nits: f32,
+    pad2: [f32; 2],
 }
 
 /// A converted 4:2:0 GPU surface produced by [`Converter::convert`].
@@ -168,9 +188,139 @@ impl Deref for ConvertedSurface {
 
 struct OutputSlot {
     texture: ID3D11Texture2D,
-    luma: ID3D11UnorderedAccessView,
-    chroma: ID3D11UnorderedAccessView,
+    luma: Option<ID3D11UnorderedAccessView>,
+    chroma: Option<ID3D11UnorderedAccessView>,
+    vp_output: Option<ID3D11VideoProcessorOutputView>,
     owner: Arc<dyn Any + Send + Sync>,
+}
+
+/// Hardware video-processor path for SDR `BGRA -> NV12`, running on the
+/// dedicated Video engine instead of the 3D/compute cores used by games.
+struct SdrVideoProcessor {
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+}
+
+impl SdrVideoProcessor {
+    fn try_create(device: &DeviceHandle, width: u32, height: u32) -> Option<Self> {
+        let video_device: ID3D11VideoDevice = device.d3d_device().cast().ok()?;
+        let video_context: ID3D11VideoContext = device.context().cast().ok()?;
+        let video_context1: ID3D11VideoContext1 = device.context().cast().ok()?;
+
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: Default::default(),
+            InputWidth: width,
+            InputHeight: height,
+            OutputFrameRate: Default::default(),
+            OutputWidth: width,
+            OutputHeight: height,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+
+        // SAFETY: `desc` is fully initialized and COM interfaces are live.
+        unsafe {
+            let enumerator = video_device
+                .CreateVideoProcessorEnumerator(&desc)
+                .ok()?;
+            let processor = video_device.CreateVideoProcessor(&enumerator, 0).ok()?;
+
+            video_context1.VideoProcessorSetStreamColorSpace1(
+                &processor,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            video_context1.VideoProcessorSetOutputColorSpace1(
+                &processor,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            };
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, TRUE, Some(&rect));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, TRUE, Some(&rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, TRUE, Some(&rect));
+
+            Some(Self {
+                video_device,
+                video_context,
+                enumerator,
+                processor,
+            })
+        }
+    }
+
+    fn create_output_view(
+        &self,
+        texture: &ID3D11Texture2D,
+    ) -> Result<ID3D11VideoProcessorOutputView, PlatformError> {
+        let resource: ID3D11Resource = texture.cast().map_err(PlatformError::Win)?;
+        let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut view: Option<ID3D11VideoProcessorOutputView> = None;
+        // SAFETY: `resource`, `enumerator`, and `desc` are valid and live.
+        unsafe {
+            self.video_device
+                .CreateVideoProcessorOutputView(&resource, &self.enumerator, &desc, Some(&mut view))
+                .map_err(PlatformError::Win)?;
+        }
+        view.ok_or(PlatformError::ConversionUnavailable)
+    }
+
+    fn convert(
+        &self,
+        source: &ID3D11Texture2D,
+        output_view: &ID3D11VideoProcessorOutputView,
+    ) -> Result<(), PlatformError> {
+        let resource: ID3D11Resource = source.cast().map_err(PlatformError::Win)?;
+        let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+        // SAFETY: `resource` and `enumerator` are valid and live.
+        unsafe {
+            self.video_device
+                .CreateVideoProcessorInputView(
+                    &resource,
+                    &self.enumerator,
+                    &desc,
+                    Some(&mut input_view),
+                )
+                .map_err(PlatformError::Win)?;
+        }
+        let input_view = input_view.ok_or(PlatformError::ConversionUnavailable)?;
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: TRUE,
+            pInputSurface: ManuallyDrop::new(Some(input_view)),
+            ..Default::default()
+        }];
+        // SAFETY: `processor`, `output_view`, and `streams[0].pInputSurface` are live;
+        // `ManuallyDrop::drop` releases the input view immediately after the blt.
+        let res = unsafe {
+            let blt = self
+                .video_context
+                .VideoProcessorBlt(&self.processor, output_view, 0, &streams);
+            ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            blt
+        };
+        res.map_err(PlatformError::Win)
+    }
 }
 
 /// Turns frames into the 4:2:0 layout the encoder takes.
@@ -180,6 +330,7 @@ pub struct Converter {
     health_shader: ID3D11ComputeShader,
     preview_shader: ID3D11ComputeShader,
     params: ID3D11Buffer,
+    sdr_vp: Option<SdrVideoProcessor>,
     input: DxgiInput,
     format: GpuFormat,
     width: u32,
@@ -209,6 +360,18 @@ impl Converter {
         width: u32,
         height: u32,
     ) -> Result<Self, PlatformError> {
+        Self::new_with_peak_nits(device, input, format, width, height, 1000.0)
+    }
+
+    /// Build a converter with an explicit HDR display peak luminance in nits.
+    pub fn new_with_peak_nits(
+        device: &DeviceHandle,
+        input: DxgiInput,
+        format: GpuFormat,
+        width: u32,
+        height: u32,
+        peak_nits: f32,
+    ) -> Result<Self, PlatformError> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(PlatformError::ConversionUnavailable);
         }
@@ -232,18 +395,24 @@ impl Converter {
                 .map_err(PlatformError::Win)?;
         }
 
+        let safe_peak = if peak_nits.is_finite() && peak_nits > 0.0 {
+            peak_nits
+        } else {
+            10_000.0
+        };
         let range = range(format);
         let params = Params {
             width,
             height,
-            hdr: u32::from(input.is_hdr()),
+            hdr: input.hdr_mode(),
             pad: 0,
             luma_offset: range.luma.0,
             luma_scale: range.luma.1,
             chroma_offset: range.chroma.0,
             chroma_scale: range.chroma.1,
             word_scale: range.word,
-            pad2: [0.0; 3],
+            peak_nits: safe_peak,
+            pad2: [0.0; 2],
         };
         let buffer_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<Params>() as u32,
@@ -266,9 +435,27 @@ impl Converter {
                 .map_err(PlatformError::Win)?;
         }
 
-        // The capability check doubles as the first pooled output slot: a
-        // surface in the target layout with writable luma and chroma plane UAVs.
-        let first_slot = create_output_slot(device, format, width, height)?;
+        // Use the hardware VideoProcessor for SDR BGRA -> NV12 when dimensions
+        // are >= 64x64 so SDR conversion runs on the Video engine instead of 3D.
+        let sdr_vp = if input == DxgiInput::SrgbBgra
+            && format == GpuFormat::Nv12
+            && width >= 64
+            && height >= 64
+        {
+            SdrVideoProcessor::try_create(device, width, height)
+        } else {
+            None
+        };
+
+        // The capability check doubles as the first pooled output slot: either a
+        // VideoProcessor output view or writable luma/chroma plane UAVs.
+        let (first_slot, sdr_vp) = match sdr_vp {
+            Some(vp) => match create_vp_output_slot(device, &vp, format, width, height) {
+                Ok(slot) => (slot, Some(vp)),
+                Err(_) => (create_output_slot(device, format, width, height)?, None),
+            },
+            None => (create_output_slot(device, format, width, height)?, None),
+        };
 
         let health = create_texture(
             device,
@@ -289,6 +476,7 @@ impl Converter {
             health_shader: health_shader.ok_or(PlatformError::ConversionUnavailable)?,
             preview_shader: preview_shader.ok_or(PlatformError::ConversionUnavailable)?,
             params: constant.ok_or(PlatformError::ConversionUnavailable)?,
+            sdr_vp,
             input,
             format,
             width,
@@ -307,6 +495,11 @@ impl Converter {
         })
     }
 
+    /// Whether this converter uses the hardware `ID3D11VideoProcessor` path.
+    pub fn uses_video_processor(&self) -> bool {
+        self.sdr_vp.is_some()
+    }
+
     /// Convert one frame into a pooled surface in the encoder's format.
     ///
     /// Slots whose `ConvertedSurface` / `FrameHandle` owner has been dropped are
@@ -314,13 +507,23 @@ impl Converter {
     /// caller is left untouched and another slot is used or created.
     pub fn convert(&mut self, source: &ID3D11Texture2D) -> Result<ConvertedSurface, PlatformError> {
         self.check(source)?;
-        let view = source_view(&self.device, source)?;
         let slot_index = self.acquire_slot()?;
         let slot = &self.output_pool[slot_index];
 
+        if let (Some(vp), Some(vp_output)) = (&self.sdr_vp, &slot.vp_output) {
+            vp.convert(source, vp_output)?;
+            return Ok(ConvertedSurface {
+                texture: slot.texture.clone(),
+                owner: Arc::clone(&slot.owner),
+            });
+        }
+
+        let view = source_view(&self.device, source)?;
         let context = self.device.context();
-        let planes: [Option<ID3D11UnorderedAccessView>; 2] =
-            [Some(slot.luma.clone()), Some(slot.chroma.clone())];
+        let planes: [Option<ID3D11UnorderedAccessView>; 2] = [
+            Some(slot.luma.clone().expect("compute slot has luma UAV")),
+            Some(slot.chroma.clone().expect("compute slot has chroma UAV")),
+        ];
 
         // SAFETY: every object bound here is alive and owned by `self` or by the
         // local `view`, which outlive the dispatch; the pipeline is unbound
@@ -356,7 +559,10 @@ impl Converter {
         {
             return Ok(index);
         }
-        let slot = create_output_slot(&self.device, self.format, self.width, self.height)?;
+        let slot = match &self.sdr_vp {
+            Some(vp) => create_vp_output_slot(&self.device, vp, self.format, self.width, self.height)?,
+            None => create_output_slot(&self.device, self.format, self.width, self.height)?,
+        };
         self.output_pool.push(slot);
         Ok(self.output_pool.len() - 1)
     }
@@ -560,7 +766,8 @@ cbuffer Params : register(b0)
     float chromaOffset;
     float chromaScale;
     float wordScale;
-    float3 pad2;
+    float peakNits;
+    float2 pad2;
 };
 
 Texture2D<float4> Source : register(t0);
@@ -576,6 +783,29 @@ RWTexture2D<float4> PreviewTarget : register(u3);
 float3 LumaWeights()
 {
     return hdr != 0 ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722);
+}
+
+float3 LinearNitsToPq(float3 nits)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 n = saturate(nits / 10000.0);
+    float3 p = pow(n, m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+float3 ScrgbToPqBt2020(float3 c)
+{
+    c = isnan(c) ? 0.0 : c;
+    float3 nits = clamp(c * 80.0, 0.0, peakNits);
+    float3 b2020 = mul(nits, float3x3(
+        0.627404, 0.069097, 0.016391,
+        0.329283, 0.919540, 0.088013,
+        0.043313, 0.011362, 0.895596));
+    return LinearNitsToPq(b2020);
 }
 
 float EncodeLuma(float y, float3 k)
@@ -610,6 +840,14 @@ void Convert(uint3 id : SV_DispatchThreadID)
     float3 p10 = Source.Load(int3(chroma.x * 2 + 1, chroma.y * 2, 0)).rgb;
     float3 p01 = Source.Load(int3(chroma.x * 2, chroma.y * 2 + 1, 0)).rgb;
     float3 p11 = Source.Load(int3(chroma.x * 2 + 1, chroma.y * 2 + 1, 0)).rgb;
+
+    if (hdr == 2)
+    {
+        p00 = ScrgbToPqBt2020(p00);
+        p10 = ScrgbToPqBt2020(p10);
+        p01 = ScrgbToPqBt2020(p01);
+        p11 = ScrgbToPqBt2020(p11);
+    }
 
     Luma[int2(chroma.x * 2, chroma.y * 2)] = EncodeLuma(dot(p00, k), k);
     Luma[int2(chroma.x * 2 + 1, chroma.y * 2)] = EncodeLuma(dot(p10, k), k);
@@ -661,10 +899,18 @@ void Preview(uint3 id : SV_DispatchThreadID)
         return;
     uint2 at = uint2((id.x * width) / 480, (id.y * height) / 270);
     float3 rgb = Source.Load(int3(at, 0)).rgb;
-    if (hdr != 0)
+    if (hdr == 1)
     {
         float3 nits = PqToLinearNits(rgb);
         float3 lin709 = max(Bt2020ToBt709(nits) / 203.0, 0.0);
+        float3 tm = lin709 / (1.0 + lin709);
+        rgb = pow(saturate(tm), 1.0 / 2.2);
+    }
+    else if (hdr == 2)
+    {
+        float3 c = isnan(rgb) ? 0.0 : rgb;
+        float3 nits = clamp(c * 80.0, 0.0, peakNits);
+        float3 lin709 = max(nits / 203.0, 0.0);
         float3 tm = lin709 / (1.0 + lin709);
         rgb = pow(saturate(tm), 1.0 / 2.2);
     }
@@ -691,8 +937,35 @@ fn create_output_slot(
     let owner = share_texture(texture.clone());
     Ok(OutputSlot {
         texture,
-        luma,
-        chroma,
+        luma: Some(luma),
+        chroma: Some(chroma),
+        vp_output: None,
+        owner,
+    })
+}
+
+/// One pooled NV12 output texture paired with a VideoProcessor output view.
+fn create_vp_output_slot(
+    device: &DeviceHandle,
+    vp: &SdrVideoProcessor,
+    format: GpuFormat,
+    width: u32,
+    height: u32,
+) -> Result<OutputSlot, PlatformError> {
+    let texture = create_texture(
+        device,
+        dxgi_format(format),
+        width,
+        height,
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+    )?;
+    let vp_output = vp.create_output_view(&texture)?;
+    let owner = share_texture(texture.clone());
+    Ok(OutputSlot {
+        texture,
+        luma: None,
+        chroma: None,
+        vp_output: Some(vp_output),
         owner,
     })
 }
