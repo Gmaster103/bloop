@@ -259,6 +259,8 @@ fn config(dir: PathBuf, replay_ns: i64) -> PipelineConfig {
         cap_fps: None,
         segment_ns: SEC,
         record_preroll: false,
+        merge_audio_tracks: false,
+        audio_stem_gains: Vec::new(),
     }
 }
 

@@ -1735,6 +1735,9 @@ function bindEvents() {
           codec_preference: prof?.codec_preference ?? "auto",
           audio_mode: prof?.audio_mode ?? "simple",
           audio_apps: prof?.audio_apps ?? [],
+          merge_audio_tracks: !!prof?.merge_audio_tracks,
+          system_gain: prof?.system_gain ?? 1.0,
+          mic_gain: prof?.mic_gain ?? 1.0,
           record_preroll: prof?.record_preroll ?? false,
           live_preview: state.livePreviewVisible,
           live_preview_fps: prof?.live_preview_fps ?? 4,
@@ -2173,6 +2176,7 @@ function loadEditingProfileFields() {
   el("prof-audio-mic").checked = !!p.audio_mic;
   el("prof-system-gain").value = String(Math.round((p.system_gain ?? 1) * 100));
   el("prof-mic-gain").value = String(Math.round((p.mic_gain ?? 1) * 100));
+  el("prof-merge-audio-tracks").checked = !!p.merge_audio_tracks;
   el("prof-record-preroll").checked = !!p.record_preroll;
   el("prof-live-preview").checked = !!p.live_preview;
   el("prof-live-preview-fps").value = String(p.live_preview_fps ?? 4);
@@ -2198,6 +2202,7 @@ function commitEditingProfileFields() {
   p.audio_mic = el("prof-audio-mic").checked;
   p.system_gain = Math.max(0, Math.min(200, Number(el("prof-system-gain").value) || 100)) / 100;
   p.mic_gain = Math.max(0, Math.min(200, Number(el("prof-mic-gain").value) || 100)) / 100;
+  p.merge_audio_tracks = el("prof-merge-audio-tracks").checked;
   p.record_preroll = el("prof-record-preroll").checked;
   p.live_preview = el("prof-live-preview").checked;
   p.live_preview_fps = Math.max(1, Math.min(10, Number(el("prof-live-preview-fps").value) || 4));

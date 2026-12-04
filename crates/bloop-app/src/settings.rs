@@ -52,6 +52,7 @@ pub struct CaptureProfile {
     pub system_gain: f32,
     pub mic_gain: f32,
     pub preserve_stems: bool,
+    pub merge_audio_tracks: bool,
     pub record_preroll: bool,
 }
 
@@ -78,6 +79,7 @@ impl Default for CaptureProfile {
             system_gain: 1.0,
             mic_gain: 1.0,
             preserve_stems: false,
+            merge_audio_tracks: false,
             record_preroll: false,
         }
     }
@@ -663,6 +665,12 @@ pub const SETTINGS_HELP: &[HelpEntryDto] = &[
         caption: "Simple and Advanced are mutually exclusive so voice chat is never doubled into system audio.",
     },
     HelpEntryDto {
+        id: "merge_audio_tracks",
+        label: "Merge audio tracks in MKV",
+        tooltip: "Mixes all enabled audio sources into one track inside saved MKV clips using Default System / Mic Gain so media players play full audio without exporting to MP4.",
+        caption: "Off by default to keep separate tracks for export rebalancing. When on, MKV clips contain a single unified audio track ('Mix').",
+    },
+    HelpEntryDto {
         id: "live_preview",
         label: "Live preview thumbnail",
         tooltip: "Downscales the captured frame to 480×270 on GPU a few times per second so you can verify capture and colours.",
@@ -776,6 +784,7 @@ mod tests {
         let mut cfg = AppSettings::default_for_root(dir.join("clips"));
         cfg.profiles[0].replay_length_s = 9999; // clamped to 600
         cfg.profiles[0].keyframe_interval_s = 0; // clamped to 1
+        cfg.profiles[0].merge_audio_tracks = true;
         cfg.hotkeys.save_clip = "shift+ctrl+f9".to_string();
         cfg.exports.tiktok_reframe = TikTokReframe::BlurredBars;
 
@@ -783,11 +792,19 @@ mod tests {
         assert!(conflicts.is_empty());
         assert_eq!(cfg.profiles[0].replay_length_s, 600);
         assert_eq!(cfg.profiles[0].keyframe_interval_s, 1);
+        assert!(cfg.profiles[0].merge_audio_tracks);
         assert_eq!(cfg.hotkeys.save_clip, "Ctrl+Shift+F9");
 
         save_settings(&path, &cfg).expect("saves atomically");
         let loaded = load_settings(&path, &dir);
         assert_eq!(loaded, cfg);
+
+        // Legacy settings JSON without `merge_audio_tracks` defaults to `false`.
+        let legacy_path = dir.join("legacy-settings.json");
+        let legacy_json = r#"{"version":1,"active_profile_id":"default","profiles":[{"id":"default","name":"Default"}]}"#;
+        fs::write(&legacy_path, legacy_json).expect("write legacy");
+        let legacy_loaded = load_settings(&legacy_path, &dir);
+        assert!(!legacy_loaded.active_profile().merge_audio_tracks);
 
         let _ = fs::remove_dir_all(&dir);
     }

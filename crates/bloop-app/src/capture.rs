@@ -274,13 +274,17 @@ fn run_capture_thread(
     let sdr_white_nits = display.sdr_white_nits.unwrap_or(203.0);
 
     let mut audio_sources: Vec<Box<dyn AudioSource>> = Vec::new();
+    let mut audio_stem_gains: Vec<f32> = Vec::new();
     let mut deferred_notices: Vec<(String, String, bool)> = Vec::new();
 
     match config.audio_mode {
         AudioMixerMode::Simple => {
             if config.audio_system {
                 match WasapiAudioSource::open_system() {
-                    Ok(sys) => audio_sources.push(Box::new(sys)),
+                    Ok(sys) => {
+                        audio_sources.push(Box::new(sys));
+                        audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
+                    }
                     Err(err) => {
                         let _ = ready_tx.send(Err(format!("system loopback audio failed: {err}")));
                         return;
@@ -299,6 +303,7 @@ fn run_capture_thread(
                 if config.audio_system {
                     if let Ok(sys) = WasapiAudioSource::open_system() {
                         audio_sources.push(Box::new(sys));
+                        audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
                     }
                 }
             } else if config.audio_apps.is_empty() {
@@ -331,6 +336,7 @@ fn run_capture_thread(
                                 Ok(src) => {
                                     opened_pids.push(proc.pid);
                                     audio_sources.push(Box::new(src));
+                                    audio_stem_gains.push(1.0);
                                 }
                                 Err(_) => missing.push(format!("{} (open failed)", proc.name)),
                             }
@@ -354,7 +360,10 @@ fn run_capture_thread(
 
     if config.audio_mic {
         match WasapiAudioSource::open_mic() {
-            Ok(mic) => audio_sources.push(Box::new(mic)),
+            Ok(mic) => {
+                audio_sources.push(Box::new(mic));
+                audio_stem_gains.push(config.mic_gain.clamp(0.0, 2.0));
+            }
             Err(err) => {
                 let _ = ready_tx.send(Err(format!("microphone audio failed: {err}")));
                 return;
@@ -413,6 +422,8 @@ fn run_capture_thread(
             cap_fps: config.cap_fps,
             segment_ns: DEFAULT_SEGMENT_NS,
             record_preroll: config.record_preroll,
+            merge_audio_tracks: config.merge_audio_tracks,
+            audio_stem_gains,
         },
         parts,
     ) {
@@ -442,6 +453,7 @@ fn run_capture_thread(
         bitrate_mbps = config.bitrate_mbps,
         audio_system = config.audio_system,
         audio_mic = config.audio_mic,
+        merge_audio_tracks = config.merge_audio_tracks,
         "capture pipeline started"
     );
     if !gpu_priority_elevated {

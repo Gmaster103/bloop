@@ -292,6 +292,8 @@ fn run(args: Args) -> Result<(), ExitCode> {
             cap_fps: args.cap_fps,
             segment_ns: DEFAULT_SEGMENT_NS,
             record_preroll: false,
+            merge_audio_tracks: false,
+            audio_stem_gains: Vec::new(),
         },
         parts,
     )

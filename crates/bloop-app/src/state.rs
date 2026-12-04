@@ -167,6 +167,10 @@ fn default_live_preview_fps() -> u32 {
     4
 }
 
+fn default_gain_one() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CaptureStartConfigDto {
     pub display_id: u32,
@@ -190,6 +194,12 @@ pub struct CaptureStartConfigDto {
     pub audio_mode: AudioMixerMode,
     #[serde(default)]
     pub audio_apps: Vec<String>,
+    #[serde(default)]
+    pub merge_audio_tracks: bool,
+    #[serde(default = "default_gain_one")]
+    pub system_gain: f32,
+    #[serde(default = "default_gain_one")]
+    pub mic_gain: f32,
     #[serde(default)]
     pub record_preroll: bool,
     #[serde(default)]
@@ -868,9 +878,23 @@ impl AppState {
     }
 
     pub fn maybe_enqueue_auto_discord(&self, clip: &ClipRecord, sdr_white_nits: f32) {
-        let (enabled, plan, caps, curve, discord_dir, system_gain, mic_gain, preserve_stems) = {
+        let (
+            enabled,
+            plan,
+            caps,
+            curve,
+            discord_dir,
+            system_gain,
+            mic_gain,
+            preserve_stems,
+            already_merged,
+        ) = {
             let s = self.settings.lock().expect("settings lock");
             let p = s.active_profile();
+            let enabled_sources = match p.audio_mode {
+                AudioMixerMode::Simple => usize::from(p.audio_system) + usize::from(p.audio_mic),
+                AudioMixerMode::Advanced => p.audio_apps.len() + usize::from(p.audio_mic),
+            };
             (
                 s.exports.auto_discord_on_save,
                 s.exports.default_discord_plan,
@@ -880,6 +904,7 @@ impl AppState {
                 p.system_gain,
                 p.mic_gain,
                 p.preserve_stems,
+                p.merge_audio_tracks && enabled_sources >= 2,
             )
         };
         if !enabled {
@@ -925,7 +950,11 @@ impl AppState {
                 curve,
             },
             audio: AudioMixOptions {
-                stem_gains: vec![system_gain, mic_gain],
+                stem_gains: if already_merged {
+                    Vec::new()
+                } else {
+                    vec![system_gain, mic_gain]
+                },
                 preserve_stems,
                 audio_bitrate_bps: DEFAULT_AUDIO_BPS,
             },
@@ -1273,6 +1302,9 @@ impl AppState {
                 codec_preference: p.codec_preference,
                 audio_mode: p.audio_mode,
                 audio_apps: p.audio_apps.clone(),
+                merge_audio_tracks: p.merge_audio_tracks,
+                system_gain: p.system_gain,
+                mic_gain: p.mic_gain,
                 record_preroll: p.record_preroll,
                 live_preview: p.live_preview,
                 live_preview_fps: p.live_preview_fps,

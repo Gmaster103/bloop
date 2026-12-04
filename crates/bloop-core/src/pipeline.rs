@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use ffmpeg::Rational;
 use ffmpeg_next as ffmpeg;
 
-use crate::audio::{AudioSource, AudioSourceError, AudioStemEncoder, StemKind};
+use crate::audio::{AudioMixEncoder, AudioSource, AudioSourceError, AudioStemEncoder, StemKind};
 use crate::clock::{Counters, FrameClock, Verdict};
 use crate::color::ColorInfo;
 use crate::encode::{EncodeError, EncoderConfig, Frame, VideoEncoder};
@@ -378,13 +378,22 @@ pub struct PipelineConfig {
     pub segment_ns: i64,
     /// Whether starting a manual recording retains the preceding replay buffer (§7.3).
     pub record_preroll: bool,
+    /// When `true` and 2+ audio sources are active, mix all sources into a single Opus track (`"Mix"`).
+    pub merge_audio_tracks: bool,
+    /// Linear gain multiplier per audio source when `merge_audio_tracks` is enabled.
+    pub audio_stem_gains: Vec<f32>,
+}
+
+enum SessionAudio {
+    Separate(Vec<AudioStemEncoder>),
+    Mixed(AudioMixEncoder),
 }
 
 /// One encoding session: an encoder, optional audio stem encoders, the segment
 /// it is writing, and the colour space and dimensions both were built for.
 struct Session {
     encoder: Box<dyn VideoEncoder>,
-    audio_encoders: Vec<AudioStemEncoder>,
+    audio: SessionAudio,
     audio_configs: Vec<AudioStreamConfig>,
     pending_audio: Vec<ffmpeg::Packet>,
     writer: Box<dyn SegmentFile>,
@@ -964,7 +973,8 @@ impl Pipeline {
             return Ok(Vec::new());
         }
 
-        let mut packets = Vec::new();
+        let mut drained_per_stem: Vec<(usize, Vec<crate::audio::AudioChunk>)> =
+            Vec::with_capacity(self.audio.len());
         for (idx, slot) in self.audio.iter_mut().enumerate() {
             if !slot.active {
                 let due = match horizon_ns {
@@ -1009,23 +1019,46 @@ impl Pipeline {
             } else {
                 Vec::new()
             };
+            drained_per_stem.push((idx, drained));
+        }
 
-            let Some(session) = self.session.as_mut() else {
-                continue;
-            };
-            let encoder = &mut session.audio_encoders[idx];
-            for chunk in drained {
-                encoder.push_chunk(&chunk).map_err(PipelineError::Encoder)?;
+        let Some(session) = self.session.as_mut() else {
+            return Ok(Vec::new());
+        };
+
+        let mut packets = Vec::new();
+        match &mut session.audio {
+            SessionAudio::Separate(encoders) => {
+                for (idx, drained) in drained_per_stem {
+                    let encoder = &mut encoders[idx];
+                    for chunk in drained {
+                        encoder.push_chunk(&chunk).map_err(PipelineError::Encoder)?;
+                    }
+                    if let Some(ts) = horizon_ns {
+                        encoder.advance_to(ts).map_err(PipelineError::Encoder)?;
+                    }
+                    encoder
+                        .drain_into(&mut |pkt| {
+                            packets.push(pkt.clone());
+                            Ok(())
+                        })
+                        .map_err(PipelineError::Encoder)?;
+                }
             }
-            if let Some(ts) = horizon_ns {
-                encoder.advance_to(ts).map_err(PipelineError::Encoder)?;
+            SessionAudio::Mixed(mixer) => {
+                for (idx, drained) in drained_per_stem {
+                    for chunk in drained {
+                        mixer.push_chunk_deferred(idx, &chunk);
+                    }
+                }
+                mixer.advance_to(horizon_ns).map_err(PipelineError::Encoder)?;
+                mixer
+                    .drain_into(&mut |pkt| {
+                        packets.push(pkt.clone());
+                        Ok(())
+                    })
+                    .map_err(PipelineError::Encoder)?;
             }
-            encoder
-                .drain_into(&mut |pkt| {
-                    packets.push(pkt.clone());
-                    Ok(())
-                })
-                .map_err(PipelineError::Encoder)?;
         }
 
         if packets.len() > 1 {
@@ -1279,19 +1312,41 @@ impl Pipeline {
         };
         let encoder = (self.encoder_factory)(&config).map_err(PipelineError::Encoder)?;
 
-        let mut audio_encoders = Vec::with_capacity(self.audio.len());
-        let mut audio_configs = Vec::with_capacity(self.audio.len());
-        for (idx, slot) in self.audio.iter().enumerate() {
-            let mut enc = AudioStemEncoder::new(slot.source.kind().clone(), idx + 1)
-                .map_err(PipelineError::Encoder)?;
-            enc.start_session(frame.pts_ns);
-            audio_configs.push(AudioStreamConfig {
-                title: enc.kind().label().to_string(),
-                params: enc.stream_params().clone(),
-                time_base: enc.time_base(),
-            });
-            audio_encoders.push(enc);
-        }
+        let (session_audio, audio_configs) = if self.cfg.merge_audio_tracks && self.audio.len() >= 2
+        {
+            let stems = self
+                .audio
+                .iter()
+                .enumerate()
+                .map(|(idx, slot)| {
+                    let gain = self.cfg.audio_stem_gains.get(idx).copied().unwrap_or(1.0);
+                    (slot.source.kind().clone(), gain)
+                })
+                .collect();
+            let mut mixer = AudioMixEncoder::new(stems, 1).map_err(PipelineError::Encoder)?;
+            mixer.start_session(frame.pts_ns);
+            let cfg = AudioStreamConfig {
+                title: mixer.title().to_string(),
+                params: mixer.stream_params().clone(),
+                time_base: mixer.time_base(),
+            };
+            (SessionAudio::Mixed(mixer), vec![cfg])
+        } else {
+            let mut audio_encoders = Vec::with_capacity(self.audio.len());
+            let mut audio_configs = Vec::with_capacity(self.audio.len());
+            for (idx, slot) in self.audio.iter().enumerate() {
+                let mut enc = AudioStemEncoder::new(slot.source.kind().clone(), idx + 1)
+                    .map_err(PipelineError::Encoder)?;
+                enc.start_session(frame.pts_ns);
+                audio_configs.push(AudioStreamConfig {
+                    title: enc.kind().label().to_string(),
+                    params: enc.stream_params().clone(),
+                    time_base: enc.time_base(),
+                });
+                audio_encoders.push(enc);
+            }
+            (SessionAudio::Separate(audio_encoders), audio_configs)
+        };
 
         let path = self.segment_path();
         let mux = MuxConfig {
@@ -1304,7 +1359,7 @@ impl Pipeline {
 
         self.session = Some(Session {
             encoder,
-            audio_encoders,
+            audio: session_audio,
             audio_configs,
             pending_audio: Vec::new(),
             writer,

@@ -312,6 +312,8 @@ fn pipeline_muxes_multiple_stems_rotates_and_saves_playable_mkv() {
             cap_fps: None,
             segment_ns: 2 * SEC, // Forces a mid-run segment rotation at t=2s.
             record_preroll: false,
+            merge_audio_tracks: false,
+            audio_stem_gains: Vec::new(),
         },
         parts,
     )
@@ -463,6 +465,8 @@ fn device_loss_pads_silence_and_restores_without_stopping_capture() {
             cap_fps: None,
             segment_ns: 10 * SEC,
             record_preroll: false,
+            merge_audio_tracks: false,
+            audio_stem_gains: Vec::new(),
         },
         parts,
     )
@@ -502,6 +506,365 @@ fn device_loss_pads_silence_and_restores_without_stopping_capture() {
             sidecar_dir: None,
         })
         .expect("save succeeds after device loss");
+
+    let decode = Command::new(ffmpeg())
+        .args(["-v", "error", "-i"])
+        .arg(&saved.path)
+        .args(["-f", "null", "-"])
+        .output()
+        .expect("run ffmpeg decode");
+    assert_eq!(decode.status.code(), Some(0));
+    assert!(
+        decode.stderr.is_empty(),
+        "decode errors after device loss: {}",
+        String::from_utf8_lossy(&decode.stderr)
+    );
+}
+
+fn goertzel_magnitude(samples: &[f32], sample_rate: f64, target_hz: f64) -> f64 {
+    let n = samples.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let omega = 2.0 * std::f64::consts::PI * target_hz / sample_rate;
+    let coeff = 2.0 * omega.cos();
+    let mut s_prev = 0.0_f64;
+    let mut s_prev2 = 0.0_f64;
+    for &x in samples {
+        let s = f64::from(x) + coeff * s_prev - s_prev2;
+        s_prev2 = s_prev;
+        s_prev = s;
+    }
+    let power = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2;
+    power.max(0.0).sqrt() / n as f64
+}
+
+#[test]
+fn pipeline_merges_multiple_stems_into_single_playable_mkv() {
+    let dir = workdir("merged-multi-stem");
+    let src_mkv = dir.join("src.mkv");
+    generate_video_source(&src_mkv);
+    let loaded = load_video_packets(&src_mkv);
+    let color = ColorInfo::hdr_pq_2020(1000.0);
+
+    let frame_source = ReplayFrameSource::new(color, &loaded.packets);
+    let frame_count = loaded.packets.len();
+    let params = loaded.params.clone();
+    let video_packets: VecDeque<ffmpeg_next::Packet> =
+        loaded.packets.into_iter().map(|(pkt, _)| pkt).collect();
+
+    let sys_ctrl = Arc::new(Mutex::new(MockControl::default()));
+    let mic_ctrl = Arc::new(Mutex::new(MockControl::default()));
+    for i in 0..frame_count {
+        let pts_ns = i as i64 * NS_PER_SEC / 30;
+        if i.is_multiple_of(3) {
+            sys_ctrl
+                .lock()
+                .unwrap()
+                .scripted
+                .push_back(Ok(vec![tone_chunk(pts_ns, 100, 440.0)]));
+            mic_ctrl
+                .lock()
+                .unwrap()
+                .scripted
+                .push_back(Ok(vec![tone_chunk(pts_ns, 100, 880.0)]));
+        } else {
+            sys_ctrl.lock().unwrap().scripted.push_back(Ok(Vec::new()));
+            mic_ctrl.lock().unwrap().scripted.push_back(Ok(Vec::new()));
+        }
+    }
+
+    let video_cell = Arc::new(Mutex::new(Some((params, video_packets))));
+    let parts = PipelineParts {
+        source: Box::new(frame_source),
+        audio_sources: vec![
+            Box::new(ScriptedAudioSource {
+                kind: StemKind::System,
+                ctrl: Arc::clone(&sys_ctrl),
+            }),
+            Box::new(ScriptedAudioSource {
+                kind: StemKind::Mic,
+                ctrl: Arc::clone(&mic_ctrl),
+            }),
+        ],
+        encoder_factory: Box::new(move |_cfg: &EncoderConfig| {
+            let (params, packets) = video_cell
+                .lock()
+                .unwrap()
+                .take()
+                .expect("single session expected");
+            Ok(Box::new(ReplayEncoder {
+                params,
+                packets,
+                pending: Vec::new(),
+            }) as Box<dyn VideoEncoder>)
+        }),
+        segment_factory: Box::new(|path: &Path, cfg: &MuxConfig| {
+            Ok(
+                Box::new(SegmentWriter::create(path.to_path_buf(), cfg.clone())?)
+                    as Box<dyn SegmentFile>,
+            )
+        }),
+        saver: Box::new(save_clip),
+    };
+
+    let mut pipeline = Pipeline::start(
+        PipelineConfig {
+            display_id: 0,
+            replay_ns: 10 * SEC,
+            output_dir: dir.join("clips"),
+            sidecar_dir: None,
+            buffer_dir: dir.join("buffer"),
+            keyframe_interval_s: 1,
+            bitrate_bps: 8_000_000,
+            cap_fps: None,
+            segment_ns: 2 * SEC,
+            record_preroll: false,
+            merge_audio_tracks: true,
+            audio_stem_gains: vec![1.0, 1.0],
+        },
+        parts,
+    )
+    .expect("pipeline starts");
+
+    for _ in 0..90 {
+        assert_eq!(pipeline.tick().expect("tick succeeds"), TickOutcome::Delivered);
+    }
+
+    let clip_one = pipeline
+        .save_now(&SaveRequest {
+            replay_ns: 10 * SEC,
+            dest_dir: dir.join("clips"),
+            filename_stem: "merged-first".to_string(),
+            sidecar_dir: None,
+        })
+        .expect("first save succeeds");
+
+    for _ in 90..frame_count {
+        assert_eq!(
+            pipeline.tick().expect("post-save tick succeeds"),
+            TickOutcome::Delivered
+        );
+    }
+
+    let clip_two = pipeline
+        .save_now(&SaveRequest {
+            replay_ns: 10 * SEC,
+            dest_dir: dir.join("clips"),
+            filename_stem: "merged-second".to_string(),
+            sidecar_dir: None,
+        })
+        .expect("second save succeeds");
+
+    for clip in [&clip_one, &clip_two] {
+        let probe = Command::new(ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-show_streams",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&clip.path)
+            .output()
+            .expect("run ffprobe");
+        assert!(probe.status.success());
+        let text = String::from_utf8_lossy(&probe.stdout);
+        let codecs: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("codec_name="))
+            .collect();
+        assert_eq!(codecs, vec!["hevc", "opus"]);
+        assert!(text.contains("TAG:title=Mix"));
+
+        let decode = Command::new(ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&clip.path)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("run ffmpeg decode");
+        assert_eq!(decode.status.code(), Some(0));
+        assert!(
+            decode.stderr.is_empty(),
+            "decode errors on {}: {}",
+            clip.path.display(),
+            String::from_utf8_lossy(&decode.stderr)
+        );
+    }
+
+    let pcm_out = Command::new(ffmpeg())
+        .args(["-v", "error", "-i"])
+        .arg(&clip_two.path)
+        .args(["-f", "f32le", "-ac", "1", "-ar", "48000", "pipe:1"])
+        .output()
+        .expect("decode merged audio to f32le");
+    assert!(pcm_out.status.success());
+    let samples: Vec<f32> = pcm_out
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    assert!(!samples.is_empty(), "decoded merged audio should not be empty");
+    let mag_440 = goertzel_magnitude(&samples, 48_000.0, 440.0);
+    let mag_880 = goertzel_magnitude(&samples, 48_000.0, 880.0);
+    let mag_660 = goertzel_magnitude(&samples, 48_000.0, 660.0);
+    assert!(
+        mag_440 > 0.02 && mag_880 > 0.02,
+        "expected both 440Hz ({mag_440}) and 880Hz ({mag_880}) in merged audio (noise floor 660Hz={mag_660})"
+    );
+    assert!(
+        mag_440 > mag_660 * 5.0 && mag_880 > mag_660 * 5.0,
+        "expected tones well above noise floor: 440Hz={mag_440}, 880Hz={mag_880}, 660Hz={mag_660}"
+    );
+}
+
+#[test]
+fn merged_audio_survives_single_stem_device_loss() {
+    let dir = workdir("merged-device-loss");
+    let src_mkv = dir.join("src.mkv");
+    generate_video_source(&src_mkv);
+    let loaded = load_video_packets(&src_mkv);
+    let color = ColorInfo::hdr_pq_2020(1000.0);
+
+    let frame_source = ReplayFrameSource::new(color, &loaded.packets);
+    let frame_count = loaded.packets.len();
+    let params = loaded.params.clone();
+    let video_packets: VecDeque<ffmpeg_next::Packet> =
+        loaded.packets.into_iter().map(|(pkt, _)| pkt).collect();
+
+    let sys_ctrl = Arc::new(Mutex::new(MockControl::default()));
+    let mic_ctrl = Arc::new(Mutex::new(MockControl {
+        reconnect_succeeds: true,
+        ..MockControl::default()
+    }));
+
+    for i in 0..frame_count {
+        let pts_ns = i as i64 * NS_PER_SEC / 30;
+        if i.is_multiple_of(3) {
+            sys_ctrl
+                .lock()
+                .unwrap()
+                .scripted
+                .push_back(Ok(vec![tone_chunk(pts_ns, 100, 440.0)]));
+        } else {
+            sys_ctrl.lock().unwrap().scripted.push_back(Ok(Vec::new()));
+        }
+
+        let mut guard = mic_ctrl.lock().unwrap();
+        if i == 30 {
+            guard.scripted.push_back(Err(AudioSourceError::DeviceLost));
+        } else if !(30..75).contains(&i) {
+            if i.is_multiple_of(3) {
+                guard
+                    .scripted
+                    .push_back(Ok(vec![tone_chunk(pts_ns, 100, 880.0)]));
+            } else {
+                guard.scripted.push_back(Ok(Vec::new()));
+            }
+        } else {
+            guard.scripted.push_back(Ok(Vec::new()));
+        }
+    }
+
+    let video_cell = Arc::new(Mutex::new(Some((params, video_packets))));
+    let parts = PipelineParts {
+        source: Box::new(frame_source),
+        audio_sources: vec![
+            Box::new(ScriptedAudioSource {
+                kind: StemKind::System,
+                ctrl: Arc::clone(&sys_ctrl),
+            }),
+            Box::new(ScriptedAudioSource {
+                kind: StemKind::Mic,
+                ctrl: Arc::clone(&mic_ctrl),
+            }),
+        ],
+        encoder_factory: Box::new(move |_cfg: &EncoderConfig| {
+            let (params, packets) = video_cell
+                .lock()
+                .unwrap()
+                .take()
+                .expect("single session expected");
+            Ok(Box::new(ReplayEncoder {
+                params,
+                packets,
+                pending: Vec::new(),
+            }) as Box<dyn VideoEncoder>)
+        }),
+        segment_factory: Box::new(|path: &Path, cfg: &MuxConfig| {
+            Ok(
+                Box::new(SegmentWriter::create(path.to_path_buf(), cfg.clone())?)
+                    as Box<dyn SegmentFile>,
+            )
+        }),
+        saver: Box::new(save_clip),
+    };
+
+    let mut pipeline = Pipeline::start(
+        PipelineConfig {
+            display_id: 0,
+            replay_ns: 10 * SEC,
+            output_dir: dir.join("clips"),
+            sidecar_dir: None,
+            buffer_dir: dir.join("buffer"),
+            keyframe_interval_s: 1,
+            bitrate_bps: 8_000_000,
+            cap_fps: None,
+            segment_ns: 10 * SEC,
+            record_preroll: false,
+            merge_audio_tracks: true,
+            audio_stem_gains: vec![1.0, 1.0],
+        },
+        parts,
+    )
+    .expect("pipeline starts");
+
+    let mut events = Vec::new();
+    for i in 0..frame_count {
+        if i == 60 {
+            mic_ctrl.lock().unwrap().reconnect_succeeds = true;
+        } else if i == 30 {
+            mic_ctrl.lock().unwrap().reconnect_succeeds = false;
+        }
+        let outcome = pipeline
+            .tick()
+            .expect("device loss must never fail merged-audio pipeline");
+        assert_eq!(outcome, TickOutcome::Delivered);
+        assert!(matches!(pipeline.state(), State::Buffering));
+        events.extend(pipeline.take_audio_events());
+    }
+
+    assert!(events.contains(&AudioEvent::DeviceLost(StemKind::Mic)));
+    assert!(events.contains(&AudioEvent::Restored(StemKind::Mic)));
+
+    let saved = pipeline
+        .save_now(&SaveRequest {
+            replay_ns: 10 * SEC,
+            dest_dir: dir.join("clips"),
+            filename_stem: "merged-recovered".to_string(),
+            sidecar_dir: None,
+        })
+        .expect("save succeeds after device loss");
+
+    let probe = Command::new(ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_streams",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(&saved.path)
+        .output()
+        .expect("run ffprobe");
+    assert!(probe.status.success());
+    let text = String::from_utf8_lossy(&probe.stdout);
+    let codecs: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("codec_name="))
+        .collect();
+    assert_eq!(codecs, vec!["hevc", "opus"]);
+    assert!(text.contains("TAG:title=Mix"));
 
     let decode = Command::new(ffmpeg())
         .args(["-v", "error", "-i"])

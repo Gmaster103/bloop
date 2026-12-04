@@ -995,13 +995,19 @@
                 <div class="field-grid-2">
                   <div class="field-col">
                     <label for="prof-system-gain">Default System Gain (%)</label>
-                    <input id="prof-system-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default System stem gain applied by Auto-Discord exports." />
+                    <input id="prof-system-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default System stem gain applied to merged MKV tracks and Auto-Discord exports." />
                   </div>
                   <div class="field-col">
                     <label for="prof-mic-gain">Default Mic Gain (%)</label>
-                    <input id="prof-mic-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default Mic stem gain applied by Auto-Discord exports." />
+                    <input id="prof-mic-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default Mic stem gain applied to merged MKV tracks and Auto-Discord exports." />
                   </div>
                 </div>
+
+                <label class="checkbox-row" data-tooltip="Mix all enabled audio sources into a single track inside saved MKV clips so media players play full audio without exporting to MP4.">
+                  <input type="checkbox" id="prof-merge-audio-tracks" />
+                  <span>Merge audio tracks into a single track in MKV clips</span>
+                </label>
+                <p class="setting-caption">Off by default to keep separate tracks for export rebalancing. When on, enabled audio sources are mixed using Default System / Mic Gain so MKV clips play full audio directly without exporting to MP4. Applies the next time buffering starts.</p>
 
                 <label class="checkbox-row" data-tooltip="Include the preceding replay buffer when starting a continuous recording.">
                   <input type="checkbox" id="prof-record-preroll" />
