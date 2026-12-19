@@ -3085,7 +3085,8 @@ function loadEditingProfileFields() {
   el("prof-audio-system").checked = !!p.audio_system;
   el("prof-audio-mic").checked = !!p.audio_mic;
   el("prof-audio-exclude-input").value = p.excluded_audio_app || "";
-  populateExcludeAppSelect(p.excluded_audio_app || "");
+  if (el("prof-audio-exclude-search")) el("prof-audio-exclude-search").value = "";
+  renderExcludeAppPicker();
   populateAudioDeviceSelects(p.system_device_id || "", p.mic_device_id || "");
   el("prof-system-gain").value = String(Math.round((p.system_gain ?? 1) * 100));
   el("prof-mic-gain").value = String(Math.round((p.mic_gain ?? 1) * 100));
@@ -3295,60 +3296,249 @@ function renderDraftAudioApps(profile) {
   }
 }
 
+const COMMON_EXCLUDE_APPS = [
+  { exe: "spotify.exe", name: "Spotify" },
+  { exe: "discord.exe", name: "Discord" },
+  { exe: "chrome.exe", name: "Google Chrome" },
+  { exe: "msedge.exe", name: "Microsoft Edge" },
+  { exe: "firefox.exe", name: "Firefox" },
+  { exe: "brave.exe", name: "Brave" },
+  { exe: "opera.exe", name: "Opera" },
+  { exe: "vlc.exe", name: "VLC" },
+];
+
 function normalizeExeInput(raw) {
   const trimmed = (raw || "").trim().toLowerCase();
   if (!trimmed) return "";
-  return trimmed.endsWith(".exe") ? trimmed : `${trimmed}.exe`;
+  const base = trimmed.split(/[\\/]/).pop() || trimmed;
+  if (!base) return "";
+  return base.endsWith(".exe") ? base : `${base}.exe`;
 }
 
-function populateExcludeAppSelect(currentExe) {
-  const sel = el("prof-audio-exclude-select");
-  const statusEl = el("prof-audio-exclude-status");
-  if (!sel) return;
-
-  const normalized = normalizeExeInput(currentExe);
-  const runningMap = new Map();
+function getExcludeAppCandidates() {
+  const apps = state.audioProcesses?.apps;
+  if (Array.isArray(apps) && apps.length > 0) {
+    return apps;
+  }
+  const seen = new Set();
+  const fallback = [];
   for (const proc of state.audioProcesses?.processes || []) {
     const exe = normalizeExeInput(proc.name);
-    if (exe && !runningMap.has(exe)) {
-      runningMap.set(exe, proc.name);
-    }
+    if (!exe || seen.has(exe)) continue;
+    seen.add(exe);
+    fallback.push({
+      exe_name: exe,
+      display_name: proc.name,
+      pid: proc.pid,
+      has_audio_session: false,
+      has_window: false,
+    });
   }
+  return fallback;
+}
 
-  sel.innerHTML = "";
-  const noneOpt = document.createElement("option");
-  noneOpt.value = "";
-  noneOpt.textContent = "None (capture full System audio)";
-  sel.appendChild(noneOpt);
-
-  const isRunning = normalized && runningMap.has(normalized);
-  if (normalized && !isRunning) {
-    const savedOpt = document.createElement("option");
-    savedOpt.value = normalized;
-    savedOpt.textContent = `${normalized} (not running — will hot-switch)`;
-    sel.appendChild(savedOpt);
+function setExcludedAudioApp(rawExe) {
+  const norm = normalizeExeInput(rawExe);
+  const input = el("prof-audio-exclude-input");
+  if (input) input.value = norm;
+  const p = state.draftSettings?.profiles?.find((item) => item.id === state.editingProfileId);
+  if (p) {
+    p.excluded_audio_app = norm || null;
   }
-
-  for (const [exe, displayName] of runningMap.entries()) {
-    const opt = document.createElement("option");
-    opt.value = exe;
-    opt.textContent = `${displayName} (${exe} · running)`;
-    sel.appendChild(opt);
+  const search = el("prof-audio-exclude-search");
+  if (search && norm) {
+    search.value = "";
   }
+  renderExcludeAppPicker();
+}
 
-  sel.value = normalized;
+function resolveFriendlyExcludeName(exe, candidates) {
+  const found = candidates.find((c) => c.exe_name === exe);
+  if (found) return found.display_name;
+  const common = COMMON_EXCLUDE_APPS.find((c) => c.exe === exe);
+  if (common) return common.name;
+  return exe.replace(/\.exe$/i, "");
+}
 
-  if (statusEl) {
-    if (!normalized) {
-      statusEl.textContent = "";
-      statusEl.classList.add("hidden");
-    } else if (isRunning) {
-      statusEl.textContent = `${normalized} is running now — its root process tree will be excluded.`;
-      statusEl.classList.remove("hidden");
+function renderExcludeAppPicker() {
+  const selectedEl = el("prof-audio-exclude-selected");
+  const listEl = el("prof-audio-exclude-list");
+  if (!selectedEl || !listEl) return;
+
+  const candidates = getExcludeAppCandidates();
+  const selectedExe = normalizeExeInput(el("prof-audio-exclude-input")?.value || "");
+  const rawSearch = (el("prof-audio-exclude-search")?.value || "").trim();
+  const query = rawSearch.toLowerCase();
+  const showBg = !!el("chk-prof-exclude-show-bg")?.checked;
+
+  // 1. Current selection card
+  selectedEl.innerHTML = "";
+  if (!selectedExe) {
+    const empty = document.createElement("span");
+    empty.className = "exclude-selected-empty";
+    empty.textContent = "No app excluded — capturing full System audio.";
+    selectedEl.appendChild(empty);
+  } else {
+    const matched = candidates.find((c) => c.exe_name === selectedExe);
+    const info = document.createElement("div");
+    info.className = "exclude-selected-info";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "exclude-selected-title-row";
+
+    const name = document.createElement("span");
+    name.className = "exclude-selected-name";
+    name.textContent = resolveFriendlyExcludeName(selectedExe, candidates);
+
+    const pill = document.createElement("span");
+    if (matched?.has_audio_session) {
+      pill.className = "exclude-status-pill is-audio";
+      pill.textContent = "Audio active";
+    } else if (matched) {
+      pill.className = "exclude-status-pill is-running";
+      pill.textContent = "Running";
     } else {
-      statusEl.textContent = `${normalized} is not running — System loopback will auto hot-switch when it launches.`;
-      statusEl.classList.remove("hidden");
+      pill.className = "exclude-status-pill is-waiting";
+      pill.textContent = "Not running · auto hot-switch";
     }
+
+    titleRow.appendChild(name);
+    titleRow.appendChild(pill);
+
+    const exeSpan = document.createElement("span");
+    exeSpan.className = "exclude-selected-exe";
+    exeSpan.textContent = selectedExe;
+
+    info.appendChild(titleRow);
+    info.appendChild(exeSpan);
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.id = "btn-prof-clear-exclude-app";
+    clearBtn.className = "btn btn-ghost btn-xs";
+    clearBtn.textContent = "✕ Clear";
+    clearBtn.addEventListener("click", () => setExcludedAudioApp(""));
+
+    selectedEl.appendChild(info);
+    selectedEl.appendChild(clearBtn);
+  }
+
+  // 2. Filtered grouped list
+  listEl.innerHTML = "";
+  const matchesQuery = (displayName, exe) =>
+    !query ||
+    displayName.toLowerCase().includes(query) ||
+    exe.toLowerCase().includes(query);
+
+  const audioApps = candidates.filter(
+    (c) => c.has_audio_session && matchesQuery(c.display_name, c.exe_name)
+  );
+  const openApps = candidates.filter(
+    (c) => !c.has_audio_session && c.has_window && matchesQuery(c.display_name, c.exe_name)
+  );
+  const bgApps = candidates.filter(
+    (c) => !c.has_audio_session && !c.has_window && matchesQuery(c.display_name, c.exe_name)
+  );
+  const listedExes = new Set([...audioApps, ...openApps, ...bgApps].map((c) => c.exe_name));
+
+  const appendGroupLabel = (text) => {
+    const label = document.createElement("div");
+    label.className = "exclude-group-label";
+    label.textContent = text;
+    listEl.appendChild(label);
+  };
+
+  const appendAppRow = (app, badgeText = null, badgeClass = "") => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.role = "option";
+    const isSelected = app.exe_name === selectedExe;
+    btn.className = `exclude-app-row${isSelected ? " is-selected" : ""}`;
+    btn.setAttribute("aria-selected", String(isSelected));
+
+    const main = document.createElement("div");
+    main.className = "exclude-app-row-main";
+
+    const name = document.createElement("span");
+    name.className = "exclude-app-name";
+    name.textContent = app.display_name;
+    main.appendChild(name);
+
+    const exe = document.createElement("span");
+    exe.className = "exclude-app-exe";
+    exe.textContent = app.exe_name;
+    main.appendChild(exe);
+
+    btn.appendChild(main);
+
+    if (badgeText) {
+      const badge = document.createElement("span");
+      badge.className = `exclude-status-pill ${badgeClass}`;
+      badge.textContent = badgeText;
+      btn.appendChild(badge);
+    }
+
+    btn.addEventListener("click", () => setExcludedAudioApp(app.exe_name));
+    listEl.appendChild(btn);
+  };
+
+  // Custom entry row when search looks like an exe/app not already listed
+  const customExe = query ? normalizeExeInput(rawSearch) : "";
+  if (customExe && !listedExes.has(customExe) && !COMMON_EXCLUDE_APPS.some((c) => c.exe === customExe)) {
+    appendAppRow(
+      { exe_name: customExe, display_name: `Use "${customExe}"` },
+      "Auto hot-switch",
+      "is-waiting"
+    );
+  }
+
+  if (audioApps.length > 0) {
+    appendGroupLabel("Active Audio");
+    for (const app of audioApps) {
+      appendAppRow(app, "Audio", "is-audio");
+    }
+  }
+
+  if (openApps.length > 0) {
+    appendGroupLabel("Open Apps");
+    for (const app of openApps) {
+      appendAppRow(app, "Open", "is-running");
+    }
+  }
+
+  const commonFiltered = COMMON_EXCLUDE_APPS.filter(
+    (c) => !listedExes.has(c.exe) && matchesQuery(c.name, c.exe)
+  );
+  if (commonFiltered.length > 0) {
+    appendGroupLabel("Common Apps");
+    const chips = document.createElement("div");
+    chips.className = "exclude-quick-chips";
+    for (const item of commonFiltered) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      const isSelected = item.exe === selectedExe;
+      chip.className = `exclude-quick-chip${isSelected ? " is-selected" : ""}`;
+      chip.textContent = item.name;
+      chip.title = item.exe;
+      chip.addEventListener("click", () => setExcludedAudioApp(item.exe));
+      chips.appendChild(chip);
+    }
+    listEl.appendChild(chips);
+  }
+
+  if ((showBg || query) && bgApps.length > 0) {
+    appendGroupLabel("Background Processes");
+    for (const app of bgApps) {
+      appendAppRow(app);
+    }
+  }
+
+  if (listEl.children.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "setting-caption";
+    empty.style.padding = "6px 8px";
+    empty.textContent = "No matching apps found.";
+    listEl.appendChild(empty);
   }
 }
 
@@ -3370,12 +3560,7 @@ async function refreshAudioProcessesList() {
         appSel.appendChild(opt);
       }
     }
-    const currentExcl =
-      el("prof-audio-exclude-input")?.value ??
-      state.draftSettings?.profiles?.find((item) => item.id === state.editingProfileId)
-        ?.excluded_audio_app ??
-      "";
-    populateExcludeAppSelect(currentExcl);
+    renderExcludeAppPicker();
     el("prof-audio-win11-note").textContent = dto.supported
       ? "Per-app stems replace system loopback so Discord voice chat is never recorded twice."
       : "Per-app audio requires Windows 11 build 20348+ — will fall back to System loopback on this OS.";
@@ -3704,18 +3889,28 @@ function bindSettingsEvents() {
   el("prof-mic-device").addEventListener("change", syncAudioMeter);
   el("btn-audio-refresh-devices").addEventListener("click", refreshAudioDevicesList);
   el("btn-prof-refresh-exclude-apps").addEventListener("click", refreshAudioProcessesList);
-  el("prof-audio-exclude-select").addEventListener("change", (e) => {
-    const chosen = e.target.value;
-    el("prof-audio-exclude-input").value = chosen;
-    populateExcludeAppSelect(chosen);
+  el("btn-prof-browse-exclude-app").addEventListener("click", async () => {
+    try {
+      const exe = await invoke("pick_exe_file");
+      if (exe) setExcludedAudioApp(exe);
+    } catch (err) {
+      showToast("Browse failed", String(err), { error: true });
+    }
   });
-  el("prof-audio-exclude-input").addEventListener("input", (e) => {
-    populateExcludeAppSelect(e.target.value);
+  el("prof-audio-exclude-search").addEventListener("input", renderExcludeAppPicker);
+  el("prof-audio-exclude-search").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const firstRow = el("prof-audio-exclude-list")?.querySelector(".exclude-app-row");
+      if (firstRow) {
+        firstRow.click();
+      } else {
+        const val = e.target.value.trim();
+        if (val) setExcludedAudioApp(val);
+      }
+    }
   });
-  el("btn-prof-clear-exclude-app").addEventListener("click", () => {
-    el("prof-audio-exclude-input").value = "";
-    populateExcludeAppSelect("");
-  });
+  el("chk-prof-exclude-show-bg").addEventListener("change", renderExcludeAppPicker);
   el("set-auto-discord").addEventListener("change", syncAutoCopyAutoDiscordUi);
   el("set-sound-cues-volume").addEventListener("input", (e) => {
     const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));

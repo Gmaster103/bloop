@@ -21,15 +21,16 @@ use bloop_core::audio::{AudioChunk, AudioSource, AudioSourceError, StemKind};
 use windows::core::{implement, Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    CloseHandle, E_NOINTERFACE, E_POINTER, HANDLE, MAX_PATH, WAIT_OBJECT_0,
+    CloseHandle, E_NOINTERFACE, E_POINTER, HANDLE, MAX_PATH, S_OK, WAIT_OBJECT_0,
 };
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, ActivateAudioInterfaceAsync, EDataFlow,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     DEVICE_STATE_ACTIVE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
@@ -138,6 +139,63 @@ impl CaptureTarget {
             | CaptureTarget::ProcessLoopback { label, .. } => label.as_str(),
         }
     }
+}
+
+/// Enumerate PIDs that currently own a Windows audio session (Volume Mixer)
+/// on any active render endpoint, excluding System Sounds and this process.
+pub fn active_audio_session_pids() -> std::collections::HashSet<u32> {
+    let mut pids = std::collections::HashSet::new();
+    let self_pid = std::process::id();
+
+    // SAFETY: initializes COM MTA on this thread if not already initialized.
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let com_owned = com_hr.is_ok();
+
+    let _ = (|| -> Option<()> {
+        // SAFETY: creates the system MMDeviceEnumerator COM object.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+        let collection =
+            unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }.ok()?;
+        let dev_count = unsafe { collection.GetCount() }.unwrap_or(0);
+        for dev_idx in 0..dev_count {
+            let Ok(device) = (unsafe { collection.Item(dev_idx) }) else {
+                continue;
+            };
+            let Ok(manager): windows::core::Result<IAudioSessionManager2> =
+                (unsafe { device.Activate(CLSCTX_ALL, None) })
+            else {
+                continue;
+            };
+            let Ok(sessions) = (unsafe { manager.GetSessionEnumerator() }) else {
+                continue;
+            };
+            let sess_count = unsafe { sessions.GetCount() }.unwrap_or(0);
+            for sess_idx in 0..sess_count {
+                let Ok(ctrl) = (unsafe { sessions.GetSession(sess_idx) }) else {
+                    continue;
+                };
+                let Ok(ctrl2): windows::core::Result<IAudioSessionControl2> = ctrl.cast() else {
+                    continue;
+                };
+                if unsafe { ctrl2.IsSystemSoundsSession() } == S_OK {
+                    continue;
+                }
+                if let Ok(pid) = unsafe { ctrl2.GetProcessId() } {
+                    if pid != 0 && pid != self_pid {
+                        pids.insert(pid);
+                    }
+                }
+            }
+        }
+        Some(())
+    })();
+
+    if com_owned {
+        // SAFETY: balanced with `CoInitializeEx` above on this exact thread.
+        unsafe { CoUninitialize() };
+    }
+    pids
 }
 
 /// Enumerate active Windows render (output) and capture (input) WASAPI endpoints.

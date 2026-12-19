@@ -23,6 +23,10 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
+use crate::active_app::{
+    cleaned_exe_stem, friendly_display_name, is_ignored_process, list_visible_window_pids,
+};
+use crate::audio_capture::active_audio_session_pids;
 use crate::PlatformError;
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -316,6 +320,116 @@ pub fn find_root_process_pid(exe_name: &str) -> Option<u32> {
     select_root_process_pid(&entries, exe_name)
 }
 
+/// Friendly summary of an application candidate for `Exclude 1 App` selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioAppCandidate {
+    pub exe_name: String,
+    pub display_name: String,
+    pub pid: u32,
+    pub has_audio_session: bool,
+    pub has_window: bool,
+}
+
+fn sort_audio_app_candidates(candidates: &mut [AudioAppCandidate]) {
+    candidates.sort_by(|a, b| {
+        b.has_audio_session
+            .cmp(&a.has_audio_session)
+            .then_with(|| b.has_window.cmp(&a.has_window))
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.exe_name.cmp(&b.exe_name))
+    });
+}
+
+/// Enumerate unique running apps enriched with active audio session (Volume Mixer),
+/// visible-window status, root PID, and friendly PE display names.
+pub fn list_audio_app_candidates() -> Vec<AudioAppCandidate> {
+    let audio_pids = active_audio_session_pids();
+    let window_pids = list_visible_window_pids();
+
+    // SAFETY: captures a read-only process snapshot for the current host.
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    if snap == INVALID_HANDLE_VALUE || snap.is_invalid() {
+        return Vec::new();
+    }
+    let _guard = SnapshotHandleGuard(snap);
+
+    let self_pid = std::process::id();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    // Group `(pid, ppid, exe_name)` by canonical lowercase `exe_name`.
+    let mut groups: std::collections::HashMap<String, Vec<(u32, u32, String)>> =
+        std::collections::HashMap::new();
+    // SAFETY: `entry.dwSize` equals `size_of::<PROCESSENTRY32W>()`.
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_err() {
+        return Vec::new();
+    }
+
+    loop {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != 4 && pid != self_pid {
+            let nul = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let raw_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+            if let Some(exe) = canonical_exe_match(&raw_name) {
+                if !is_ignored_process(&exe) {
+                    groups
+                        .entry(exe.clone())
+                        .or_default()
+                        .push((pid, entry.th32ParentProcessID, exe));
+                }
+            }
+        }
+
+        // SAFETY: `entry.dwSize` remains valid across `Process32NextW`.
+        if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for (exe_name, procs) in groups {
+        let has_audio_session = procs.iter().any(|(pid, _, _)| audio_pids.contains(pid));
+        let has_window = procs.iter().any(|(pid, _, _)| window_pids.contains(pid));
+        let Some(root_pid) = select_root_process_pid(&procs, &exe_name) else {
+            continue;
+        };
+        let display_name = if has_audio_session || has_window {
+            // Prefer a PID that owns the visible window or audio session for PE metadata.
+            let meta_pid = procs
+                .iter()
+                .find(|(pid, _, _)| window_pids.contains(pid))
+                .or_else(|| procs.iter().find(|(pid, _, _)| audio_pids.contains(pid)))
+                .map(|(pid, _, _)| *pid)
+                .unwrap_or(root_pid);
+            friendly_display_name(&exe_name, meta_pid)
+        } else {
+            cleaned_exe_stem(&exe_name).unwrap_or_else(|| exe_name.clone())
+        };
+        out.push(AudioAppCandidate {
+            exe_name,
+            display_name,
+            pid: root_pid,
+            has_audio_session,
+            has_window,
+        });
+    }
+
+    sort_audio_app_candidates(&mut out);
+    out
+}
+
 /// Opt the capture thread and process out of Windows 11 EcoQoS / background
 /// timer-resolution throttling so minimized or occluded recording stays smooth.
 pub fn elevate_capture_thread() {
@@ -403,5 +517,44 @@ mod tests {
             (180, 999, "Discord.exe".to_string()),
         ];
         assert_eq!(select_root_process_pid(&disjoint, "discord"), Some(180));
+    }
+
+    #[test]
+    fn sorts_audio_app_candidates_audio_then_windows_then_background() {
+        let mut list = vec![
+            AudioAppCandidate {
+                exe_name: "svchost.exe".to_string(),
+                display_name: "svchost".to_string(),
+                pid: 10,
+                has_audio_session: false,
+                has_window: false,
+            },
+            AudioAppCandidate {
+                exe_name: "notepad.exe".to_string(),
+                display_name: "Notepad".to_string(),
+                pid: 20,
+                has_audio_session: false,
+                has_window: true,
+            },
+            AudioAppCandidate {
+                exe_name: "spotify.exe".to_string(),
+                display_name: "Spotify".to_string(),
+                pid: 30,
+                has_audio_session: true,
+                has_window: true,
+            },
+            AudioAppCandidate {
+                exe_name: "discord.exe".to_string(),
+                display_name: "Discord".to_string(),
+                pid: 40,
+                has_audio_session: true,
+                has_window: false,
+            },
+        ];
+        sort_audio_app_candidates(&mut list);
+        assert_eq!(list[0].exe_name, "spotify.exe");
+        assert_eq!(list[1].exe_name, "discord.exe");
+        assert_eq!(list[2].exe_name, "notepad.exe");
+        assert_eq!(list[3].exe_name, "svchost.exe");
     }
 }

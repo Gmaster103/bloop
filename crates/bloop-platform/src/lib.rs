@@ -49,8 +49,8 @@ pub use source::CaptureSource;
 pub use surface::D3d11SurfacePool;
 pub use system::{
     elevate_capture_thread, find_root_process_pid, format_run_command, free_disk_bytes,
-    get_launch_at_login, list_running_processes, power_source, set_launch_at_login, PowerSource,
-    RunningProcessInfo,
+    get_launch_at_login, list_audio_app_candidates, list_running_processes, power_source,
+    set_launch_at_login, AudioAppCandidate, PowerSource, RunningProcessInfo,
 };
 pub use trash::{normalize_shell_path, trash_files};
 

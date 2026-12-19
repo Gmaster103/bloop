@@ -223,6 +223,7 @@ pub fn run(initial_root: PathBuf) {
             commands::import_hotkeys_file,
             commands::pick_folder,
             commands::list_audio_processes,
+            commands::pick_exe_file,
             commands::list_audio_devices,
             commands::start_audio_meter,
             commands::stop_audio_meter,

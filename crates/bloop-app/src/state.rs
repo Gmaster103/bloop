@@ -17,9 +17,9 @@ use bloop_hotkeys::Action;
 use bloop_platform::{
     capture_one_shot_still_with_display, copy_files_to_clipboard, copy_image_to_clipboard,
     detect_active_app, free_disk_bytes, get_launch_at_login, list_displays, local_now,
-    normalize_exe_name, play_sound_cue, power_source, sanitize_game_name, AudioDeviceInfo,
-    AudioDevicesList, AudioMeter, AudioMeterLevels, DetectedApp, DisplayInfo, PowerSource,
-    RunningProcessInfo, SoundCue,
+    normalize_exe_name, play_sound_cue, power_source, sanitize_game_name, AudioAppCandidate,
+    AudioDeviceInfo, AudioDevicesList, AudioMeter, AudioMeterLevels, DetectedApp, DisplayInfo,
+    PowerSource, RunningProcessInfo, SoundCue,
 };
 use bloop_store::{
     patch_clip_sidecar_metadata, patch_screenshot_sidecar_metadata, poster_path, proxy_path,
@@ -380,9 +380,31 @@ impl From<RunningProcessInfo> for RunningProcessDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AudioAppCandidateDto {
+    pub exe_name: String,
+    pub display_name: String,
+    pub pid: u32,
+    pub has_audio_session: bool,
+    pub has_window: bool,
+}
+
+impl From<AudioAppCandidate> for AudioAppCandidateDto {
+    fn from(info: AudioAppCandidate) -> Self {
+        Self {
+            exe_name: info.exe_name,
+            display_name: info.display_name,
+            pid: info.pid,
+            has_audio_session: info.has_audio_session,
+            has_window: info.has_window,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AudioProcessesDto {
     pub supported: bool,
     pub processes: Vec<RunningProcessDto>,
+    pub apps: Vec<AudioAppCandidateDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]

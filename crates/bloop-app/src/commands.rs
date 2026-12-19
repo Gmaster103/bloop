@@ -13,9 +13,10 @@ use bloop_export::{
     MediaProbe, ScreenshotRegion, TonemapConfig, TonemapCurve, TrimRange, UploadCapTable,
 };
 use bloop_platform::{
-    copy_files_to_clipboard, copy_image_to_clipboard, list_audio_devices as platform_list_audio_devices,
-    list_displays as platform_list_displays, list_running_processes, play_sound_cue,
-    set_launch_at_login, supports_process_loopback, SoundCue,
+    copy_files_to_clipboard, copy_image_to_clipboard, list_audio_app_candidates,
+    list_audio_devices as platform_list_audio_devices, list_displays as platform_list_displays,
+    list_running_processes, normalize_exe_name, play_sound_cue, set_launch_at_login,
+    supports_process_loopback, SoundCue,
 };
 use bloop_store::{
     poster_path, sidecar_path_for, ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport,
@@ -28,10 +29,10 @@ use crate::settings::{
     export_hotkeys_json, import_hotkeys_json, save_settings as persist_settings, AppSettings,
 };
 use crate::state::{
-    unix_now_s, AppInfoDto, AppState, AudioDevicesDto, AudioProcessesDto, CaptureStartConfigDto,
-    CaptureStatusDto, DisplayDto, ExportOrigin, ExportPresetKindDto, ExportRequestDto, JobRecord,
-    RegionFreezeDto, RunningProcessDto, ScreenshotSavedPayload, SettingsSnapshotDto,
-    TonemapCompareDto, TopmostToastPayload, TrimRequestDto,
+    unix_now_s, AppInfoDto, AppState, AudioAppCandidateDto, AudioDevicesDto, AudioProcessesDto,
+    CaptureStartConfigDto, CaptureStatusDto, DisplayDto, ExportOrigin, ExportPresetKindDto,
+    ExportRequestDto, JobRecord, RegionFreezeDto, RunningProcessDto, ScreenshotSavedPayload,
+    SettingsSnapshotDto, TonemapCompareDto, TopmostToastPayload, TrimRequestDto,
 };
 
 #[tauri::command]
@@ -1427,9 +1428,26 @@ pub async fn list_audio_processes() -> Result<AudioProcessesDto, String> {
             .into_iter()
             .map(RunningProcessDto::from)
             .collect(),
+        apps: list_audio_app_candidates()
+            .into_iter()
+            .map(AudioAppCandidateDto::from)
+            .collect(),
     })
     .await
     .map_err(|e| format!("process enumeration failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn pick_exe_file() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Choose application executable to exclude")
+            .add_filter("Applications", &["exe"])
+            .pick_file()
+            .and_then(|p| normalize_exe_name(&p.to_string_lossy()))
+    })
+    .await
+    .map_err(|e| format!("exe picker failed: {e}"))
 }
 
 #[tauri::command]

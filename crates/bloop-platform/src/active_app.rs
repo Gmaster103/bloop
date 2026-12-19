@@ -252,7 +252,7 @@ fn is_tabbed_or_chat_app(exe_stem: &str) -> bool {
     )
 }
 
-fn cleaned_exe_stem(exe_name: &str) -> Option<String> {
+pub(crate) fn cleaned_exe_stem(exe_name: &str) -> Option<String> {
     let mut stem = exe_name
         .strip_suffix(".exe")
         .unwrap_or(exe_name)
@@ -345,7 +345,7 @@ pub fn resolve_app_name(
     }
 }
 
-fn is_ignored_process(exe_lower: &str) -> bool {
+pub(crate) fn is_ignored_process(exe_lower: &str) -> bool {
     matches!(
         exe_lower,
         "shellexperiencehost.exe"
@@ -410,7 +410,7 @@ impl Drop for ProcessHandleGuard {
     }
 }
 
-fn process_image_path(pid: u32) -> Option<String> {
+pub(crate) fn process_image_path(pid: u32) -> Option<String> {
     // SAFETY: queries limited info handle; closed by `ProcessHandleGuard`.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let _guard = ProcessHandleGuard(handle);
@@ -457,7 +457,7 @@ fn query_version_string(buffer: &[u8], sub_block: &str) -> Option<String> {
     }
 }
 
-fn read_pe_version_info(exe_path: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn read_pe_version_info(exe_path: &str) -> (Option<String>, Option<String>) {
     let mut wide: Vec<u16> = exe_path.encode_utf16().collect();
     wide.push(0);
     let mut handle = 0u32;
@@ -621,6 +621,89 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         return BOOL(0);
     }
     BOOL(1)
+}
+
+struct VisibleWindowPidSearch {
+    self_pid: u32,
+    pids: std::collections::HashSet<u32>,
+}
+
+unsafe extern "system" fn enum_visible_window_pids_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` points to the live stack-allocated `VisibleWindowPidSearch`.
+    let search = unsafe { &mut *(lparam.0 as *mut VisibleWindowPidSearch) };
+    // SAFETY: standard Win32 window inspection calls.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if (ex_style & (WS_EX_TOOLWINDOW.0 as i32)) != 0 {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err()
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            return BOOL(1);
+        }
+        let class_name = window_class_name(hwnd);
+        if is_ignored_class(&class_name) {
+            return BOOL(1);
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid != search.self_pid {
+            search.pids.insert(pid);
+        }
+    }
+    BOOL(1)
+}
+
+/// Collect PIDs that currently own at least one visible top-level window.
+pub(crate) fn list_visible_window_pids() -> std::collections::HashSet<u32> {
+    let mut search = VisibleWindowPidSearch {
+        self_pid: std::process::id(),
+        pids: std::collections::HashSet::new(),
+    };
+    // SAFETY: `search` outlives the synchronous `EnumWindows` callback.
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_visible_window_pids_proc),
+            LPARAM((&mut search as *mut VisibleWindowPidSearch) as isize),
+        );
+    }
+    search.pids
+}
+
+/// Resolve a user-friendly display name for `exe_name` using PE version info
+/// when accessible, falling back to a cleaned executable stem.
+pub(crate) fn friendly_display_name(exe_name: &str, pid: u32) -> String {
+    let (product_name, file_desc) = process_image_path(pid)
+        .map(|path| read_pe_version_info(&path))
+        .unwrap_or((None, None));
+    let resolved = resolve_app_name(
+        Some(exe_name),
+        product_name.as_deref(),
+        file_desc.as_deref(),
+        None,
+        &BTreeMap::new(),
+    );
+    if resolved.game != "Desktop" && !resolved.game.is_empty() {
+        resolved.game
+    } else {
+        cleaned_exe_stem(exe_name).unwrap_or_else(|| exe_name.to_string())
+    }
 }
 
 /// Detect the topmost visible game or app on the captured monitor (falling back
