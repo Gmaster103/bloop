@@ -387,6 +387,7 @@ fn write_trimmed_sidecar(
                 );
                 obj.insert("duration_ns".to_string(), json!(duration_ns));
                 obj.insert("truncated".to_string(), json!(false));
+                obj.insert("favorite".to_string(), json!(false));
             }
             parsed
         } else {

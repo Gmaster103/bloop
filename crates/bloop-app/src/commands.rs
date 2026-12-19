@@ -538,6 +538,135 @@ fn cleanup_deleted_screenshot_files(shot: &ScreenshotRecord, delete_files: bool)
 }
 
 #[tauri::command]
+pub async fn rename_clip(
+    state: State<'_, Arc<AppState>>,
+    clip_id: i64,
+    new_name: String,
+) -> Result<ClipRecord, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || state_clone.rename_clip(clip_id, &new_name))
+        .await
+        .map_err(|e| format!("rename clip task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_clip_favorite(
+    state: State<'_, Arc<AppState>>,
+    clip_id: i64,
+    favorite: bool,
+) -> Result<ClipRecord, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || state_clone.set_clip_favorite(clip_id, favorite))
+        .await
+        .map_err(|e| format!("set clip favorite task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_clips_favorite(
+    state: State<'_, Arc<AppState>>,
+    clip_ids: Vec<i64>,
+    favorite: bool,
+) -> Result<Vec<ClipRecord>, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || state_clone.set_clips_favorite(&clip_ids, favorite))
+        .await
+        .map_err(|e| format!("set clips favorite task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_clip_game(
+    state: State<'_, Arc<AppState>>,
+    clip_id: i64,
+    game: Option<String>,
+    remember_alias: bool,
+    apply_to_all_exe: bool,
+) -> Result<ClipRecord, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        state_clone.set_clip_game(clip_id, game.as_deref(), remember_alias, apply_to_all_exe)
+    })
+    .await
+    .map_err(|e| format!("set clip game task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_clips_game(
+    state: State<'_, Arc<AppState>>,
+    clip_ids: Vec<i64>,
+    game: Option<String>,
+) -> Result<Vec<ClipRecord>, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        state_clone.set_clips_game(&clip_ids, game.as_deref())
+    })
+    .await
+    .map_err(|e| format!("set clips game task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_screenshot_favorite(
+    state: State<'_, Arc<AppState>>,
+    screenshot_id: i64,
+    favorite: bool,
+) -> Result<ScreenshotRecord, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        state_clone.set_screenshot_favorite(screenshot_id, favorite)
+    })
+    .await
+    .map_err(|e| format!("set screenshot favorite task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_screenshots_favorite(
+    state: State<'_, Arc<AppState>>,
+    screenshot_ids: Vec<i64>,
+    favorite: bool,
+) -> Result<Vec<ScreenshotRecord>, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        state_clone.set_screenshots_favorite(&screenshot_ids, favorite)
+    })
+    .await
+    .map_err(|e| format!("set screenshots favorite task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_screenshot_game(
+    state: State<'_, Arc<AppState>>,
+    screenshot_id: i64,
+    game: Option<String>,
+    remember_alias: bool,
+    apply_to_all_exe: bool,
+) -> Result<ScreenshotRecord, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        state_clone.set_screenshot_game(
+            screenshot_id,
+            game.as_deref(),
+            remember_alias,
+            apply_to_all_exe,
+        )
+    })
+    .await
+    .map_err(|e| format!("set screenshot game task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_screenshots_game(
+    state: State<'_, Arc<AppState>>,
+    screenshot_ids: Vec<i64>,
+    game: Option<String>,
+) -> Result<Vec<ScreenshotRecord>, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        state_clone.set_screenshots_game(&screenshot_ids, game.as_deref())
+    })
+    .await
+    .map_err(|e| format!("set screenshots game task failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn delete_clip(
     state: State<'_, Arc<AppState>>,
     clip_id: i64,
@@ -618,6 +747,7 @@ pub async fn capture_start(
         let weak_for_status = Arc::downgrade(&state_clone);
         let weak_for_notice = Arc::downgrade(&state_clone);
         let weak_for_preview = Arc::downgrade(&state_clone);
+        let weak_for_ctx = Arc::downgrade(&state_clone);
         let callbacks = CaptureCallbacks {
             on_saved: Arc::new(move |saved, sdr_white_nits| {
                 if let Some(st) = weak_for_save.upgrade() {
@@ -637,6 +767,22 @@ pub async fn capture_start(
             on_preview: Arc::new(move |frame| {
                 if let Some(st) = weak_for_preview.upgrade() {
                     st.emit_event("live-preview-frame", frame);
+                }
+            }),
+            resolve_save_context: Arc::new(move || {
+                if let Some(st) = weak_for_ctx.upgrade() {
+                    let s = st.settings.lock().expect("settings lock");
+                    (
+                        s.storage.resolve_layout(),
+                        s.storage.detect_active_app,
+                        s.game_aliases.clone(),
+                    )
+                } else {
+                    (
+                        crate::settings::StorageSettings::default().resolve_layout(),
+                        false,
+                        std::collections::BTreeMap::new(),
+                    )
                 }
             }),
         };
@@ -703,8 +849,10 @@ pub async fn take_screenshot_full(
 ) -> Result<ScreenshotSavedPayload, String> {
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let detected = state_clone.detect_app_for_display(display_id);
         let (still, _) = state_clone.grab_still_for_display(display_id)?;
-        let (screenshot, clipboard_ok) = state_clone.finalize_screenshot(still, None, None)?;
+        let (screenshot, clipboard_ok) =
+            state_clone.finalize_screenshot(still, None, None, detected)?;
         Ok(ScreenshotSavedPayload {
             screenshot,
             clipboard_ok,
@@ -721,8 +869,9 @@ pub async fn start_region_screenshot(
 ) -> Result<(), String> {
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let detected = state_clone.detect_app_for_display(display_id);
         let (still, display) = state_clone.grab_still_for_display(display_id)?;
-        state_clone.begin_region_screenshot(still, display)
+        state_clone.begin_region_screenshot(still, display, detected)
     })
     .await
     .map_err(|e| format!("region screenshot start failed: {e}"))?
@@ -791,6 +940,7 @@ pub async fn commit_region_screenshot(
             pending.still,
             Some(region.into()),
             Some(&pending.cached_sdr),
+            pending.detected,
         )?;
         Ok(ScreenshotSavedPayload {
             screenshot,

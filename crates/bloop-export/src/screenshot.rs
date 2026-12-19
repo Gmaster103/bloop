@@ -101,6 +101,14 @@ pub struct RenderedSdrPixels {
     pub rgb: Vec<u8>,
 }
 
+/// Optional game/app & favorite metadata stored in a screenshot's `.bloop.json` sidecar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScreenshotMeta {
+    pub game: Option<String>,
+    pub exe_name: Option<String>,
+    pub favorite: bool,
+}
+
 #[derive(Debug, Serialize)]
 struct ScreenshotSidecar<'a> {
     kind: &'static str,
@@ -111,6 +119,11 @@ struct ScreenshotSidecar<'a> {
     sdr_white_nits: Option<f32>,
     hdr_master_file: Option<&'a str>,
     region: Option<ScreenshotRegion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exe_name: Option<&'a str>,
+    favorite: bool,
 }
 
 /// Precomputed per-frame tonemap parameters to avoid redundant divisions and curve denominators.
@@ -1098,6 +1111,7 @@ pub fn save_screenshot(
         sdr_white_nits,
         hdr_file_name.as_deref(),
         saved_region,
+        None,
     )?;
 
     let saved = SavedScreenshot {
@@ -1125,6 +1139,27 @@ pub fn save_screenshot_sdr(
     region: Option<CropRect>,
     cached_full_rgb: Option<&RenderedSdrPixels>,
     tonemap_override: Option<TonemapConfig>,
+) -> Result<(SavedScreenshot, RenderedSdrImage), ExportError> {
+    save_screenshot_sdr_with_meta(
+        still,
+        dest_dir,
+        filename_stem,
+        region,
+        cached_full_rgb,
+        tonemap_override,
+        None,
+    )
+}
+
+/// Save the 8-bit sRGB PNG + `.bloop.json` sidecar including optional game/app metadata.
+pub fn save_screenshot_sdr_with_meta(
+    still: &CapturedStill,
+    dest_dir: &Path,
+    filename_stem: &str,
+    region: Option<CropRect>,
+    cached_full_rgb: Option<&RenderedSdrPixels>,
+    tonemap_override: Option<TonemapConfig>,
+    meta: Option<&ScreenshotMeta>,
 ) -> Result<(SavedScreenshot, RenderedSdrImage), ExportError> {
     still
         .validate()
@@ -1187,6 +1222,7 @@ pub fn save_screenshot_sdr(
         sdr_white_nits,
         None,
         saved_region,
+        meta,
     )?;
 
     let saved = SavedScreenshot {
@@ -1239,6 +1275,7 @@ pub fn save_screenshot_hdr_master(
 
     if sdr_path.exists() {
         let sidecar_path = sdr_path.with_extension("bloop.json");
+        let existing_meta = read_existing_screenshot_meta(&sidecar_path);
         let saved_region = region.map(ScreenshotRegion::from);
         write_sidecar_file(
             &sidecar_path,
@@ -1248,12 +1285,40 @@ pub fn save_screenshot_hdr_master(
             sdr_white_nits,
             Some(&file_name),
             saved_region,
+            existing_meta.as_ref(),
         )?;
     }
 
     Ok((master_path, hdr_bytes))
 }
 
+fn read_existing_screenshot_meta(sidecar_path: &Path) -> Option<ScreenshotMeta> {
+    let raw = fs::read_to_string(sidecar_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let game = val
+        .get("game")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let exe_name = val
+        .get("exe_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let favorite = val
+        .get("favorite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Some(ScreenshotMeta {
+        game,
+        exe_name,
+        favorite,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_sidecar_file(
     sidecar_path: &Path,
     crop: CropRect,
@@ -1262,6 +1327,7 @@ fn write_sidecar_file(
     sdr_white_nits: Option<f32>,
     hdr_master_file: Option<&str>,
     region: Option<ScreenshotRegion>,
+    meta: Option<&ScreenshotMeta>,
 ) -> Result<(), ExportError> {
     let sidecar = ScreenshotSidecar {
         kind: "screenshot",
@@ -1272,6 +1338,9 @@ fn write_sidecar_file(
         sdr_white_nits,
         hdr_master_file,
         region,
+        game: meta.and_then(|m| m.game.as_deref()),
+        exe_name: meta.and_then(|m| m.exe_name.as_deref()),
+        favorite: meta.is_some_and(|m| m.favorite),
     };
     let sidecar_bytes = serde_json::to_vec_pretty(&sidecar)
         .map_err(|e| ExportError::Unsupported(format!("sidecar serialize failed: {e}")))?;

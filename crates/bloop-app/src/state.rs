@@ -8,18 +8,20 @@ use bloop_core::save::SavedClip;
 use bloop_core::screenshot::{CapturedStill, CropRect, StillPixelFormat};
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, extract_poster, save_screenshot_hdr_master, save_screenshot_sdr,
+    compute_fit, extract_poster, save_screenshot_hdr_master, save_screenshot_sdr_with_meta,
     write_preview_bmp, AudioMixOptions, DiscordPlan, ExportJobKind, ExportPreset, ExportQueue,
-    JobId, JobPriority, JobProgress, JobStatus, RenderedSdrPixels, TikTokReframe, TonemapConfig,
-    TonemapCurve, TrimMode, TrimRange,
+    JobId, JobPriority, JobProgress, JobStatus, RenderedSdrPixels, ScreenshotMeta, TikTokReframe,
+    TonemapConfig, TonemapCurve, TrimMode, TrimRange,
 };
 use bloop_hotkeys::Action;
 use bloop_platform::{
-    capture_one_shot_still_with_display, copy_image_to_clipboard, free_disk_bytes,
-    get_launch_at_login, list_displays, power_source, DisplayInfo, PowerSource, RunningProcessInfo,
+    capture_one_shot_still_with_display, copy_image_to_clipboard, detect_active_app,
+    free_disk_bytes, get_launch_at_login, list_displays, local_now, normalize_exe_name,
+    power_source, sanitize_game_name, DetectedApp, DisplayInfo, PowerSource, RunningProcessInfo,
 };
 use bloop_store::{
-    poster_path, proxy_path, ClipRecord, LibraryStore, ProxyStatus, ScreenshotRecord,
+    patch_clip_sidecar_metadata, patch_screenshot_sidecar_metadata, poster_path, proxy_path,
+    sidecar_path_for, ClipRecord, LibraryStore, ProxyStatus, ScreenshotRecord,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -27,8 +29,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::capture::{CaptureCallbacks, CaptureController};
 use crate::hotkeys::AppHotkeyManager;
 use crate::settings::{
-    default_data_folder, default_settings_path, load_settings, AppSettings, AudioMixerMode,
-    CodecPreference, HelpEntryDto, HotkeyConflictDto, StorageLayout, SETTINGS_HELP,
+    default_data_folder, default_settings_path, load_settings, save_settings, unique_media_stem,
+    AppSettings, AudioMixerMode, CodecPreference, HelpEntryDto, HotkeyConflictDto, StorageLayout,
+    SETTINGS_HELP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +293,7 @@ pub struct PendingRegionCapture {
     pub display: DisplayInfo,
     pub preview_path: PathBuf,
     pub cached_sdr: RenderedSdrPixels,
+    pub detected: Option<DetectedApp>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -654,6 +658,167 @@ impl AppState {
         self.storage_layout().cache_dir
     }
 
+    pub fn rename_clip(&self, clip_id: i64, new_name: &str) -> Result<ClipRecord, String> {
+        let new_stem = validate_clip_stem(new_name)?;
+
+        let clip = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .get_clip(clip_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Clip {clip_id} not found."))?
+        };
+
+        let parent = clip
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "Master clip path has no parent directory.".to_string())?;
+        let ext = clip
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("mkv");
+        let new_path = parent.join(format!("{new_stem}.{ext}"));
+
+        if new_path == clip.path {
+            if clip.title == new_stem {
+                return Ok(clip);
+            }
+            let updated = {
+                let store = self.store.lock().expect("store lock");
+                store
+                    .rename_clip(clip_id, &new_path, &new_stem)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Clip {clip_id} not found."))?
+            };
+            self.emit_event("library-updated", ());
+            return Ok(updated);
+        }
+
+        if !clip.path.exists() {
+            return Err("Master MKV file no longer exists on disk.".to_string());
+        }
+
+        let case_only = same_path_ignore_case(&clip.path, &new_path);
+        if !case_only {
+            if new_path.exists() {
+                return Err(format!(
+                    "A file named \"{new_stem}.{ext}\" already exists in this folder."
+                ));
+            }
+            let in_db = {
+                let store = self.store.lock().expect("store lock");
+                store
+                    .has_clip_at_path_except(&new_path, clip_id)
+                    .map_err(|e| e.to_string())?
+            };
+            if in_db {
+                return Err(format!(
+                    "Another clip in the library already uses \"{new_stem}.{ext}\"."
+                ));
+            }
+        }
+
+        let layout = self.storage_layout();
+        let mut sidecar_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let sibling_old = clip.path.with_extension("bloop.json");
+        let sibling_new = new_path.with_extension("bloop.json");
+        if sibling_old.exists() && sibling_old != sibling_new {
+            sidecar_moves.push((sibling_old.clone(), sibling_new));
+        }
+        if let Some(dir) = &layout.sidecar_dir {
+            let meta_old = sidecar_path_for(&clip.path, Some(dir));
+            let meta_new = sidecar_path_for(&new_path, Some(dir));
+            if meta_old != sibling_old && meta_old.exists() && meta_old != meta_new {
+                sidecar_moves.push((meta_old, meta_new));
+            }
+        }
+
+        let moved_sidecars = self.queue.with_idle_input_rename(
+            &clip.path,
+            &new_path,
+            || {
+                "Cannot rename while an export, trim, or proxy job is running for this clip. Wait for it to finish and try again."
+                    .to_string()
+            },
+            || {
+                std::fs::rename(&clip.path, &new_path)
+                    .map_err(|e| format!("Failed to rename master file: {e}"))?;
+                let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(sidecar_moves.len());
+                for (old_sc, new_sc) in &sidecar_moves {
+                    if let Err(err) = std::fs::rename(old_sc, new_sc) {
+                        for (prev_old, prev_new) in moved.iter().rev() {
+                            let _ = std::fs::rename(prev_new, prev_old);
+                        }
+                        let _ = std::fs::rename(&new_path, &clip.path);
+                        return Err(format!("Failed to rename metadata sidecar: {err}"));
+                    }
+                    moved.push((old_sc.clone(), new_sc.clone()));
+                }
+                Ok(moved)
+            },
+        )?;
+
+        let db_result = {
+            let store = self.store.lock().expect("store lock");
+            store.rename_clip(clip_id, &new_path, &new_stem)
+        };
+        let updated = match db_result {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                let _ = self.queue.with_idle_input_rename(
+                    &new_path,
+                    &clip.path,
+                    || (),
+                    || {
+                        for (old_sc, new_sc) in moved_sidecars.iter().rev() {
+                            let _ = std::fs::rename(new_sc, old_sc);
+                        }
+                        let _ = std::fs::rename(&new_path, &clip.path);
+                        Ok(())
+                    },
+                );
+                return Err(format!("Clip {clip_id} not found."));
+            }
+            Err(err) => {
+                let _ = self.queue.with_idle_input_rename(
+                    &new_path,
+                    &clip.path,
+                    || (),
+                    || {
+                        for (old_sc, new_sc) in moved_sidecars.iter().rev() {
+                            let _ = std::fs::rename(new_sc, old_sc);
+                        }
+                        let _ = std::fs::rename(&new_path, &clip.path);
+                        Ok(())
+                    },
+                );
+                return Err(err.to_string());
+            }
+        };
+
+        let jobs_changed = {
+            let mut jobs = self.jobs.lock().expect("jobs lock");
+            let mut changed = false;
+            for job in jobs.iter_mut() {
+                if job.clip_id == Some(clip_id) && job.clip_title != updated.title {
+                    job.clip_title = updated.title.clone();
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if jobs_changed {
+            let snapshot = self.jobs_snapshot();
+            self.emit_event("jobs-updated", snapshot);
+        }
+
+        self.emit_event("library-updated", ());
+        Ok(updated)
+    }
+
     pub fn enqueue_poster_if_missing(&self, clip: &ClipRecord) -> Option<JobRecord> {
         if let Some(existing) = &clip.poster_path {
             if existing.exists() {
@@ -867,14 +1032,370 @@ impl AppState {
         let record_for_auto = record.clone();
         let title_for_toast = record.title.clone();
         let hdr_tag = if record.is_hdr { "HDR" } else { "SDR" };
+        let toast_title = match record.game.as_deref() {
+            Some(game) => format!("Clip saved · {game}"),
+            None => "Clip saved".to_string(),
+        };
         self.emit_event("clip-saved", ClipSavedPayload { clip: record });
         self.emit_event("library-updated", ());
-        self.show_topmost_toast(
-            "Clip saved",
-            format!("{title_for_toast} ({hdr_tag})"),
-            false,
-        );
+        self.show_topmost_toast(toast_title, format!("{title_for_toast} ({hdr_tag})"), false);
         self.maybe_enqueue_auto_discord(&record_for_auto, sdr_white_nits);
+    }
+
+    pub fn detect_app_for_display(&self, display_id: u32) -> Option<DetectedApp> {
+        let (enabled, aliases) = {
+            let s = self.settings.lock().expect("settings lock");
+            (s.storage.detect_active_app, s.game_aliases.clone())
+        };
+        if enabled {
+            Some(detect_active_app(Some(display_id), &aliases))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_clip_favorite(&self, clip_id: i64, favorite: bool) -> Result<ClipRecord, String> {
+        let sidecar_dir = self.storage_layout().sidecar_dir;
+        let updated = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .set_clip_favorite(clip_id, favorite)
+                .map_err(|e| format!("failed to update favorite: {e}"))?
+                .ok_or_else(|| "clip not found in library".to_string())?
+        };
+        patch_clip_sidecar_metadata(
+            &updated.path,
+            sidecar_dir.as_deref(),
+            None,
+            None,
+            Some(favorite),
+            &updated,
+        )
+        .map_err(|e| format!("failed to update clip sidecar: {e}"))?;
+        self.emit_event("library-updated", ());
+        Ok(updated)
+    }
+
+    pub fn set_clips_favorite(
+        &self,
+        clip_ids: &[i64],
+        favorite: bool,
+    ) -> Result<Vec<ClipRecord>, String> {
+        let sidecar_dir = self.storage_layout().sidecar_dir;
+        let updated = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .set_clips_favorite(clip_ids, favorite)
+                .map_err(|e| format!("failed to update favorites: {e}"))?
+        };
+        for rec in &updated {
+            let _ = patch_clip_sidecar_metadata(
+                &rec.path,
+                sidecar_dir.as_deref(),
+                None,
+                None,
+                Some(favorite),
+                rec,
+            );
+        }
+        self.emit_event("library-updated", ());
+        Ok(updated)
+    }
+
+    pub fn set_clip_game(
+        &self,
+        clip_id: i64,
+        raw_game: Option<&str>,
+        remember_alias: bool,
+        apply_to_all_exe: bool,
+    ) -> Result<ClipRecord, String> {
+        let clean_game = raw_game.and_then(sanitize_game_name);
+        let sidecar_dir = self.storage_layout().sidecar_dir;
+        let existing = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .get_clip(clip_id)
+                .map_err(|e| format!("failed to read clip: {e}"))?
+                .ok_or_else(|| "clip not found in library".to_string())?
+        };
+
+        let exe_opt = existing.exe_name.clone();
+        let updated = if apply_to_all_exe {
+            if let Some(ref exe) = exe_opt {
+                let (clips, shots) = {
+                    let store = self.store.lock().expect("store lock");
+                    store
+                        .set_game_for_exe(exe, clean_game.as_deref())
+                        .map_err(|e| format!("failed to update game for {exe}: {e}"))?
+                };
+                for rec in &clips {
+                    let _ = patch_clip_sidecar_metadata(
+                        &rec.path,
+                        sidecar_dir.as_deref(),
+                        Some(clean_game.as_deref()),
+                        None,
+                        None,
+                        rec,
+                    );
+                }
+                for shot in &shots {
+                    let _ = patch_screenshot_sidecar_metadata(
+                        &shot.path,
+                        Some(clean_game.as_deref()),
+                        None,
+                        None,
+                        shot,
+                    );
+                }
+                clips
+                    .into_iter()
+                    .find(|c| c.id == clip_id)
+                    .unwrap_or_else(|| {
+                        let mut fallback = existing.clone();
+                        fallback.game = clean_game.clone();
+                        fallback
+                    })
+            } else {
+                self.update_single_clip_game_db_and_sidecar(
+                    clip_id,
+                    clean_game.as_deref(),
+                    sidecar_dir.as_deref(),
+                )?
+            }
+        } else {
+            self.update_single_clip_game_db_and_sidecar(
+                clip_id,
+                clean_game.as_deref(),
+                sidecar_dir.as_deref(),
+            )?
+        };
+
+        if remember_alias {
+            if let (Some(exe), Some(game)) = (exe_opt.as_deref(), clean_game.as_deref()) {
+                self.remember_game_alias(exe, game)?;
+            }
+        }
+
+        self.emit_event("library-updated", ());
+        Ok(updated)
+    }
+
+    pub fn set_clips_game(
+        &self,
+        clip_ids: &[i64],
+        raw_game: Option<&str>,
+    ) -> Result<Vec<ClipRecord>, String> {
+        let clean_game = raw_game.and_then(sanitize_game_name);
+        let sidecar_dir = self.storage_layout().sidecar_dir;
+        let updated = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .set_clips_game(clip_ids, clean_game.as_deref())
+                .map_err(|e| format!("failed to update games: {e}"))?
+        };
+        for rec in &updated {
+            let _ = patch_clip_sidecar_metadata(
+                &rec.path,
+                sidecar_dir.as_deref(),
+                Some(clean_game.as_deref()),
+                None,
+                None,
+                rec,
+            );
+        }
+        self.emit_event("library-updated", ());
+        Ok(updated)
+    }
+
+    pub fn set_screenshot_favorite(
+        &self,
+        screenshot_id: i64,
+        favorite: bool,
+    ) -> Result<ScreenshotRecord, String> {
+        let updated = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .set_screenshot_favorite(screenshot_id, favorite)
+                .map_err(|e| format!("failed to update favorite: {e}"))?
+                .ok_or_else(|| "screenshot not found in library".to_string())?
+        };
+        patch_screenshot_sidecar_metadata(&updated.path, None, None, Some(favorite), &updated)
+            .map_err(|e| format!("failed to update screenshot sidecar: {e}"))?;
+        self.emit_event("library-updated", ());
+        Ok(updated)
+    }
+
+    pub fn set_screenshots_favorite(
+        &self,
+        screenshot_ids: &[i64],
+        favorite: bool,
+    ) -> Result<Vec<ScreenshotRecord>, String> {
+        let updated = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .set_screenshots_favorite(screenshot_ids, favorite)
+                .map_err(|e| format!("failed to update favorites: {e}"))?
+        };
+        for shot in &updated {
+            let _ = patch_screenshot_sidecar_metadata(&shot.path, None, None, Some(favorite), shot);
+        }
+        self.emit_event("library-updated", ());
+        Ok(updated)
+    }
+
+    pub fn set_screenshot_game(
+        &self,
+        screenshot_id: i64,
+        raw_game: Option<&str>,
+        remember_alias: bool,
+        apply_to_all_exe: bool,
+    ) -> Result<ScreenshotRecord, String> {
+        let clean_game = raw_game.and_then(sanitize_game_name);
+        let sidecar_dir = self.storage_layout().sidecar_dir;
+        let existing = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .get_screenshot(screenshot_id)
+                .map_err(|e| format!("failed to read screenshot: {e}"))?
+                .ok_or_else(|| "screenshot not found in library".to_string())?
+        };
+
+        let exe_opt = existing.exe_name.clone();
+        let updated = if apply_to_all_exe {
+            if let Some(ref exe) = exe_opt {
+                let (clips, shots) = {
+                    let store = self.store.lock().expect("store lock");
+                    store
+                        .set_game_for_exe(exe, clean_game.as_deref())
+                        .map_err(|e| format!("failed to update game for {exe}: {e}"))?
+                };
+                for rec in &clips {
+                    let _ = patch_clip_sidecar_metadata(
+                        &rec.path,
+                        sidecar_dir.as_deref(),
+                        Some(clean_game.as_deref()),
+                        None,
+                        None,
+                        rec,
+                    );
+                }
+                for shot in &shots {
+                    let _ = patch_screenshot_sidecar_metadata(
+                        &shot.path,
+                        Some(clean_game.as_deref()),
+                        None,
+                        None,
+                        shot,
+                    );
+                }
+                shots
+                    .into_iter()
+                    .find(|s| s.id == screenshot_id)
+                    .unwrap_or_else(|| {
+                        let mut fallback = existing.clone();
+                        fallback.game = clean_game.clone();
+                        fallback
+                    })
+            } else {
+                self.update_single_screenshot_game_db_and_sidecar(
+                    screenshot_id,
+                    clean_game.as_deref(),
+                )?
+            }
+        } else {
+            self.update_single_screenshot_game_db_and_sidecar(
+                screenshot_id,
+                clean_game.as_deref(),
+            )?
+        };
+
+        if remember_alias {
+            if let (Some(exe), Some(game)) = (exe_opt.as_deref(), clean_game.as_deref()) {
+                self.remember_game_alias(exe, game)?;
+            }
+        }
+
+        self.emit_event("library-updated", ());
+        Ok(updated)
+    }
+
+    pub fn set_screenshots_game(
+        &self,
+        screenshot_ids: &[i64],
+        raw_game: Option<&str>,
+    ) -> Result<Vec<ScreenshotRecord>, String> {
+        let clean_game = raw_game.and_then(sanitize_game_name);
+        let updated = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .set_screenshots_game(screenshot_ids, clean_game.as_deref())
+                .map_err(|e| format!("failed to update games: {e}"))?
+        };
+        for shot in &updated {
+            let _ = patch_screenshot_sidecar_metadata(
+                &shot.path,
+                Some(clean_game.as_deref()),
+                None,
+                None,
+                shot,
+            );
+        }
+        self.emit_event("library-updated", ());
+        Ok(updated)
+    }
+
+    fn update_single_clip_game_db_and_sidecar(
+        &self,
+        clip_id: i64,
+        game: Option<&str>,
+        sidecar_dir: Option<&Path>,
+    ) -> Result<ClipRecord, String> {
+        let updated = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .set_clip_game(clip_id, game)
+                .map_err(|e| format!("failed to update clip game: {e}"))?
+                .ok_or_else(|| "clip not found in library".to_string())?
+        };
+        patch_clip_sidecar_metadata(&updated.path, sidecar_dir, Some(game), None, None, &updated)
+            .map_err(|e| format!("failed to update clip sidecar: {e}"))?;
+        Ok(updated)
+    }
+
+    fn update_single_screenshot_game_db_and_sidecar(
+        &self,
+        screenshot_id: i64,
+        game: Option<&str>,
+    ) -> Result<ScreenshotRecord, String> {
+        let updated = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .set_screenshot_game(screenshot_id, game)
+                .map_err(|e| format!("failed to update screenshot game: {e}"))?
+                .ok_or_else(|| "screenshot not found in library".to_string())?
+        };
+        patch_screenshot_sidecar_metadata(&updated.path, Some(game), None, None, &updated)
+            .map_err(|e| format!("failed to update screenshot sidecar: {e}"))?;
+        Ok(updated)
+    }
+
+    fn remember_game_alias(&self, exe_name: &str, game: &str) -> Result<(), String> {
+        let Some(norm_exe) = normalize_exe_name(exe_name) else {
+            return Ok(());
+        };
+        let Some(clean_game) = sanitize_game_name(game) else {
+            return Ok(());
+        };
+        let conflicts = {
+            let mut settings = self.settings.lock().expect("settings lock");
+            settings.game_aliases.insert(norm_exe, clean_game);
+            save_settings(&self.settings_path, &settings)
+                .map_err(|e| format!("failed to save game alias: {e}"))?;
+            settings.hotkeys.normalize_all().unwrap_or_default()
+        };
+        let snapshot = self.settings_snapshot(conflicts);
+        self.emit_event("settings-updated", snapshot);
+        Ok(())
     }
 
     pub fn maybe_enqueue_auto_discord(&self, clip: &ClipRecord, sdr_white_nits: f32) {
@@ -1001,19 +1522,29 @@ impl AppState {
         still: CapturedStill,
         region: Option<CropRect>,
         cached_full_rgb: Option<&RenderedSdrPixels>,
+        detected: Option<DetectedApp>,
     ) -> Result<(ScreenshotRecord, bool), String> {
         let layout = self.storage_layout();
         let now_s = unix_now_s();
-        let millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let dest_dir = layout.screenshot_save_dir(now_s);
-        let stem = format!("shot-{millis}");
+        let game_ref = detected.as_ref().map(|d| d.game.as_str());
+        let dest_dir = layout.screenshot_save_dir_for_game(now_s, game_ref);
+        let stem = unique_media_stem(&dest_dir, "png", game_ref, "shot", &local_now());
+        let meta = detected.as_ref().map(|d| ScreenshotMeta {
+            game: Some(d.game.clone()),
+            exe_name: d.exe_name.clone(),
+            favorite: false,
+        });
 
-        let (saved, rendered) =
-            save_screenshot_sdr(&still, &dest_dir, &stem, region, cached_full_rgb, None)
-                .map_err(|e| format!("failed to save screenshot: {e}"))?;
+        let (saved, rendered) = save_screenshot_sdr_with_meta(
+            &still,
+            &dest_dir,
+            &stem,
+            region,
+            cached_full_rgb,
+            None,
+            meta.as_ref(),
+        )
+        .map_err(|e| format!("failed to save screenshot: {e}"))?;
 
         let clipboard_ok = copy_image_to_clipboard(
             rendered.width,
@@ -1044,8 +1575,12 @@ impl AppState {
                 clipboard_ok,
             },
         );
+        let toast_title = match record.game.as_deref() {
+            Some(game) => format!("Screenshot saved · {game}"),
+            None => "Screenshot saved".to_string(),
+        };
         self.emit_event("library-updated", ());
-        self.show_topmost_toast("Screenshot saved", dims, false);
+        self.show_topmost_toast(toast_title, dims, false);
 
         if still.color.is_hdr() && still.format == StillPixelFormat::Rgba16FloatScrgb {
             let state_bg = Arc::clone(self);
@@ -1082,6 +1617,7 @@ impl AppState {
         self: &Arc<Self>,
         still: CapturedStill,
         display: DisplayInfo,
+        detected: Option<DetectedApp>,
     ) -> Result<(), String> {
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1106,6 +1642,7 @@ impl AppState {
                 display: display.clone(),
                 preview_path,
                 cached_sdr,
+                detected,
             })
         };
         if let Some(old) = prev {
@@ -1168,28 +1705,37 @@ impl AppState {
             Action::ScreenshotFull => {
                 let display_id = self.active_display_id();
                 let state = Arc::clone(self);
-                std::thread::spawn(move || match state.grab_still_for_display(display_id) {
-                    Ok((still, _)) => {
-                        if let Err(err) = state.finalize_screenshot(still, None, None) {
+                std::thread::spawn(move || {
+                    let detected = state.detect_app_for_display(display_id);
+                    match state.grab_still_for_display(display_id) {
+                        Ok((still, _)) => {
+                            if let Err(err) = state.finalize_screenshot(still, None, None, detected)
+                            {
+                                state.emit_screenshot_failed(err);
+                            }
+                        }
+                        Err(err) => {
                             state.emit_screenshot_failed(err);
                         }
-                    }
-                    Err(err) => {
-                        state.emit_screenshot_failed(err);
                     }
                 });
             }
             Action::ScreenshotRegion => {
                 let display_id = self.active_display_id();
                 let state = Arc::clone(self);
-                std::thread::spawn(move || match state.grab_still_for_display(display_id) {
-                    Ok((still, display)) => {
-                        if let Err(err) = state.begin_region_screenshot(still, display) {
+                std::thread::spawn(move || {
+                    let detected = state.detect_app_for_display(display_id);
+                    match state.grab_still_for_display(display_id) {
+                        Ok((still, display)) => {
+                            if let Err(err) =
+                                state.begin_region_screenshot(still, display, detected)
+                            {
+                                state.emit_screenshot_failed(err);
+                            }
+                        }
+                        Err(err) => {
                             state.emit_screenshot_failed(err);
                         }
-                    }
-                    Err(err) => {
-                        state.emit_screenshot_failed(err);
                     }
                 });
             }
@@ -1316,6 +1862,7 @@ impl AppState {
         let weak_status = Arc::downgrade(self);
         let weak_notice = Arc::downgrade(self);
         let weak_preview = Arc::downgrade(self);
+        let weak_ctx = Arc::downgrade(self);
         let callbacks = CaptureCallbacks {
             on_saved: Arc::new(move |saved, sdr_white_nits| {
                 if let Some(st) = weak_save.upgrade() {
@@ -1335,6 +1882,30 @@ impl AppState {
             on_preview: Arc::new(move |frame| {
                 if let Some(st) = weak_preview.upgrade() {
                     st.emit_event("live-preview-frame", frame);
+                }
+            }),
+            resolve_save_context: Arc::new(move || {
+                if let Some(st) = weak_ctx.upgrade() {
+                    let s = st.settings.lock().expect("settings lock");
+                    (
+                        s.storage.resolve_layout(),
+                        s.storage.detect_active_app,
+                        s.game_aliases.clone(),
+                    )
+                } else {
+                    (StorageLayout {
+                        clean_mode: false,
+                        game_subfolders: false,
+                        clips_root: PathBuf::from("bloop"),
+                        data_root: PathBuf::from("bloop"),
+                        db_path: PathBuf::from("bloop").join("library.db"),
+                        buffer_dir: PathBuf::from("bloop").join("buffer"),
+                        cache_dir: PathBuf::from("bloop").join(".cache"),
+                        sidecar_dir: None,
+                        exports_dir: None,
+                        screenshots_root: PathBuf::from("bloop"),
+                        custom_screenshot_dir: None,
+                    }, false, std::collections::BTreeMap::new())
                 }
             }),
         };
@@ -1455,6 +2026,76 @@ pub fn unix_now_s() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn validate_clip_stem(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let stem = match trimmed.rsplit_once('.') {
+        Some((head, ext)) if ext.eq_ignore_ascii_case("mkv") => head.trim(),
+        _ => trimmed,
+    };
+    if stem.is_empty() {
+        return Err("Clip name cannot be empty.".to_string());
+    }
+    if stem == "." || stem == ".." {
+        return Err("Clip name cannot be '.' or '..'.".to_string());
+    }
+    if stem.ends_with('.') {
+        return Err("Clip name cannot end with a period.".to_string());
+    }
+    if stem.chars().count() > 200 {
+        return Err("Clip name is too long (max 200 characters).".to_string());
+    }
+    if stem
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control())
+    {
+        return Err(
+            "Clip name cannot contain < > : \" / \\ | ? * or control characters.".to_string(),
+        );
+    }
+    let base = stem.split('.').next().unwrap_or(stem).trim_end();
+    if matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(format!("\"{base}\" is a reserved Windows device name."));
+    }
+    Ok(stem.to_string())
+}
+
+fn same_path_ignore_case(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let na = a.to_string_lossy().replace('/', "\\");
+        let nb = b.to_string_lossy().replace('/', "\\");
+        na.eq_ignore_ascii_case(&nb)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,6 +2169,9 @@ mod tests {
                     peak_nits: Some(1000.0),
                     sdr_white_nits: Some(203.0),
                     truncated: false,
+                    game: None,
+                    exe_name: None,
+                    favorite: false,
                 })
                 .unwrap()
         };
@@ -1586,6 +2230,7 @@ mod tests {
                     height: 2,
                 }),
                 None,
+                None,
             )
             .expect("finalize screenshot");
         assert!(record.path.exists());
@@ -1634,7 +2279,7 @@ mod tests {
             pixels,
         };
         let (record, _clipboard_ok) = state
-            .finalize_screenshot(still, None, None)
+            .finalize_screenshot(still, None, None, None)
             .expect("finalize HDR screenshot");
         assert!(record.path.exists());
         assert!(record.is_hdr);
@@ -1704,10 +2349,232 @@ mod tests {
             pixels: vec![128; 4 * 2 * 4],
         };
         let (shot, _) = state
-            .finalize_screenshot(still, None, None)
+            .finalize_screenshot(still, None, None, None)
             .expect("save screenshot in clean mode");
         assert!(shot.path.starts_with(data_dir.join("screenshots")));
         assert_eq!(std::fs::read_dir(&clips_dir).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_clip_stem_accepts_clean_names_and_rejects_invalid_windows_names() {
+        assert_eq!(validate_clip_stem("  clutch play  ").unwrap(), "clutch play");
+        assert_eq!(validate_clip_stem("clutch.mkv").unwrap(), "clutch");
+        assert_eq!(validate_clip_stem("clutch.MKV").unwrap(), "clutch");
+        assert_eq!(validate_clip_stem("café-🎮").unwrap(), "café-🎮");
+
+        assert!(validate_clip_stem("").is_err());
+        assert!(validate_clip_stem("   ").is_err());
+        assert!(validate_clip_stem(".mkv").is_err());
+        assert!(validate_clip_stem(".").is_err());
+        assert!(validate_clip_stem("..").is_err());
+        assert!(validate_clip_stem("bad.").is_err());
+        assert!(validate_clip_stem("a/b").is_err());
+        assert!(validate_clip_stem("a:b").is_err());
+        assert!(validate_clip_stem("a*b").is_err());
+        assert!(validate_clip_stem("CON").is_err());
+        assert!(validate_clip_stem("nul.1").is_err());
+        assert!(validate_clip_stem(&"x".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn rename_clip_moves_master_sidecar_updates_index_and_queued_jobs() {
+        let dir = std::env::temp_dir().join(format!("bloop-app-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = AppState::new_with_settings_path(dir.clone(), dir.join("settings.json"))
+            .expect("init app state");
+        state.queue.set_buffer_active(true);
+
+        let clip_dir = dir.join("clips").join("2026-12-04");
+        std::fs::create_dir_all(&clip_dir).unwrap();
+        let old_mkv = clip_dir.join("clip-old.mkv");
+        let old_sidecar = old_mkv.with_extension("bloop.json");
+        let other_mkv = clip_dir.join("taken.mkv");
+        std::fs::write(&old_mkv, b"fake-mkv").unwrap();
+        std::fs::write(
+            &old_sidecar,
+            r#"{"color":{"primaries":"bt709","transfer":"srgb","matrix":"bt709","range":"limited","peak_nits":null},"start_ns":0,"duration_ns":5000000000,"truncated":false,"game":"Elden Ring","exe_name":"eldenring.exe","favorite":true}"#,
+        )
+        .unwrap();
+        std::fs::write(&other_mkv, b"other-mkv").unwrap();
+
+        let clip = {
+            let store = state.store.lock().unwrap();
+            let rec = store
+                .ingest_clip(&old_mkv)
+                .expect("ingest old clip");
+            let poster = poster_path(&state.cache_dir(), rec.id);
+            let proxy = proxy_path(&state.cache_dir(), rec.id);
+            store.set_poster(rec.id, &poster).unwrap();
+            store
+                .set_proxy(rec.id, ProxyStatus::Ready, Some(&proxy))
+                .unwrap();
+            store.get_clip(rec.id).unwrap().unwrap()
+        };
+
+        let paused_job = state.enqueue_trim(
+            &clip,
+            clip_dir.join("clip-old.trim.mkv"),
+            TrimRange::new(1.0, 3.0).unwrap(),
+            TrimMode::Fast,
+        );
+        assert_eq!(paused_job.status, JobStatusDto::PausedForBuffer);
+
+        // Collision with existing file on disk is rejected without touching old_mkv.
+        let collision_err = state
+            .rename_clip(clip.id, "taken")
+            .expect_err("collision should fail");
+        assert!(collision_err.contains("already exists"));
+        assert!(old_mkv.exists());
+
+        // Rename master + sibling sidecar + DB + queued job title.
+        let renamed = state
+            .rename_clip(clip.id, "Epic Clutch.mkv")
+            .expect("rename succeeds");
+        let new_mkv = clip_dir.join("Epic Clutch.mkv");
+        let new_sidecar = new_mkv.with_extension("bloop.json");
+        assert_eq!(renamed.id, clip.id);
+        assert_eq!(renamed.title, "Epic Clutch");
+        assert_eq!(renamed.path, new_mkv);
+        assert_eq!(renamed.poster_path, clip.poster_path);
+        assert_eq!(renamed.proxy_path, clip.proxy_path);
+        assert_eq!(renamed.game.as_deref(), Some("Elden Ring"));
+        assert_eq!(renamed.exe_name.as_deref(), Some("eldenring.exe"));
+        assert!(renamed.favorite);
+        assert!(!old_mkv.exists());
+        assert!(!old_sidecar.exists());
+        assert!(new_mkv.exists());
+        assert!(new_sidecar.exists());
+
+        let jobs = state.jobs_snapshot();
+        assert_eq!(jobs[0].clip_title, "Epic Clutch");
+
+        // Case-only rename on Windows succeeds.
+        let recased = state
+            .rename_clip(clip.id, "epic clutch")
+            .expect("case-only rename succeeds");
+        assert_eq!(recased.title, "epic clutch");
+
+        // No-op rename succeeds cleanly.
+        let noop = state
+            .rename_clip(clip.id, "epic clutch")
+            .expect("noop rename succeeds");
+        assert_eq!(noop.title, "epic clutch");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_clip_in_clean_mode_renames_metadata_sidecar() {
+        let dir =
+            std::env::temp_dir().join(format!("bloop-app-rename-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clips_dir = dir.join("clips_only");
+        let data_dir = dir.join("support_data");
+        let meta_dir = data_dir.join("metadata");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+
+        let settings_path = dir.join("settings.json");
+        let mut cfg = AppSettings::default_for_root(clips_dir.clone());
+        cfg.storage.clean_clip_folder = true;
+        cfg.storage.data_folder = Some(data_dir.clone());
+        crate::settings::save_settings(&settings_path, &cfg).expect("save clean settings");
+
+        let state = AppState::new_with_settings_path(clips_dir.clone(), settings_path)
+            .expect("init clean AppState");
+
+        let old_mkv = clips_dir.join("raw-name.mkv");
+        let old_meta = meta_dir.join("raw-name.bloop.json");
+        std::fs::write(&old_mkv, b"fake-hdr-mkv").unwrap();
+        std::fs::write(
+            &old_meta,
+            r#"{"color":{"primaries":"bt2020","transfer":"pq","matrix":"bt2020nc","range":"limited","peak_nits":1000},"start_ns":0,"duration_ns":8000000000,"truncated":false}"#,
+        )
+        .unwrap();
+
+        let clip = {
+            let store = state.store.lock().unwrap();
+            store
+                .ingest_clip_with_sidecar_dir(&old_mkv, Some(&meta_dir))
+                .expect("ingest clean clip")
+        };
+        assert!(clip.is_hdr);
+
+        let renamed = state
+            .rename_clip(clip.id, "final-name")
+            .expect("rename in clean mode");
+        let new_mkv = clips_dir.join("final-name.mkv");
+        let new_meta = meta_dir.join("final-name.bloop.json");
+        assert_eq!(renamed.path, new_mkv);
+        assert_eq!(renamed.title, "final-name");
+        assert!(!old_mkv.exists());
+        assert!(!old_meta.exists());
+        assert!(new_mkv.exists());
+        assert!(new_meta.exists());
+
+        // Re-scanning after rename preserves HDR metadata from the renamed sidecar.
+        let store = state.store.lock().unwrap();
+        store
+            .scan_layout(&clips_dir, None, Some(&meta_dir), true)
+            .unwrap();
+        let re_read = store.get_clip(clip.id).unwrap().unwrap();
+        assert!(re_read.is_hdr);
+        assert_eq!(re_read.peak_nits, Some(1000.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_clip_game_remembers_alias_and_applies_to_all_matching_exe() {
+        let dir = std::env::temp_dir().join(format!("bloop-app-game-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clips_dir = dir.join("clips");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+
+        let settings_path = dir.join("settings.json");
+        let state = AppState::new_with_settings_path(dir.clone(), settings_path.clone())
+            .expect("init state");
+
+        let mkv_a = clips_dir.join("a.mkv");
+        let mkv_b = clips_dir.join("b.mkv");
+        std::fs::write(&mkv_a, b"a").unwrap();
+        std::fs::write(&mkv_b, b"b").unwrap();
+        let sc = r#"{"color":{"primaries":"bt709","transfer":"srgb","matrix":"bt709","range":"limited","peak_nits":null},"start_ns":0,"duration_ns":2000000000,"truncated":false,"game":"Old Name","exe_name":"mygame.exe","favorite":false}"#;
+        std::fs::write(mkv_a.with_extension("bloop.json"), sc).unwrap();
+        std::fs::write(mkv_b.with_extension("bloop.json"), sc).unwrap();
+
+        let (id_a, id_b) = {
+            let store = state.store.lock().unwrap();
+            let a = store.ingest_clip(&mkv_a).unwrap();
+            let b = store.ingest_clip(&mkv_b).unwrap();
+            (a.id, b.id)
+        };
+
+        let updated = state
+            .set_clip_game(id_a, Some("New Name™"), true, true)
+            .expect("set game with alias and batch");
+        assert_eq!(updated.game.as_deref(), Some("New Name"));
+
+        // Verify both clips updated in DB and on disk without renaming files.
+        assert!(mkv_a.exists() && mkv_b.exists());
+        let b_after = state.store.lock().unwrap().get_clip(id_b).unwrap().unwrap();
+        assert_eq!(b_after.game.as_deref(), Some("New Name"));
+
+        let loaded = crate::settings::load_settings(&settings_path, &dir);
+        assert_eq!(
+            loaded.game_aliases.get("mygame.exe").map(String::as_str),
+            Some("New Name")
+        );
+
+        let sidecar_b: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(mkv_b.with_extension("bloop.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar_b.get("game").and_then(|v| v.as_str()), Some("New Name"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

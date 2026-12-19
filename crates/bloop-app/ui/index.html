@@ -125,6 +125,56 @@
       <main class="workspace">
         <section class="library-pane" aria-label="Clip library">
           <div id="library-toolbar-wrap" class="library-toolbar-wrap hidden">
+            <div class="library-filters-row">
+              <div class="search-input-wrap">
+                <input
+                  id="library-search"
+                  type="search"
+                  placeholder="Search title or game… (Ctrl+F)"
+                  aria-label="Search library"
+                  autocomplete="off"
+                  spellcheck="false"
+                  data-tooltip="Filter clips or screenshots by file title or detected game (Ctrl+F)."
+                />
+                <button
+                  id="btn-clear-search"
+                  type="button"
+                  class="search-clear-btn hidden"
+                  aria-label="Clear search"
+                >
+                  ✕
+                </button>
+              </div>
+              <select
+                id="library-game-filter"
+                class="compact-select"
+                aria-label="Filter by game"
+                data-tooltip="Filter the active library view by detected game or app."
+              >
+                <option value="all">All Games</option>
+              </select>
+              <button
+                id="btn-filter-favorites"
+                type="button"
+                class="btn btn-secondary btn-xs fav-filter-btn"
+                aria-pressed="false"
+                data-tooltip="Show only starred favorite items."
+              >
+                ★ Favorites <span id="favorites-count" class="tab-count">0</span>
+              </button>
+              <select
+                id="library-sort"
+                class="compact-select"
+                aria-label="Sort library"
+                data-tooltip="Choose how items are sorted in the library grid."
+              >
+                <option value="newest">Newest</option>
+                <option value="oldest">Oldest</option>
+                <option value="largest">Largest</option>
+                <option value="longest" id="sort-option-longest">Longest</option>
+              </select>
+            </div>
+
             <div id="library-toolbar" class="library-toolbar">
               <div class="library-toolbar-left">
                 <span id="library-toolbar-summary" class="library-toolbar-summary"></span>
@@ -142,9 +192,27 @@
                   id="btn-toggle-select-mode"
                   type="button"
                   class="btn btn-secondary btn-xs"
-                  data-tooltip="Select multiple items to delete them at once (or use Ctrl+click / Shift+click)."
+                  data-tooltip="Select multiple items to organize or delete them at once (or use Ctrl+click / Shift+click)."
                 >
                   Select
+                </button>
+                <button
+                  id="btn-bulk-favorite"
+                  type="button"
+                  class="btn btn-secondary btn-xs hidden"
+                  disabled
+                  data-tooltip="Star or unstar all selected items."
+                >
+                  ★ Favorite
+                </button>
+                <button
+                  id="btn-bulk-set-game"
+                  type="button"
+                  class="btn btn-secondary btn-xs hidden"
+                  disabled
+                  data-tooltip="Assign or clear the game tag for all selected items (files are never renamed)."
+                >
+                  Set Game…
                 </button>
                 <button
                   id="btn-bulk-delete"
@@ -164,6 +232,21 @@
                   Cancel
                 </button>
               </div>
+            </div>
+
+            <div id="bulk-game-popover" class="bulk-game-popover hidden" role="dialog" aria-label="Set game for selected items">
+              <input
+                id="bulk-game-input"
+                type="text"
+                list="game-names-datalist"
+                maxlength="60"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Game or app name (blank to clear)"
+              />
+              <button id="btn-bulk-game-clear" type="button" class="btn btn-ghost btn-xs">Clear Game</button>
+              <button id="btn-bulk-game-cancel" type="button" class="btn btn-secondary btn-xs">Cancel</button>
+              <button id="btn-bulk-game-apply" type="button" class="btn btn-primary btn-xs">Apply</button>
             </div>
 
             <div
@@ -205,22 +288,118 @@
               <button id="btn-empty-buffer" class="btn btn-primary">Start Buffer</button>
             </div>
           </div>
+          <div id="library-empty-filtered" class="empty-state hidden">
+            <h2 id="empty-filtered-title">No items match your filters</h2>
+            <p>Try a different search query, game selection, or clear active filters.</p>
+            <div class="empty-actions">
+              <button id="btn-clear-filters" type="button" class="btn btn-secondary">Clear Filters</button>
+            </div>
+          </div>
+          <datalist id="game-names-datalist"></datalist>
         </section>
+
+        <div
+          id="inspector-resizer"
+          class="inspector-resizer hidden"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize inspector panel"
+          aria-controls="inspector-pane"
+          tabindex="0"
+          data-tooltip="Drag to resize preview &amp; export panel (double-click to reset)."
+        ></div>
 
         <aside id="inspector-pane" class="inspector-pane hidden" aria-label="Clip inspector and export">
           <div class="inspector-header">
             <div class="inspector-title-wrap">
               <h2 id="inspector-title" class="inspector-title">Select a clip</h2>
+              <form id="rename-clip-form" class="rename-clip-form hidden" novalidate>
+                <div class="rename-input-row">
+                  <input
+                    id="rename-clip-input"
+                    type="text"
+                    maxlength="200"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="New master clip file name"
+                    placeholder="Clip name"
+                  />
+                  <span class="rename-ext">.mkv</span>
+                </div>
+                <div class="rename-actions-row">
+                  <span id="rename-clip-error" class="rename-error hidden" role="alert"></span>
+                  <div class="rename-buttons">
+                    <button id="btn-rename-cancel" type="button" class="btn btn-secondary btn-xs">
+                      Cancel
+                    </button>
+                    <button id="btn-rename-save" type="submit" class="btn btn-primary btn-xs">
+                      Save
+                    </button>
+                  </div>
+                </div>
+              </form>
               <div id="inspector-meta" class="inspector-meta"></div>
+              <div id="inspector-game-row" class="inspector-game-row">
+                <div id="inspector-game-display" class="inspector-game-display">
+                  <span id="inspector-game-badge" class="game-pill is-empty">No game</span>
+                  <button
+                    id="btn-edit-game"
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    data-tooltip="Change the game tag in DB and sidecar without renaming the file on disk."
+                  >
+                    Edit Game
+                  </button>
+                </div>
+                <form id="edit-game-form" class="edit-game-form hidden" novalidate>
+                  <input
+                    id="edit-game-input"
+                    type="text"
+                    list="game-names-datalist"
+                    maxlength="60"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Game or app tag"
+                    placeholder="Game or app name (blank to clear)"
+                  />
+                  <div id="edit-game-exe-options" class="edit-game-exe-options hidden">
+                    <label class="checkbox-row">
+                      <input type="checkbox" id="chk-remember-game-alias" />
+                      <span id="lbl-remember-game-alias">Remember for exe</span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input type="checkbox" id="chk-apply-game-all-exe" />
+                      <span id="lbl-apply-game-all-exe">Apply to all items from exe</span>
+                    </label>
+                  </div>
+                  <div class="rename-buttons">
+                    <button id="btn-edit-game-cancel" type="button" class="btn btn-secondary btn-xs">Cancel</button>
+                    <button id="btn-edit-game-save" type="submit" class="btn btn-primary btn-xs">Save Game</button>
+                  </div>
+                </form>
+              </div>
             </div>
-            <button
-              id="btn-close-inspector"
-              class="btn-icon"
-              aria-label="Close inspector"
-              data-tooltip="Close the clip inspector panel."
-            >
-              ✕
-            </button>
+            <div class="inspector-header-actions">
+              <button
+                id="btn-expand-inspector"
+                type="button"
+                class="btn-icon"
+                aria-label="Expand inspector panel"
+                aria-pressed="false"
+                data-tooltip="Toggle wider preview &amp; export panel."
+              >
+                ⤢
+              </button>
+              <button
+                id="btn-close-inspector"
+                type="button"
+                class="btn-icon"
+                aria-label="Close inspector"
+                data-tooltip="Close the clip inspector panel."
+              >
+                ✕
+              </button>
+            </div>
           </div>
 
           <div id="clip-inspector" class="clip-inspector">
@@ -244,6 +423,22 @@
                 720p SDR preview proxy — original MKV master is untouched.
               </span>
               <div class="preview-quick-actions">
+                <button
+                  id="btn-clip-favorite"
+                  type="button"
+                  class="btn btn-ghost btn-xs fav-toggle-btn"
+                  aria-pressed="false"
+                  data-tooltip="Star or unstar this clip (saved to DB and sidecar)."
+                >
+                  ☆ Favorite
+                </button>
+                <button
+                  id="btn-rename-clip"
+                  class="btn btn-ghost btn-xs"
+                  data-tooltip="Rename the master MKV file and its metadata sidecar on disk (F2)."
+                >
+                  Rename
+                </button>
                 <button
                   id="btn-reveal-master"
                   class="btn btn-ghost btn-xs"
@@ -652,6 +847,15 @@
               <div class="sub-heading">Screenshot Details</div>
               <div id="shot-details" class="shot-details"></div>
               <div class="shot-actions-grid">
+                <button
+                  id="btn-shot-favorite"
+                  type="button"
+                  class="btn btn-secondary fav-toggle-btn"
+                  aria-pressed="false"
+                  data-tooltip="Star or unstar this screenshot (saved to DB and sidecar)."
+                >
+                  ☆ Favorite
+                </button>
                 <button
                   id="btn-shot-clipboard"
                   class="btn btn-primary"
@@ -1100,6 +1304,30 @@
                   </div>
                 </div>
                 <p id="set-free-disk-readout" class="setting-caption">Free space on library volume: —</p>
+
+                <div class="field-row"><span class="sub-heading">Game Detection &amp; Naming</span></div>
+                <label class="checkbox-row" data-tooltip="Inspects the topmost window on the captured monitor offline (no hooks, no network) to name files and tag clips/screenshots.">
+                  <input type="checkbox" id="set-detect-active-app" checked />
+                  <span>Auto-detect active game or app</span>
+                </label>
+                <p class="setting-caption">On by default. Files are named &lt;Game&gt; YYYY-MM-DD HH-MM-SS; turning this off uses generic timestamped names.</p>
+
+                <label class="checkbox-row" data-tooltip="Replaces the date subfolder with the detected game name for new clips, recordings, and screenshots.">
+                  <input type="checkbox" id="set-game-subfolders" />
+                  <span>Organize new saves into per-game subfolders</span>
+                </label>
+                <p class="setting-caption">Off by default. Replaces the YYYY-MM-DD subfolder without moving existing files.</p>
+
+                <div id="settings-game-aliases-section" class="sub-box">
+                  <span class="sub-heading">Game Aliases (exe → name)</span>
+                  <p class="setting-caption">Local overrides applied before automatic name detection.</p>
+                  <div id="settings-game-aliases-list" class="game-aliases-list"></div>
+                  <div class="path-picker-row">
+                    <input id="alias-exe-input" type="text" placeholder="eldenring.exe" spellcheck="false" autocomplete="off" />
+                    <input id="alias-game-input" type="text" maxlength="60" placeholder="Elden Ring" spellcheck="false" autocomplete="off" />
+                    <button id="btn-add-game-alias" type="button" class="btn btn-secondary btn-xs">Add</button>
+                  </div>
+                </div>
               </section>
 
               <!-- Exports -->

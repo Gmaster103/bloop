@@ -2,7 +2,7 @@
 //! buffer by default (design spec §7.9).
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -64,6 +64,26 @@ pub enum ExportJobKind {
     },
 }
 
+impl ExportJobKind {
+    fn input_path(&self) -> &Path {
+        match self {
+            ExportJobKind::Poster { input, .. }
+            | ExportJobKind::Proxy { input, .. }
+            | ExportJobKind::Export { input, .. }
+            | ExportJobKind::Trim { input, .. } => input.as_path(),
+        }
+    }
+
+    fn input_path_mut(&mut self) -> &mut PathBuf {
+        match self {
+            ExportJobKind::Poster { input, .. }
+            | ExportJobKind::Proxy { input, .. }
+            | ExportJobKind::Export { input, .. }
+            | ExportJobKind::Trim { input, .. } => input,
+        }
+    }
+}
+
 /// Callback invoked whenever a job changes status (called outside the queue mutex).
 pub type StatusListener = Arc<dyn Fn(JobId, &JobStatus) + Send + Sync>;
 
@@ -80,6 +100,7 @@ struct QueueState {
     buffer_active: bool,
     allow_while_buffering: bool,
     stop: bool,
+    running_input: Option<PathBuf>,
     exports: VecDeque<QueuedJob>,
     proxies: VecDeque<QueuedJob>,
     statuses: HashMap<JobId, JobStatus>,
@@ -103,6 +124,7 @@ impl ExportQueue {
                 buffer_active: false,
                 allow_while_buffering,
                 stop: false,
+                running_input: None,
                 exports: VecDeque::new(),
                 proxies: VecDeque::new(),
                 statuses: HashMap::new(),
@@ -247,6 +269,52 @@ impl ExportQueue {
             }
         }
     }
+
+    /// Run `rename_op` while holding the queue mutex, refusing if a job is
+    /// currently running on `old_path`, and rewriting any queued/paused jobs
+    /// that still reference `old_path` to `new_path`.
+    pub fn with_idle_input_rename<T, E, B, F>(
+        &self,
+        old_path: &Path,
+        new_path: &Path,
+        on_busy: B,
+        rename_op: F,
+    ) -> Result<T, E>
+    where
+        B: FnOnce() -> E,
+        F: FnOnce() -> Result<T, E>,
+    {
+        let (lock, _) = &*self.inner;
+        let mut state = lock.lock().expect("queue lock");
+        if state
+            .running_input
+            .as_deref()
+            .is_some_and(|p| paths_match(p, old_path))
+        {
+            return Err(on_busy());
+        }
+        let out = rename_op()?;
+        let state = &mut *state;
+        for job in state.exports.iter_mut().chain(state.proxies.iter_mut()) {
+            if paths_match(job.kind.input_path(), old_path) {
+                *job.kind.input_path_mut() = new_path.to_path_buf();
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let na = a.to_string_lossy().replace('/', "\\");
+        let nb = b.to_string_lossy().replace('/', "\\");
+        na.eq_ignore_ascii_case(&nb)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
 }
 
 impl Drop for ExportQueue {
@@ -308,6 +376,7 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
                         .pop_front()
                         .or_else(|| state.proxies.pop_front())
                         .expect("has_work checked");
+                    state.running_input = Some(next.kind.input_path().to_path_buf());
                     state.statuses.insert(next.id, JobStatus::Running);
                     let listener = state.on_change.clone();
                     break (next, listener);
@@ -401,6 +470,7 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
 
         let listener_on_done = {
             let mut state = lock.lock().expect("queue lock");
+            state.running_input = None;
             state.progress.remove(&job_id);
             state.statuses.insert(job.id, outcome.clone());
             let listener = state.on_change.clone();
@@ -409,6 +479,59 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
         };
         if let Some(cb) = listener_on_done {
             cb(job.id, &outcome);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_idle_input_rename_rewrites_queued_jobs_and_rejects_running_input() {
+        let queue = ExportQueue::new(false);
+        queue.set_buffer_active(true);
+
+        let old_path = PathBuf::from("D:\\clips\\old.mkv");
+        let new_path = PathBuf::from("D:\\clips\\new.mkv");
+
+        let _job_id = queue.enqueue(
+            JobPriority::Proxy,
+            ExportJobKind::Proxy {
+                input: old_path.clone(),
+                output: PathBuf::from("D:\\clips\\.cache\\proxies\\clip-1.mp4"),
+                is_hdr: false,
+                tonemap: TonemapConfig::default(),
+            },
+        );
+
+        queue
+            .with_idle_input_rename(&old_path, &new_path, || "busy", || Ok(()))
+            .expect("rename succeeds while queued job is paused");
+
+        {
+            let (lock, _) = &*queue.inner;
+            let state = lock.lock().expect("queue lock");
+            assert_eq!(state.proxies.len(), 1);
+            assert_eq!(state.proxies[0].kind.input_path(), new_path.as_path());
+        }
+
+        // Simulate a running job on `new_path` and verify busy rejection.
+        {
+            let (lock, _) = &*queue.inner;
+            let mut state = lock.lock().expect("queue lock");
+            state.running_input = Some(new_path.clone());
+        }
+
+        let err = queue
+            .with_idle_input_rename(&new_path, &old_path, || "busy", || Ok(()))
+            .expect_err("rename should be rejected while job is running");
+        assert_eq!(err, "busy");
+
+        {
+            let (lock, _) = &*queue.inner;
+            let mut state = lock.lock().expect("queue lock");
+            state.running_input = None;
         }
     }
 }

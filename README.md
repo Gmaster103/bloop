@@ -107,6 +107,9 @@ These descriptions match the in-app tooltips and captions (`crates/bloop-app/src
 - **Hide window from capture (`hide_from_capture`):** Off by default so the main `bloop` window remains visible in Discord streams and screen shares; turn on to flag the main window with `WDA_EXCLUDEFROMCAPTURE` (also hides it from `bloop` recordings/Live Preview). Takes effect immediately.
 - **Clean clip folder (`clean_clip_folder`):** Off by default. Turning this on keeps only flat `.mkv` clips in the Clips folder and stores `library.db`, sidecar metadata, ring buffer segments, cache, default screenshots, and default exports in the Support / Data folder (`data_folder`). Existing files are not moved.
 - **Support / Data folder (`data_folder`):** Defaults to `%LOCALAPPDATA%\bloop\data`; overrideable in **Settings → Storage** to move buffer writes and metadata to another drive.
+- **Auto-detect active game or app (`detect_active_app`):** On by default. Inspects the topmost window on the captured monitor offline (no hooks, no network) to name files (`<Game> YYYY-MM-DD HH-MM-SS`) and tag clips/screenshots.
+- **Organize in per-game subfolders (`game_subfolders`):** Off by default. Replaces the `YYYY-MM-DD` subfolder with the detected game name for new clips, recordings, and screenshots without moving existing files.
+- **Game Aliases (`game_aliases`):** Local `exe -> name` overrides stored in `settings.json` and editable in **Settings → Storage** (or directly from the inspector's **Edit Game** form).
 
 ---
 

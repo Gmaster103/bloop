@@ -47,6 +47,10 @@ pub struct SaveRequest {
     /// Optional separate directory for the `.bloop.json` sidecar (clean mode).
     /// When `None`, the sidecar is written next to the MKV clip.
     pub sidecar_dir: Option<PathBuf>,
+    /// Detected or inherited game/app display name stored in the sidecar.
+    pub game: Option<String>,
+    /// Detected or inherited executable name (lowercase, e.g. `eldenring.exe`).
+    pub exe_name: Option<String>,
 }
 
 /// A clip that was written to disk.
@@ -64,6 +68,10 @@ pub struct SavedClip {
     pub truncated: bool,
     /// Size of the clip file in bytes.
     pub bytes: u64,
+    /// Detected or inherited game/app display name, if any.
+    pub game: Option<String>,
+    /// Detected or inherited executable name (lowercase), if any.
+    pub exe_name: Option<String>,
 }
 
 /// Why a save could not produce a clip. No empty or partial file survives an
@@ -181,6 +189,8 @@ pub fn save_clip(
         color: plan.head.color,
         truncated: plan.truncated,
         bytes,
+        game: req.game.clone(),
+        exe_name: req.exe_name.clone(),
     };
 
     if let Err(error) = write_sidecar(&saved, req.sidecar_dir.as_deref()) {
@@ -441,14 +451,46 @@ fn write_sidecar(clip: &SavedClip, sidecar_dir: Option<&Path>) -> io::Result<()>
         }
         None => clip.path.with_extension("bloop.json"),
     };
+    let mut extra = String::new();
+    if let Some(game) = clip.game.as_deref().filter(|s| !s.trim().is_empty()) {
+        extra.push_str(",\"game\":");
+        extra.push_str(&json_string_literal(game));
+    }
+    if let Some(exe) = clip.exe_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        extra.push_str(",\"exe_name\":");
+        extra.push_str(&json_string_literal(exe));
+    }
     let json = format!(
-        "{{\"color\":{},\"start_ns\":{},\"duration_ns\":{},\"truncated\":{}}}",
+        "{{\"color\":{},\"start_ns\":{},\"duration_ns\":{},\"truncated\":{},\"favorite\":false{}}}",
         color_json(&clip.color),
         clip.start_ns,
         clip.duration_ns,
-        clip.truncated
+        clip.truncated,
+        extra
     );
     fs::write(sidecar, json)
+}
+
+fn json_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The colour description as flat JSON, because the sidecar needs no schema to

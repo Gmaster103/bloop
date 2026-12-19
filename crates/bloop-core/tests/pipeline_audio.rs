@@ -332,6 +332,8 @@ fn pipeline_muxes_multiple_stems_rotates_and_saves_playable_mkv() {
             dest_dir: dir.join("clips"),
             filename_stem: "first".to_string(),
             sidecar_dir: None,
+            game: None,
+            exe_name: None,
         })
         .expect("first save succeeds");
 
@@ -346,6 +348,8 @@ fn pipeline_muxes_multiple_stems_rotates_and_saves_playable_mkv() {
             dest_dir: dir.join("clips"),
             filename_stem: "second".to_string(),
             sidecar_dir: None,
+            game: None,
+            exe_name: None,
         })
         .expect("second save succeeds");
 
@@ -504,6 +508,8 @@ fn device_loss_pads_silence_and_restores_without_stopping_capture() {
             dest_dir: dir.join("clips"),
             filename_stem: "recovered".to_string(),
             sidecar_dir: None,
+            game: None,
+            exe_name: None,
         })
         .expect("save succeeds after device loss");
 
@@ -637,6 +643,8 @@ fn pipeline_merges_multiple_stems_into_single_playable_mkv() {
             dest_dir: dir.join("clips"),
             filename_stem: "merged-first".to_string(),
             sidecar_dir: None,
+            game: None,
+            exe_name: None,
         })
         .expect("first save succeeds");
 
@@ -653,6 +661,8 @@ fn pipeline_merges_multiple_stems_into_single_playable_mkv() {
             dest_dir: dir.join("clips"),
             filename_stem: "merged-second".to_string(),
             sidecar_dir: None,
+            game: None,
+            exe_name: None,
         })
         .expect("second save succeeds");
 
@@ -843,6 +853,8 @@ fn merged_audio_survives_single_stem_device_loss() {
             dest_dir: dir.join("clips"),
             filename_stem: "merged-recovered".to_string(),
             sidecar_dir: None,
+            game: None,
+            exe_name: None,
         })
         .expect("save succeeds after device loss");
 

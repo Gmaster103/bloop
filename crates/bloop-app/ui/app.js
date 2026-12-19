@@ -1,6 +1,11 @@
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
+const INSPECTOR_WIDTH_STORAGE_KEY = "bloop.inspectorWidthPx";
+const INSPECTOR_DEFAULT_WIDTH = 420;
+const INSPECTOR_MIN_WIDTH = 360;
+const LIBRARY_MIN_WIDTH = 260;
+
 const state = {
   view: "clips",
   filter: "all",
@@ -38,6 +43,16 @@ const state = {
   recordingInputId: null,
   livePreviewVisible: false,
   audioProcesses: null,
+  renamingClip: false,
+  renameSubmitting: false,
+  searchQuery: "",
+  gameFilter: "all",
+  favoritesOnly: false,
+  sortBy: "newest",
+  editingGame: false,
+  bulkGameOpen: false,
+  inspectorWidthPx: INSPECTOR_DEFAULT_WIDTH,
+  inspectorExpanded: false,
 };
 
 const el = (id) => document.getElementById(id);
@@ -281,19 +296,26 @@ async function refreshLibrary() {
 
   state.clips = filteredClips ?? allClips;
   state.screenshots = filteredShots ?? allShots;
+  populateGameFilterAndDatalist(allClips, allShots);
   pruneMultiSelection();
   renderLibraryGrid();
 
   if (state.view === "clips" && state.selectedClipId !== null) {
     const stillExists = allClips.find((c) => c.id === state.selectedClipId);
     if (stillExists) {
+      if (!state.renamingClip) {
+        el("inspector-title").textContent = stillExists.title;
+      }
+      updateInspectorFavoriteAndGame(stillExists);
       updateInspectorPreview(stillExists);
+      updateOutputPathDefault(stillExists);
     } else {
       closeInspector();
     }
   } else if (state.view === "screenshots" && state.selectedScreenshotId !== null) {
     const stillExists = allShots.find((s) => s.id === state.selectedScreenshotId);
     if (stillExists) {
+      updateInspectorFavoriteAndGame(stillExists);
       updateScreenshotInspectorDetails(stillExists);
     } else {
       closeInspector();
@@ -363,8 +385,124 @@ function renderEmptyBody(mode) {
   }
 }
 
-function activeVisibleItems() {
+function activeSourceItems() {
   return state.view === "screenshots" ? state.screenshots : state.clips;
+}
+
+function activeVisibleItems() {
+  const source = activeSourceItems();
+  const q = state.searchQuery.trim().toLowerCase();
+  const filtered = source.filter((item) => {
+    if (state.favoritesOnly && !item.favorite) return false;
+    if (state.gameFilter === "__none__" && item.game) return false;
+    if (
+      state.gameFilter !== "all" &&
+      state.gameFilter !== "__none__" &&
+      item.game !== state.gameFilter
+    ) {
+      return false;
+    }
+    if (q) {
+      const titleMatch = (item.title || "").toLowerCase().includes(q);
+      const gameMatch = (item.game || "").toLowerCase().includes(q);
+      if (!titleMatch && !gameMatch) return false;
+    }
+    return true;
+  });
+
+  const sorted = [...filtered];
+  if (state.sortBy === "oldest") {
+    sorted.sort((a, b) => a.created_at_s - b.created_at_s || a.id - b.id);
+  } else if (state.sortBy === "largest") {
+    sorted.sort((a, b) => itemTotalBytes(b) - itemTotalBytes(a) || b.created_at_s - a.created_at_s);
+  } else if (state.sortBy === "longest" && state.view !== "screenshots") {
+    sorted.sort((a, b) => (b.duration_ns || 0) - (a.duration_ns || 0) || b.created_at_s - a.created_at_s);
+  } else {
+    sorted.sort((a, b) => b.created_at_s - a.created_at_s || b.id - a.id);
+  }
+  return sorted;
+}
+
+function hasActiveLibraryFilters() {
+  return (
+    state.searchQuery.trim().length > 0 ||
+    state.gameFilter !== "all" ||
+    state.favoritesOnly
+  );
+}
+
+function populateGameFilterAndDatalist(allClips = state.clips, allShots = state.screenshots) {
+  const source = activeSourceItems();
+  const gameCounts = new Map();
+  let untaggedCount = 0;
+  for (const item of source) {
+    if (item.game) {
+      gameCounts.set(item.game, (gameCounts.get(item.game) || 0) + 1);
+    } else {
+      untaggedCount += 1;
+    }
+  }
+  const favCount = source.filter((item) => item.favorite).length;
+  const favBtn = el("btn-filter-favorites");
+  el("favorites-count").textContent = String(favCount);
+  favBtn.classList.toggle("is-active", state.favoritesOnly);
+  favBtn.setAttribute("aria-pressed", String(state.favoritesOnly));
+
+  const select = el("library-game-filter");
+  const prev = state.gameFilter;
+  select.innerHTML = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "all";
+  allOpt.textContent = `All Games (${source.length})`;
+  select.appendChild(allOpt);
+
+  const sortedGames = Array.from(gameCounts.keys()).sort((a, b) =>
+    a.toLowerCase().localeCompare(b.toLowerCase())
+  );
+  for (const game of sortedGames) {
+    const opt = document.createElement("option");
+    opt.value = game;
+    opt.textContent = `${game} (${gameCounts.get(game)})`;
+    select.appendChild(opt);
+  }
+  if (untaggedCount > 0) {
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "__none__";
+    noneOpt.textContent = `Uncategorized (${untaggedCount})`;
+    select.appendChild(noneOpt);
+  }
+
+  const valid =
+    prev === "all" ||
+    (prev === "__none__" && untaggedCount > 0) ||
+    gameCounts.has(prev);
+  state.gameFilter = valid ? prev : "all";
+  select.value = state.gameFilter;
+
+  const longestOpt = el("sort-option-longest");
+  if (longestOpt) {
+    longestOpt.hidden = state.view === "screenshots";
+    longestOpt.disabled = state.view === "screenshots";
+  }
+  if (state.view === "screenshots" && state.sortBy === "longest") {
+    state.sortBy = "newest";
+    el("library-sort").value = "newest";
+  }
+
+  const datalist = el("game-names-datalist");
+  if (datalist) {
+    const everyGame = new Set();
+    for (const c of allClips) if (c.game) everyGame.add(c.game);
+    for (const s of allShots) if (s.game) everyGame.add(s.game);
+    datalist.innerHTML = "";
+    for (const g of Array.from(everyGame).sort((a, b) =>
+      a.toLowerCase().localeCompare(b.toLowerCase())
+    )) {
+      const opt = document.createElement("option");
+      opt.value = g;
+      datalist.appendChild(opt);
+    }
+  }
 }
 
 function itemTotalBytes(item) {
@@ -402,9 +540,11 @@ function pruneMultiSelection() {
 
 function clearMultiSelection({ render = true } = {}) {
   state.selectionMode = false;
+  state.bulkGameOpen = false;
   state.multiSelectedIds.clear();
   state.lastSelectionAnchorId = null;
   el("bulk-delete-confirm").classList.add("hidden");
+  el("bulk-game-popover").classList.add("hidden");
   updateSelectionBar();
   if (render) {
     renderLibraryGrid();
@@ -413,11 +553,13 @@ function clearMultiSelection({ render = true } = {}) {
 
 function updateSelectionBar() {
   const wrap = el("library-toolbar-wrap");
+  const sourceItems = activeSourceItems();
   const items = activeVisibleItems();
-  if (items.length === 0) {
+  if (sourceItems.length === 0) {
     wrap.classList.add("hidden");
     wrap.classList.remove("is-selecting");
     el("bulk-delete-confirm").classList.add("hidden");
+    el("bulk-game-popover").classList.add("hidden");
     return;
   }
 
@@ -428,36 +570,49 @@ function updateSelectionBar() {
   const summaryEl = el("library-toolbar-summary");
   const btnSelectAll = el("btn-select-all");
   const btnToggleMode = el("btn-toggle-select-mode");
+  const btnBulkFav = el("btn-bulk-favorite");
+  const btnBulkGame = el("btn-bulk-set-game");
   const btnBulkDelete = el("btn-bulk-delete");
   const btnCancel = el("btn-selection-cancel");
 
   if (!selecting) {
     const totalBytes = items.reduce((sum, item) => sum + itemTotalBytes(item), 0);
-    summaryEl.textContent = `${items.length} ${mediaNoun(items.length)} · ${formatBytes(totalBytes)}`;
+    summaryEl.textContent = hasActiveLibraryFilters()
+      ? `${items.length} of ${sourceItems.length} ${mediaNoun(sourceItems.length)} · ${formatBytes(totalBytes)}`
+      : `${items.length} ${mediaNoun(items.length)} · ${formatBytes(totalBytes)}`;
     btnToggleMode.classList.remove("hidden");
     btnSelectAll.classList.add("hidden");
+    btnBulkFav.classList.add("hidden");
+    btnBulkGame.classList.add("hidden");
     btnBulkDelete.classList.add("hidden");
     btnCancel.classList.add("hidden");
     el("bulk-delete-confirm").classList.add("hidden");
+    el("bulk-game-popover").classList.add("hidden");
     return;
   }
 
   const selectedItems = items.filter((item) => state.multiSelectedIds.has(item.id));
   const count = selectedItems.length;
   const selectedBytes = selectedItems.reduce((sum, item) => sum + itemTotalBytes(item), 0);
+  const allFavorited = count > 0 && selectedItems.every((item) => item.favorite);
 
   summaryEl.textContent =
     count > 0
       ? `${count} ${mediaNoun(count)} selected (${formatBytes(selectedBytes)})`
-      : `Select ${state.view === "screenshots" ? "screenshots" : "clips"} to delete`;
+      : `Select ${state.view === "screenshots" ? "screenshots" : "clips"} to organize or delete`;
 
   btnToggleMode.classList.add("hidden");
   btnSelectAll.classList.remove("hidden");
+  btnBulkFav.classList.remove("hidden");
+  btnBulkGame.classList.remove("hidden");
   btnBulkDelete.classList.remove("hidden");
   btnCancel.classList.remove("hidden");
 
   const allSelected = count === items.length && items.length > 0;
   btnSelectAll.textContent = allSelected ? "Deselect All" : "Select All";
+  btnBulkFav.disabled = count === 0;
+  btnBulkFav.textContent = allFavorited ? "☆ Unfavorite" : "★ Favorite";
+  btnBulkGame.disabled = count === 0;
   btnBulkDelete.disabled = count === 0 || state.bulkDeleting;
   btnBulkDelete.textContent = count > 0 ? `Delete Selected (${count})` : "Delete Selected";
 
@@ -469,6 +624,10 @@ function updateSelectionBar() {
       el("bulk-delete-confirm-title").textContent = `Remove ${count} ${mediaNoun(count)} from the library?`;
       el("btn-bulk-delete-confirm").textContent = `Confirm Delete (${count})`;
     }
+  }
+  if (count === 0) {
+    el("bulk-game-popover").classList.add("hidden");
+    state.bulkGameOpen = false;
   }
 }
 
@@ -583,22 +742,111 @@ function createCardSelectButton(item) {
   return btn;
 }
 
+function createCardFavoriteButton(item) {
+  const isFav = !!item.favorite;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = `card-fav-btn${isFav ? " is-favorited" : ""}`;
+  btn.textContent = isFav ? "★" : "☆";
+  btn.setAttribute("aria-pressed", String(isFav));
+  btn.setAttribute("aria-label", isFav ? `Remove ${item.title} from favorites` : `Favorite ${item.title}`);
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const nextFav = !item.favorite;
+    try {
+      if (state.view === "screenshots") {
+        await invoke("set_screenshot_favorite", { screenshotId: item.id, favorite: nextFav });
+      } else {
+        await invoke("set_clip_favorite", { clipId: item.id, favorite: nextFav });
+      }
+      await refreshLibrary();
+    } catch (err) {
+      showToast("Favorite update failed", String(err), { error: true });
+    }
+  });
+  return btn;
+}
+
+function updateInspectorFavoriteAndGame(item) {
+  const isFav = !!item.favorite;
+  const favBtn = el(state.view === "screenshots" ? "btn-shot-favorite" : "btn-clip-favorite");
+  if (favBtn) {
+    favBtn.textContent = isFav ? "★ Favorited" : "☆ Favorite";
+    favBtn.classList.toggle("is-favorited", isFav);
+    favBtn.setAttribute("aria-pressed", String(isFav));
+  }
+  const badge = el("inspector-game-badge");
+  if (badge) {
+    if (item.game) {
+      badge.textContent = item.game;
+      badge.classList.remove("is-empty");
+    } else {
+      badge.textContent = "No game";
+      badge.classList.add("is-empty");
+    }
+  }
+}
+
+function openEditGameForm() {
+  const item =
+    state.view === "screenshots"
+      ? state.screenshots.find((s) => s.id === state.selectedScreenshotId)
+      : state.clips.find((c) => c.id === state.selectedClipId);
+  if (!item) return;
+  closeRenameClipForm();
+  state.editingGame = true;
+  el("inspector-game-display").classList.add("hidden");
+  el("edit-game-form").classList.remove("hidden");
+  const input = el("edit-game-input");
+  input.value = item.game || "";
+
+  const exeWrap = el("edit-game-exe-options");
+  if (item.exe_name) {
+    exeWrap.classList.remove("hidden");
+    el("lbl-remember-game-alias").textContent = `Remember for ${item.exe_name}`;
+    el("lbl-apply-game-all-exe").textContent = `Apply to all items from ${item.exe_name}`;
+    el("chk-remember-game-alias").checked = false;
+    el("chk-apply-game-all-exe").checked = false;
+  } else {
+    exeWrap.classList.add("hidden");
+  }
+  input.focus();
+  input.select();
+}
+
+function closeEditGameForm() {
+  state.editingGame = false;
+  el("edit-game-form").classList.add("hidden");
+  el("inspector-game-display").classList.remove("hidden");
+}
+
 function renderLibraryGrid() {
   const grid = el("library-grid");
   const empty = el("library-empty");
+  const emptyFiltered = el("library-empty-filtered");
   grid.innerHTML = "";
   updateSelectionBar();
   grid.classList.toggle("is-selecting", isMultiSelectActive());
 
+  const sourceItems = activeSourceItems();
+  const visibleItems = activeVisibleItems();
+
   if (state.view === "screenshots") {
-    if (state.screenshots.length === 0) {
+    if (sourceItems.length === 0) {
       el("empty-title").textContent = "No screenshots yet";
       renderEmptyBody("screenshots");
       empty.classList.remove("hidden");
+      emptyFiltered.classList.add("hidden");
       return;
     }
     empty.classList.add("hidden");
-    for (const shot of state.screenshots) {
+    if (visibleItems.length === 0) {
+      el("empty-filtered-title").textContent = "No screenshots match your filters";
+      emptyFiltered.classList.remove("hidden");
+      return;
+    }
+    emptyFiltered.classList.add("hidden");
+    for (const shot of visibleItems) {
       const isMultiSelected = state.multiSelectedIds.has(shot.id);
       const isInspected = shot.id === state.selectedScreenshotId;
       const card = document.createElement("div");
@@ -645,6 +893,7 @@ function renderLibraryGrid() {
       resBadge.textContent = `${shot.width}×${shot.height}`;
       thumbWrap.appendChild(resBadge);
 
+      thumbWrap.appendChild(createCardFavoriteButton(shot));
       thumbWrap.appendChild(createCardSelectButton(shot));
 
       const body = document.createElement("div");
@@ -660,6 +909,12 @@ function renderLibraryGrid() {
 
       body.appendChild(title);
       body.appendChild(sub);
+      if (shot.game) {
+        const pill = document.createElement("span");
+        pill.className = "card-game-pill";
+        pill.textContent = shot.game;
+        body.appendChild(pill);
+      }
       card.appendChild(thumbWrap);
       card.appendChild(body);
       grid.appendChild(card);
@@ -667,15 +922,22 @@ function renderLibraryGrid() {
     return;
   }
 
-  if (state.clips.length === 0) {
+  if (sourceItems.length === 0) {
     el("empty-title").textContent = "No clips indexed yet";
     renderEmptyBody("clips");
     empty.classList.remove("hidden");
+    emptyFiltered.classList.add("hidden");
     return;
   }
   empty.classList.add("hidden");
+  if (visibleItems.length === 0) {
+    el("empty-filtered-title").textContent = "No clips match your filters";
+    emptyFiltered.classList.remove("hidden");
+    return;
+  }
+  emptyFiltered.classList.add("hidden");
 
-  for (const clip of state.clips) {
+  for (const clip of visibleItems) {
     const isMultiSelected = state.multiSelectedIds.has(clip.id);
     const isInspected = clip.id === state.selectedClipId;
     const card = document.createElement("div");
@@ -740,6 +1002,7 @@ function renderLibraryGrid() {
     durBadge.textContent = formatDuration(clip.duration_ns);
     thumbWrap.appendChild(durBadge);
 
+    thumbWrap.appendChild(createCardFavoriteButton(clip));
     thumbWrap.appendChild(createCardSelectButton(clip));
 
     const body = document.createElement("div");
@@ -755,6 +1018,12 @@ function renderLibraryGrid() {
 
     body.appendChild(title);
     body.appendChild(sub);
+    if (clip.game) {
+      const pill = document.createElement("span");
+      pill.className = "card-game-pill";
+      pill.textContent = clip.game;
+      body.appendChild(pill);
+    }
     card.appendChild(thumbWrap);
     card.appendChild(body);
     grid.appendChild(card);
@@ -767,6 +1036,7 @@ async function selectClip(clipId) {
   state.selectedScreenshotId = null;
   state.selectedProbe = null;
   state.outputEditedManually = false;
+  closeRenameClipForm();
   el("delete-confirm").classList.add("hidden");
   el("clip-inspector").classList.remove("hidden");
   el("screenshot-inspector").classList.add("hidden");
@@ -775,14 +1045,19 @@ async function selectClip(clipId) {
   const clip = state.clips.find((c) => c.id === clipId);
   if (!clip) return;
 
-  el("inspector-pane").classList.remove("hidden");
-  el("inspector-title").textContent = clip.title;
+  setInspectorVisible(true);
+  const titleEl = el("inspector-title");
+  titleEl.textContent = clip.title;
+  titleEl.classList.add("is-renamable");
+  titleEl.dataset.tooltip = "Double-click or press F2 to rename this master MKV clip.";
   el("inspector-meta").textContent = `${clip.is_hdr ? "HDR PQ BT.2020" : "SDR BT.709"} · ${formatBytes(
     clip.bytes
   )}`;
   el("tonemap-sdr-white").value = String(Math.round(clip.sdr_white_nits || 203));
   el("yt-passthrough-hdr").checked = !!clip.is_hdr;
 
+  closeEditGameForm();
+  updateInspectorFavoriteAndGame(clip);
   updateInspectorPreview(clip);
   updateOutputPathDefault(clip);
   updatePresetVisibility(clip);
@@ -816,6 +1091,7 @@ function selectScreenshot(shotId) {
   state.selectedScreenshotId = shotId;
   state.selectedClipId = null;
   state.selectedProbe = null;
+  closeRenameClipForm();
   const video = el("preview-video");
   video.pause();
   video.removeAttribute("src");
@@ -823,13 +1099,18 @@ function selectScreenshot(shotId) {
   el("clip-inspector").classList.add("hidden");
   el("screenshot-inspector").classList.remove("hidden");
   el("shot-delete-confirm").classList.add("hidden");
-  el("inspector-pane").classList.remove("hidden");
+  setInspectorVisible(true);
 
-  el("inspector-title").textContent = shot.title;
+  const titleEl = el("inspector-title");
+  titleEl.textContent = shot.title;
+  titleEl.classList.remove("is-renamable");
+  delete titleEl.dataset.tooltip;
   el("inspector-meta").textContent = `${shot.width}×${shot.height} · ${
     shot.is_hdr ? "HDR + sRGB PNG" : "SDR sRGB PNG"
   } · ${shot.is_region ? "Region" : "Full Display"}`;
   el("shot-preview-img").src = convertFileSrc(shot.path);
+  closeEditGameForm();
+  updateInspectorFavoriteAndGame(shot);
   updateScreenshotInspectorDetails(shot);
 
   renderLibraryGrid();
@@ -866,7 +1147,216 @@ function updateScreenshotInspectorDetails(shot) {
   addRow("Saved", formatDate(shot.created_at_s));
 }
 
+function loadSavedInspectorWidth() {
+  try {
+    const raw = window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY);
+    if (!raw) return INSPECTOR_DEFAULT_WIDTH;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.round(parsed);
+    }
+  } catch {
+    // Ignore storage access errors in restricted webview contexts.
+  }
+  return INSPECTOR_DEFAULT_WIDTH;
+}
+
+function saveInspectorWidth(px) {
+  try {
+    window.localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(Math.round(px)));
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
+function getInspectorWidthBounds() {
+  const workspaceWidth = document.querySelector(".workspace")?.clientWidth || window.innerWidth;
+  const max = Math.max(
+    INSPECTOR_MIN_WIDTH,
+    Math.min(Math.round(workspaceWidth * 0.78), workspaceWidth - LIBRARY_MIN_WIDTH)
+  );
+  return { min: INSPECTOR_MIN_WIDTH, max, workspaceWidth };
+}
+
+function getExpandedInspectorWidth() {
+  const { min, max, workspaceWidth } = getInspectorWidthBounds();
+  return Math.max(min, Math.min(Math.round(workspaceWidth * 0.72), max));
+}
+
+function updateExpandInspectorButton() {
+  const btn = el("btn-expand-inspector");
+  if (!btn) return;
+  const expanded = state.inspectorExpanded;
+  btn.textContent = expanded ? "⤡" : "⤢";
+  btn.setAttribute("aria-pressed", String(expanded));
+  btn.setAttribute("aria-label", expanded ? "Restore inspector panel width" : "Expand inspector panel");
+  btn.dataset.tooltip = expanded
+    ? "Restore preview & export panel to your saved width."
+    : "Toggle wider preview & export panel.";
+}
+
+function applyInspectorWidth(px, { persist = false, updateStored = true } = {}) {
+  const pane = el("inspector-pane");
+  const resizer = el("inspector-resizer");
+  const { min, max } = getInspectorWidthBounds();
+  const clamped = Math.round(Math.max(min, Math.min(px, max)));
+  if (pane) {
+    pane.style.width = `${clamped}px`;
+  }
+  if (resizer) {
+    resizer.setAttribute("aria-valuemin", String(min));
+    resizer.setAttribute("aria-valuemax", String(max));
+    resizer.setAttribute("aria-valuenow", String(clamped));
+  }
+  if (updateStored) {
+    state.inspectorWidthPx = clamped;
+  }
+  if (persist) {
+    saveInspectorWidth(clamped);
+  }
+  return clamped;
+}
+
+function setInspectorVisible(visible) {
+  const pane = el("inspector-pane");
+  const resizer = el("inspector-resizer");
+  if (pane) pane.classList.toggle("hidden", !visible);
+  if (resizer) resizer.classList.toggle("hidden", !visible);
+  if (visible) {
+    const targetWidth = state.inspectorExpanded
+      ? getExpandedInspectorWidth()
+      : state.inspectorWidthPx;
+    applyInspectorWidth(targetWidth, { persist: false, updateStored: false });
+    updateExpandInspectorButton();
+  }
+}
+
+function setupInspectorResizer() {
+  const pane = el("inspector-pane");
+  const resizer = el("inspector-resizer");
+  const expandBtn = el("btn-expand-inspector");
+  if (!pane || !resizer) return;
+
+  state.inspectorWidthPx = loadSavedInspectorWidth();
+  applyInspectorWidth(state.inspectorWidthPx, { persist: false, updateStored: true });
+  updateExpandInspectorButton();
+
+  let dragging = false;
+  let activePointerId = null;
+  let startX = 0;
+  let startWidth = state.inspectorWidthPx;
+
+  const endDrag = (pointerId) => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove("is-resizing");
+    document.body.classList.remove("is-resizing-inspector");
+    if (pointerId !== null && pointerId !== undefined) {
+      try {
+        if (resizer.hasPointerCapture(pointerId)) {
+          resizer.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore capture release errors if pointer is already gone.
+      }
+    }
+    activePointerId = null;
+    saveInspectorWidth(state.inspectorWidthPx);
+  };
+
+  resizer.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragging = true;
+    activePointerId = e.pointerId;
+    startX = e.clientX;
+    startWidth = pane.getBoundingClientRect().width;
+    resizer.classList.add("is-resizing");
+    document.body.classList.add("is-resizing-inspector");
+    try {
+      resizer.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors.
+    }
+  });
+
+  resizer.addEventListener("pointermove", (e) => {
+    if (!dragging || e.pointerId !== activePointerId) return;
+    const next = startWidth + (startX - e.clientX);
+    if (state.inspectorExpanded) {
+      state.inspectorExpanded = false;
+      updateExpandInspectorButton();
+    }
+    applyInspectorWidth(next, { persist: false, updateStored: true });
+  });
+
+  resizer.addEventListener("pointerup", (e) => {
+    if (e.pointerId === activePointerId) {
+      endDrag(e.pointerId);
+    }
+  });
+
+  resizer.addEventListener("pointercancel", (e) => {
+    if (e.pointerId === activePointerId) {
+      endDrag(e.pointerId);
+    }
+  });
+
+  resizer.addEventListener("dblclick", () => {
+    state.inspectorExpanded = false;
+    updateExpandInspectorButton();
+    applyInspectorWidth(INSPECTOR_DEFAULT_WIDTH, { persist: true, updateStored: true });
+  });
+
+  resizer.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 64 : 24;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      state.inspectorExpanded = false;
+      updateExpandInspectorButton();
+      applyInspectorWidth(pane.getBoundingClientRect().width + step, {
+        persist: true,
+        updateStored: true,
+      });
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      state.inspectorExpanded = false;
+      updateExpandInspectorButton();
+      applyInspectorWidth(pane.getBoundingClientRect().width - step, {
+        persist: true,
+        updateStored: true,
+      });
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      state.inspectorExpanded = false;
+      updateExpandInspectorButton();
+      applyInspectorWidth(INSPECTOR_DEFAULT_WIDTH, { persist: true, updateStored: true });
+    }
+  });
+
+  if (expandBtn) {
+    expandBtn.addEventListener("click", () => {
+      state.inspectorExpanded = !state.inspectorExpanded;
+      const targetWidth = state.inspectorExpanded
+        ? getExpandedInspectorWidth()
+        : state.inspectorWidthPx;
+      applyInspectorWidth(targetWidth, { persist: false, updateStored: false });
+      updateExpandInspectorButton();
+    });
+  }
+
+  window.addEventListener("resize", () => {
+    if (pane.classList.contains("hidden")) return;
+    const targetWidth = state.inspectorExpanded
+      ? getExpandedInspectorWidth()
+      : state.inspectorWidthPx;
+    applyInspectorWidth(targetWidth, { persist: false, updateStored: false });
+  });
+}
+
 function closeInspector({ render = true } = {}) {
+  closeRenameClipForm();
+  closeEditGameForm();
   state.selectedClipId = null;
   state.selectedScreenshotId = null;
   state.selectedProbe = null;
@@ -874,9 +1364,103 @@ function closeInspector({ render = true } = {}) {
   video.pause();
   video.removeAttribute("src");
   video.load();
-  el("inspector-pane").classList.add("hidden");
+  setInspectorVisible(false);
   if (render) {
     renderLibraryGrid();
+  }
+}
+
+function openRenameClipForm() {
+  if (state.view !== "clips" || state.selectedClipId === null) return;
+  const clip = state.clips.find((c) => c.id === state.selectedClipId);
+  if (!clip) return;
+
+  state.renamingClip = true;
+  state.renameSubmitting = false;
+  el("delete-confirm").classList.add("hidden");
+  el("inspector-title").classList.add("hidden");
+  el("rename-clip-form").classList.remove("hidden");
+
+  const errEl = el("rename-clip-error");
+  errEl.textContent = "";
+  errEl.classList.add("hidden");
+
+  const input = el("rename-clip-input");
+  input.disabled = false;
+  input.value = clip.title;
+  el("btn-rename-save").disabled = false;
+  el("btn-rename-save").textContent = "Save";
+  input.focus();
+  input.select();
+}
+
+function closeRenameClipForm() {
+  state.renamingClip = false;
+  state.renameSubmitting = false;
+  el("rename-clip-form").classList.add("hidden");
+  el("inspector-title").classList.remove("hidden");
+  const errEl = el("rename-clip-error");
+  errEl.textContent = "";
+  errEl.classList.add("hidden");
+  el("rename-clip-input").disabled = false;
+  const saveBtn = el("btn-rename-save");
+  saveBtn.disabled = false;
+  saveBtn.textContent = "Save";
+}
+
+async function submitRenameClip() {
+  if (state.renameSubmitting || state.view !== "clips" || state.selectedClipId === null) {
+    return;
+  }
+  const clip = state.clips.find((c) => c.id === state.selectedClipId);
+  if (!clip) {
+    closeRenameClipForm();
+    return;
+  }
+
+  const input = el("rename-clip-input");
+  const errEl = el("rename-clip-error");
+  const raw = input.value.trim();
+  if (!raw) {
+    errEl.textContent = "Clip name cannot be empty.";
+    errEl.classList.remove("hidden");
+    input.focus();
+    return;
+  }
+  if (raw === clip.title) {
+    closeRenameClipForm();
+    return;
+  }
+
+  state.renameSubmitting = true;
+  input.disabled = true;
+  const saveBtn = el("btn-rename-save");
+  saveBtn.disabled = true;
+  saveBtn.textContent = "Saving…";
+  errEl.classList.add("hidden");
+
+  try {
+    const updated = await invoke("rename_clip", {
+      clipId: state.selectedClipId,
+      newName: raw,
+    });
+    const idx = state.clips.findIndex((c) => c.id === updated.id);
+    if (idx !== -1) {
+      state.clips[idx] = updated;
+    }
+    closeRenameClipForm();
+    el("inspector-title").textContent = updated.title;
+    updateOutputPathDefault(updated);
+    await refreshLibrary();
+    showToast("Clip renamed", `${updated.title}.mkv`);
+  } catch (err) {
+    state.renameSubmitting = false;
+    input.disabled = false;
+    saveBtn.disabled = false;
+    saveBtn.textContent = "Save";
+    errEl.textContent = String(err);
+    errEl.classList.remove("hidden");
+    input.focus();
   }
 }
 
@@ -1196,7 +1780,9 @@ function applyJobsSnapshot(jobs) {
   if (state.selectedClipId !== null) {
     const clip = state.clips.find((c) => c.id === state.selectedClipId);
     if (clip && clip.proxy_status !== "ready") {
-      updateInspectorPreview(clip);
+      closeEditGameForm();
+  updateInspectorFavoriteAndGame(clip);
+  updateInspectorPreview(clip);
     }
   }
 }
@@ -1220,7 +1806,9 @@ function applyCaptureStatus(status) {
   }
 
   const active = status.state === "buffering" || status.state === "recording";
-  el("btn-toggle-buffer").textContent = active ? "Stop Buffer" : "Start Buffer";
+  const bufferLabel = active ? "Stop Buffer" : "Start Buffer";
+  el("btn-toggle-buffer").textContent = bufferLabel;
+  el("btn-empty-buffer").textContent = bufferLabel;
   el("btn-save-clip").disabled = !active;
   el("btn-toggle-rec").disabled = !active;
   const recKey = hotkeyOrDash(currentHotkeys().toggle_recording);
@@ -1441,6 +2029,39 @@ function bindEvents() {
 
   el("btn-close-inspector").addEventListener("click", closeInspector);
 
+  el("btn-rename-clip").addEventListener("click", () => {
+    if (state.renamingClip) {
+      closeRenameClipForm();
+    } else {
+      openRenameClipForm();
+    }
+  });
+
+  el("inspector-title").addEventListener("dblclick", () => {
+    if (state.view === "clips" && state.selectedClipId !== null) {
+      openRenameClipForm();
+    }
+  });
+
+  el("rename-clip-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitRenameClip();
+  });
+
+  el("btn-rename-cancel").addEventListener("click", closeRenameClipForm);
+
+  el("rename-clip-input").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeRenameClipForm();
+    }
+  });
+
+  el("rename-clip-input").addEventListener("input", () => {
+    el("rename-clip-error").classList.add("hidden");
+  });
+
   el("btn-reveal-master").addEventListener("click", async () => {
     const clip = state.clips.find((c) => c.id === state.selectedClipId);
     if (!clip) return;
@@ -1452,6 +2073,7 @@ function bindEvents() {
   });
 
   el("btn-delete-clip").addEventListener("click", () => {
+    closeRenameClipForm();
     el("chk-delete-files").checked = false;
     el("delete-confirm").classList.toggle("hidden");
   });
@@ -1920,6 +2542,180 @@ function bindEvents() {
     }
   });
 
+  // Smart Library filter, sort, bulk favorite/game, and inspector metadata controls.
+  el("library-search").addEventListener("input", (e) => {
+    state.searchQuery = e.target.value;
+    el("btn-clear-search").classList.toggle("hidden", !state.searchQuery);
+    pruneMultiSelection();
+    renderLibraryGrid();
+  });
+  el("library-search").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      state.searchQuery = "";
+      e.target.value = "";
+      el("btn-clear-search").classList.add("hidden");
+      e.target.blur();
+      pruneMultiSelection();
+      renderLibraryGrid();
+    }
+  });
+  el("btn-clear-search").addEventListener("click", () => {
+    state.searchQuery = "";
+    el("library-search").value = "";
+    el("btn-clear-search").classList.add("hidden");
+    pruneMultiSelection();
+    renderLibraryGrid();
+  });
+  el("library-game-filter").addEventListener("change", (e) => {
+    state.gameFilter = e.target.value;
+    pruneMultiSelection();
+    renderLibraryGrid();
+  });
+  el("btn-filter-favorites").addEventListener("click", () => {
+    state.favoritesOnly = !state.favoritesOnly;
+    const btn = el("btn-filter-favorites");
+    btn.classList.toggle("is-active", state.favoritesOnly);
+    btn.setAttribute("aria-pressed", String(state.favoritesOnly));
+    pruneMultiSelection();
+    renderLibraryGrid();
+  });
+  el("library-sort").addEventListener("change", (e) => {
+    state.sortBy = e.target.value;
+    renderLibraryGrid();
+  });
+  el("btn-clear-filters").addEventListener("click", () => {
+    state.searchQuery = "";
+    state.gameFilter = "all";
+    state.favoritesOnly = false;
+    el("library-search").value = "";
+    el("btn-clear-search").classList.add("hidden");
+    el("library-game-filter").value = "all";
+    const btn = el("btn-filter-favorites");
+    btn.classList.remove("is-active");
+    btn.setAttribute("aria-pressed", "false");
+    pruneMultiSelection();
+    renderLibraryGrid();
+  });
+
+  el("btn-bulk-favorite").addEventListener("click", async () => {
+    const visible = activeVisibleItems();
+    const selected = visible.filter((item) => state.multiSelectedIds.has(item.id));
+    if (selected.length === 0) return;
+    const nextFav = !selected.every((item) => item.favorite);
+    const ids = selected.map((item) => item.id);
+    try {
+      if (state.view === "screenshots") {
+        await invoke("set_screenshots_favorite", { screenshotIds: ids, favorite: nextFav });
+      } else {
+        await invoke("set_clips_favorite", { clipIds: ids, favorite: nextFav });
+      }
+      await refreshLibrary();
+    } catch (err) {
+      showToast("Bulk favorite failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-bulk-set-game").addEventListener("click", () => {
+    const pop = el("bulk-game-popover");
+    state.bulkGameOpen = pop.classList.contains("hidden");
+    pop.classList.toggle("hidden", !state.bulkGameOpen);
+    if (state.bulkGameOpen) {
+      el("bulk-game-input").value = "";
+      el("bulk-game-input").focus();
+    }
+  });
+  el("btn-bulk-game-cancel").addEventListener("click", () => {
+    state.bulkGameOpen = false;
+    el("bulk-game-popover").classList.add("hidden");
+  });
+  const applyBulkGame = async (gameVal) => {
+    const ids = Array.from(state.multiSelectedIds);
+    if (ids.length === 0) return;
+    try {
+      if (state.view === "screenshots") {
+        await invoke("set_screenshots_game", { screenshotIds: ids, game: gameVal });
+      } else {
+        await invoke("set_clips_game", { clipIds: ids, game: gameVal });
+      }
+      state.bulkGameOpen = false;
+      el("bulk-game-popover").classList.add("hidden");
+      await refreshLibrary();
+    } catch (err) {
+      showToast("Bulk set game failed", String(err), { error: true });
+    }
+  };
+  el("btn-bulk-game-apply").addEventListener("click", () => {
+    const raw = el("bulk-game-input").value.trim();
+    applyBulkGame(raw || null);
+  });
+  el("btn-bulk-game-clear").addEventListener("click", () => applyBulkGame(null));
+  el("bulk-game-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const raw = el("bulk-game-input").value.trim();
+      applyBulkGame(raw || null);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      state.bulkGameOpen = false;
+      el("bulk-game-popover").classList.add("hidden");
+    }
+  });
+
+  el("btn-clip-favorite").addEventListener("click", async () => {
+    if (state.selectedClipId === null) return;
+    const clip = state.clips.find((c) => c.id === state.selectedClipId);
+    if (!clip) return;
+    try {
+      await invoke("set_clip_favorite", { clipId: clip.id, favorite: !clip.favorite });
+      await refreshLibrary();
+    } catch (err) {
+      showToast("Favorite update failed", String(err), { error: true });
+    }
+  });
+  el("btn-shot-favorite").addEventListener("click", async () => {
+    if (state.selectedScreenshotId === null) return;
+    const shot = state.screenshots.find((s) => s.id === state.selectedScreenshotId);
+    if (!shot) return;
+    try {
+      await invoke("set_screenshot_favorite", { screenshotId: shot.id, favorite: !shot.favorite });
+      await refreshLibrary();
+    } catch (err) {
+      showToast("Favorite update failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-edit-game").addEventListener("click", openEditGameForm);
+  el("btn-edit-game-cancel").addEventListener("click", closeEditGameForm);
+  el("edit-game-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const raw = el("edit-game-input").value.trim();
+    const game = raw || null;
+    const rememberAlias = el("chk-remember-game-alias").checked;
+    const applyToAllExe = el("chk-apply-game-all-exe").checked;
+    try {
+      if (state.view === "screenshots" && state.selectedScreenshotId !== null) {
+        await invoke("set_screenshot_game", {
+          screenshotId: state.selectedScreenshotId,
+          game,
+          rememberAlias,
+          applyToAllExe,
+        });
+      } else if (state.selectedClipId !== null) {
+        await invoke("set_clip_game", {
+          clipId: state.selectedClipId,
+          game,
+          rememberAlias,
+          applyToAllExe,
+        });
+      }
+      closeEditGameForm();
+      await refreshLibrary();
+    } catch (err) {
+      showToast("Update game failed", String(err), { error: true });
+    }
+  });
+
   window.addEventListener("keydown", (e) => {
     if (state.recordingInputId) return;
     const modalOpen =
@@ -1929,6 +2725,19 @@ function bindEvents() {
     if (modalOpen) return;
 
     if (e.key === "Escape") {
+      if (state.editingGame) {
+        closeEditGameForm();
+        return;
+      }
+      if (state.renamingClip) {
+        closeRenameClipForm();
+        return;
+      }
+      if (state.bulkGameOpen) {
+        state.bulkGameOpen = false;
+        el("bulk-game-popover").classList.add("hidden");
+        return;
+      }
       const confirmBox = el("bulk-delete-confirm");
       if (!confirmBox.classList.contains("hidden")) {
         confirmBox.classList.add("hidden");
@@ -1940,9 +2749,34 @@ function bindEvents() {
       }
     }
 
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+      const searchEl = el("library-search");
+      if (searchEl && !el("library-toolbar-wrap").classList.contains("hidden")) {
+        e.preventDefault();
+        searchEl.focus();
+        searchEl.select();
+        return;
+      }
+    }
+
     const activeEl = document.activeElement;
     const tag = activeEl?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) {
+      return;
+    }
+
+    if (
+      e.key === "F2" &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      state.view === "clips" &&
+      state.selectedClipId !== null &&
+      !isMultiSelectActive()
+    ) {
+      e.preventDefault();
+      openRenameClipForm();
       return;
     }
 
@@ -2107,6 +2941,9 @@ function populateSettingsModal() {
       ? ""
       : String(d.storage.proxy_retention_days);
   el("set-free-floor-gib").value = String(d.storage.free_space_floor_gib ?? 10);
+  el("set-detect-active-app").checked = d.storage.detect_active_app !== false;
+  el("set-game-subfolders").checked = !!d.storage.game_subfolders;
+  renderDraftGameAliases();
   el("set-free-disk-readout").textContent = `Free space on library volume: ${formatBytes(
     state.settingsSnapshot.free_disk_bytes || 0
   )}`;
@@ -2334,6 +3171,47 @@ function openCompareModal() {
   renderTonemapComparison();
 }
 
+function renderDraftGameAliases() {
+  const list = el("settings-game-aliases-list");
+  if (!list || !state.draftSettings) return;
+  const aliases = state.draftSettings.game_aliases || {};
+  const entries = Object.entries(aliases).sort(([a], [b]) => a.localeCompare(b));
+  list.innerHTML = "";
+  if (entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "setting-caption";
+    empty.textContent = "No saved aliases yet. Edit any clip's game tag or add one below.";
+    list.appendChild(empty);
+    return;
+  }
+  for (const [exe, game] of entries) {
+    const row = document.createElement("div");
+    row.className = "game-alias-row";
+    const exeSpan = document.createElement("span");
+    exeSpan.className = "game-alias-exe";
+    exeSpan.textContent = exe;
+    const arrow = document.createElement("span");
+    arrow.className = "game-alias-arrow";
+    arrow.textContent = "→";
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "game-alias-name";
+    nameSpan.textContent = game;
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "btn btn-ghost btn-xs";
+    rm.textContent = "Remove";
+    rm.addEventListener("click", () => {
+      delete state.draftSettings.game_aliases[exe];
+      renderDraftGameAliases();
+    });
+    row.appendChild(exeSpan);
+    row.appendChild(arrow);
+    row.appendChild(nameSpan);
+    row.appendChild(rm);
+    list.appendChild(row);
+  }
+}
+
 function closeCompareModal() {
   el("compare-modal").classList.add("hidden");
 }
@@ -2351,6 +3229,8 @@ function collectDraftSettingsFromDom() {
   const daysRaw = el("set-proxy-days").value.trim();
   d.storage.proxy_retention_days = daysRaw === "" ? null : Math.max(0, Number(daysRaw) || 0);
   d.storage.free_space_floor_gib = Math.max(0, Number(el("set-free-floor-gib").value) || 0);
+  d.storage.detect_active_app = el("set-detect-active-app").checked;
+  d.storage.game_subfolders = el("set-game-subfolders").checked;
 
   d.exports.auto_discord_on_save = el("set-auto-discord").checked;
   d.exports.allow_while_buffering = el("set-allow-buffering").checked;
@@ -2647,6 +3527,26 @@ function bindSettingsEvents() {
     });
   });
 
+  const addDraftAlias = () => {
+    if (!state.draftSettings) return;
+    const rawExe = el("alias-exe-input").value.trim().toLowerCase();
+    const rawGame = el("alias-game-input").value.trim();
+    if (!rawExe || !rawGame) return;
+    const exe = rawExe.endsWith(".exe") ? rawExe : `${rawExe}.exe`;
+    if (!state.draftSettings.game_aliases) state.draftSettings.game_aliases = {};
+    state.draftSettings.game_aliases[exe] = rawGame;
+    el("alias-exe-input").value = "";
+    el("alias-game-input").value = "";
+    renderDraftGameAliases();
+  };
+  el("btn-add-game-alias").addEventListener("click", addDraftAlias);
+  el("alias-game-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addDraftAlias();
+    }
+  });
+
   el("btn-prune-proxies").addEventListener("click", async () => {
     const rawDays = el("set-proxy-days").value.trim();
     const days = rawDays === "" ? 0 : Math.max(0, Number(rawDays) || 0);
@@ -2787,6 +3687,7 @@ function bindSettingsEvents() {
 async function init() {
   setupTooltips();
   bindEvents();
+  setupInspectorResizer();
 
   await listen("library-updated", () => {
     refreshLibrary();
@@ -2799,7 +3700,8 @@ async function init() {
   });
   await listen("clip-saved", (event) => {
     const clip = event.payload.clip;
-    showToast("Clip saved", `${clip.title} (${clip.is_hdr ? "HDR" : "SDR"})`, {
+    const title = clip.game ? `Clip saved · ${clip.game}` : "Clip saved";
+    showToast(title, `${clip.title} (${clip.is_hdr ? "HDR" : "SDR"})`, {
       actionLabel: "Inspect",
       onAction: () => selectClip(clip.id),
     });
@@ -2832,8 +3734,9 @@ async function init() {
     await refreshLibrary();
     const colorTag = screenshot.is_hdr ? "HDR + sRGB" : "SDR";
     const clipTag = clipboard_ok ? " · Copied to clipboard" : "";
+    const title = screenshot.game ? `Screenshot saved · ${screenshot.game}` : "Screenshot saved";
     showToast(
-      "Screenshot saved",
+      title,
       `${screenshot.width}×${screenshot.height} · ${colorTag}${clipTag}`,
       {
         actionLabel: "Inspect",

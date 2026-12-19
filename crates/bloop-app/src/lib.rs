@@ -185,6 +185,15 @@ pub fn run(initial_root: PathBuf) {
             commands::pick_export_path,
             commands::list_jobs,
             commands::set_allow_while_buffering,
+            commands::rename_clip,
+            commands::set_clip_favorite,
+            commands::set_clips_favorite,
+            commands::set_clip_game,
+            commands::set_clips_game,
+            commands::set_screenshot_favorite,
+            commands::set_screenshots_favorite,
+            commands::set_screenshot_game,
+            commands::set_screenshots_game,
             commands::delete_clip,
             commands::delete_clips,
             commands::delete_screenshot,
@@ -365,9 +374,11 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
                 let state = Arc::clone(&app.state::<Arc<AppState>>());
                 std::thread::spawn(move || {
                     let display_id = state.active_display_id();
+                    let detected = state.detect_app_for_display(display_id);
                     match state.grab_still_for_display(display_id) {
                         Ok((still, _)) => {
-                            if let Err(err) = state.finalize_screenshot(still, None, None) {
+                            if let Err(err) = state.finalize_screenshot(still, None, None, detected)
+                            {
                                 state.emit_screenshot_failed(err);
                             }
                         }
@@ -381,9 +392,12 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
                 let state = Arc::clone(&app.state::<Arc<AppState>>());
                 std::thread::spawn(move || {
                     let display_id = state.active_display_id();
+                    let detected = state.detect_app_for_display(display_id);
                     match state.grab_still_for_display(display_id) {
                         Ok((still, display)) => {
-                            if let Err(err) = state.begin_region_screenshot(still, display) {
+                            if let Err(err) =
+                                state.begin_region_screenshot(still, display, detected)
+                            {
                                 state.emit_screenshot_failed(err);
                             }
                         }

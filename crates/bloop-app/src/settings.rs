@@ -1,5 +1,6 @@
 //! Versioned settings, capture profiles, consequence help strings, and atomic persistence.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use bloop_export::{DiscordPlan, TikTokReframe, TonemapCurve, UploadCapTable};
 use bloop_hotkeys::{detect_conflicts, parse_bind, Action, Bind};
+use bloop_platform::{normalize_exe_name, sanitize_game_name, LocalDateTime};
 use serde::{Deserialize, Serialize};
 
 pub const SETTINGS_VERSION: u32 = 1;
@@ -94,6 +96,8 @@ pub struct StorageSettings {
     pub screenshot_folder: Option<PathBuf>,
     pub proxy_retention_days: Option<u32>,
     pub free_space_floor_gib: u32,
+    pub detect_active_app: bool,
+    pub game_subfolders: bool,
 }
 
 impl Default for StorageSettings {
@@ -105,6 +109,8 @@ impl Default for StorageSettings {
             screenshot_folder: None,
             proxy_retention_days: None,
             free_space_floor_gib: 10,
+            detect_active_app: true,
+            game_subfolders: false,
         }
     }
 }
@@ -139,6 +145,7 @@ fn default_data_folder_from(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageLayout {
     pub clean_mode: bool,
+    pub game_subfolders: bool,
     pub clips_root: PathBuf,
     pub data_root: PathBuf,
     pub db_path: PathBuf,
@@ -166,6 +173,7 @@ impl StorageSettings {
                 .unwrap_or_else(|| clips_root.clone());
             return StorageLayout {
                 clean_mode: false,
+                game_subfolders: self.game_subfolders,
                 data_root: clips_root.clone(),
                 db_path: clips_root.join("library.db"),
                 buffer_dir: clips_root.join("buffer"),
@@ -190,6 +198,7 @@ impl StorageSettings {
 
         StorageLayout {
             clean_mode: true,
+            game_subfolders: self.game_subfolders,
             clips_root,
             db_path: data_root.join("library.db"),
             buffer_dir: data_root.join("buffer"),
@@ -212,8 +221,28 @@ impl StorageLayout {
         }
     }
 
+    pub fn clip_save_dir_for_game(&self, unix_s: i64, game: Option<&str>) -> PathBuf {
+        if !self.game_subfolders {
+            return self.clip_save_dir(unix_s);
+        }
+        let folder = game
+            .and_then(sanitize_game_name)
+            .unwrap_or_else(|| "Desktop".to_string());
+        bloop_store::game_clip_dir(&self.clips_root, self.clean_mode, &folder)
+    }
+
     pub fn recording_save_dir(&self) -> PathBuf {
         self.clips_root.clone()
+    }
+
+    pub fn recording_save_dir_for_game(&self, game: Option<&str>) -> PathBuf {
+        if !self.game_subfolders {
+            return self.recording_save_dir();
+        }
+        let folder = game
+            .and_then(sanitize_game_name)
+            .unwrap_or_else(|| "Desktop".to_string());
+        bloop_store::game_clip_dir(&self.clips_root, self.clean_mode, &folder)
     }
 
     pub fn screenshot_save_dir(&self, unix_s: i64) -> PathBuf {
@@ -223,6 +252,22 @@ impl StorageLayout {
             bloop_store::dated_screenshot_dir(&self.data_root, unix_s)
         } else {
             bloop_store::dated_screenshot_dir(&self.clips_root, unix_s)
+        }
+    }
+
+    pub fn screenshot_save_dir_for_game(&self, unix_s: i64, game: Option<&str>) -> PathBuf {
+        if !self.game_subfolders {
+            return self.screenshot_save_dir(unix_s);
+        }
+        let folder = game
+            .and_then(sanitize_game_name)
+            .unwrap_or_else(|| "Desktop".to_string());
+        if let Some(dir) = &self.custom_screenshot_dir {
+            bloop_store::game_screenshot_dir(dir, true, &folder)
+        } else if self.clean_mode {
+            bloop_store::game_screenshot_dir(&self.data_root, false, &folder)
+        } else {
+            bloop_store::game_screenshot_dir(&self.clips_root, false, &folder)
         }
     }
 
@@ -470,6 +515,7 @@ pub struct AppSettings {
     pub hotkeys: HotkeySettings,
     pub startup: StartupSettings,
     pub capture: CaptureSettings,
+    pub game_aliases: BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -500,6 +546,7 @@ impl AppSettings {
             hotkeys: HotkeySettings::default(),
             startup: StartupSettings::default(),
             capture: CaptureSettings::default(),
+            game_aliases: BTreeMap::new(),
         }
     }
 
@@ -566,8 +613,48 @@ impl AppSettings {
         self.exports.upload_caps.nitro_bytes =
             self.exports.upload_caps.nitro_bytes.max(1024 * 1024);
 
+        let mut normalized_aliases = BTreeMap::new();
+        for (raw_exe, raw_game) in std::mem::take(&mut self.game_aliases) {
+            if let (Some(exe), Some(game)) =
+                (normalize_exe_name(&raw_exe), sanitize_game_name(&raw_game))
+            {
+                normalized_aliases.insert(exe, game);
+            }
+        }
+        self.game_aliases = normalized_aliases;
+
         self.hotkeys.normalize_all()
     }
+}
+
+/// Build a collision-free human-readable filename stem inside `dest_dir`.
+///
+/// Format: `<Game> YYYY-MM-DD HH-MM-SS` when `game` is present, or
+/// `<fallback_prefix>-YYYY-MM-DD HH-MM-SS` otherwise. Appends `-2`, `-3`, ...
+/// if a file with that stem and extension already exists.
+pub fn unique_media_stem(
+    dest_dir: &Path,
+    ext: &str,
+    game: Option<&str>,
+    fallback_prefix: &str,
+    now: &LocalDateTime,
+) -> String {
+    let ts = now.format_filename_timestamp();
+    let base = match game.and_then(sanitize_game_name) {
+        Some(name) => format!("{name} {ts}"),
+        None => format!("{fallback_prefix}-{ts}"),
+    };
+    let clean_ext = ext.trim_start_matches('.');
+    if !dest_dir.join(format!("{base}.{clean_ext}")).exists() {
+        return base;
+    }
+    for n in 2..10_000 {
+        let candidate = format!("{base}-{n}");
+        if !dest_dir.join(format!("{candidate}.{clean_ext}")).exists() {
+            return candidate;
+        }
+    }
+    format!("{base}-overflow")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -699,6 +786,18 @@ pub const SETTINGS_HELP: &[HelpEntryDto] = &[
         label: "Support / Data folder",
         tooltip: "Folder tree holding library.db, metadata sidecars, ring buffer segments, cache, and default screenshots/exports when Clean clip folder is enabled.",
         caption: "Defaults to %LOCALAPPDATA%\\bloop\\data; choose another drive if you want buffer writes off your OS drive.",
+    },
+    HelpEntryDto {
+        id: "detect_active_app",
+        label: "Auto-detect active game or app",
+        tooltip: "Inspects the topmost window on the captured monitor offline (no hooks, no network) to name files and tag clips/screenshots.",
+        caption: "On by default. Turn off to save with generic timestamped filenames and no game tag.",
+    },
+    HelpEntryDto {
+        id: "game_subfolders",
+        label: "Organize in per-game subfolders",
+        tooltip: "Replaces the date subfolder with the detected game name for new clips, recordings, and screenshots.",
+        caption: "Off by default. Existing files are never moved when toggling this setting.",
     },
 ];
 
@@ -891,6 +990,8 @@ mod tests {
             screenshot_folder: None,
             proxy_retention_days: None,
             free_space_floor_gib: 10,
+            detect_active_app: true,
+            game_subfolders: false,
         }
         .resolve_layout();
         assert!(clean_layout.clean_mode);
@@ -937,5 +1038,109 @@ mod tests {
         assert_eq!(settings.active_profile().display_id, 65537);
         assert_eq!(settings.profiles[0].display_id, 0);
         assert_eq!(settings.profiles[1].display_id, 65537);
+    }
+
+    #[test]
+    fn game_subfolders_replace_date_folder_across_standard_clean_and_custom_modes() {
+        let clips = PathBuf::from("D:\\Videos\\bloop");
+        let data = PathBuf::from("E:\\bloop-data");
+        let custom_shots = PathBuf::from("F:\\Shots");
+
+        let std_layout = StorageSettings {
+            clip_folder: clips.clone(),
+            clean_clip_folder: false,
+            data_folder: None,
+            screenshot_folder: None,
+            proxy_retention_days: None,
+            free_space_floor_gib: 10,
+            detect_active_app: true,
+            game_subfolders: true,
+        }
+        .resolve_layout();
+        assert_eq!(
+            std_layout.clip_save_dir_for_game(1_795_737_600, Some("Elden Ring")),
+            clips.join("clips").join("Elden Ring")
+        );
+        assert_eq!(
+            std_layout.recording_save_dir_for_game(Some("Elden Ring")),
+            clips.join("clips").join("Elden Ring")
+        );
+        assert_eq!(
+            std_layout.screenshot_save_dir_for_game(1_795_737_600, Some("Elden Ring")),
+            clips.join("screenshots").join("Elden Ring")
+        );
+
+        let clean_layout = StorageSettings {
+            clip_folder: clips.clone(),
+            clean_clip_folder: true,
+            data_folder: Some(data.clone()),
+            screenshot_folder: None,
+            proxy_retention_days: None,
+            free_space_floor_gib: 10,
+            detect_active_app: true,
+            game_subfolders: true,
+        }
+        .resolve_layout();
+        assert_eq!(
+            clean_layout.clip_save_dir_for_game(1_795_737_600, Some("Elden Ring")),
+            clips.join("Elden Ring")
+        );
+        assert_eq!(
+            clean_layout.screenshot_save_dir_for_game(1_795_737_600, Some("Elden Ring")),
+            data.join("screenshots").join("Elden Ring")
+        );
+
+        let custom_layout = StorageSettings {
+            clip_folder: clips,
+            clean_clip_folder: true,
+            data_folder: Some(data),
+            screenshot_folder: Some(custom_shots.clone()),
+            proxy_retention_days: None,
+            free_space_floor_gib: 10,
+            detect_active_app: true,
+            game_subfolders: true,
+        }
+        .resolve_layout();
+        assert_eq!(
+            custom_layout.screenshot_save_dir_for_game(1_795_737_600, Some("Elden Ring")),
+            custom_shots.join("Elden Ring")
+        );
+    }
+
+    #[test]
+    fn unique_media_stem_handles_collisions_and_game_aliases_normalize() {
+        let dir = std::env::temp_dir().join(format!("bloop-stem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = LocalDateTime {
+            year: 2026,
+            month: 12,
+            day: 4,
+            hour: 18,
+            minute: 30,
+            second: 12,
+        };
+
+        let first = unique_media_stem(&dir, "mkv", Some("Elden Ring™"), "clip", &now);
+        assert_eq!(first, "Elden Ring 2026-12-04 18-30-12");
+        fs::write(dir.join(format!("{first}.mkv")), b"a").unwrap();
+
+        let second = unique_media_stem(&dir, "mkv", Some("Elden Ring"), "clip", &now);
+        assert_eq!(second, "Elden Ring 2026-12-04 18-30-12-2");
+
+        let fallback = unique_media_stem(&dir, "png", None, "shot", &now);
+        assert_eq!(fallback, "shot-2026-12-04 18-30-12");
+
+        let mut settings = AppSettings::default_for_root(dir.clone());
+        settings
+            .game_aliases
+            .insert("EldenRing".to_string(), "Elden Ring: Shadow™".to_string());
+        let _ = settings.validate();
+        assert_eq!(
+            settings.game_aliases.get("eldenring.exe").map(String::as_str),
+            Some("Elden Ring Shadow")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

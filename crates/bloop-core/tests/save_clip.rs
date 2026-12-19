@@ -244,6 +244,8 @@ fn request(dir: &Path, replay_ns: i64, stem: &str) -> SaveRequest {
         dest_dir: dir.to_path_buf(),
         filename_stem: stem.to_string(),
         sidecar_dir: None,
+        game: None,
+        exe_name: None,
     }
 }
 
@@ -634,6 +636,8 @@ fn saves_sidecar_into_separate_dir_leaving_clip_dir_mkv_only() {
             dest_dir: clips_dir.clone(),
             filename_stem: "clean-clip".to_string(),
             sidecar_dir: Some(meta_dir.clone()),
+        game: None,
+        exe_name: None,
         },
     )
     .expect("save with separate sidecar dir succeeds");

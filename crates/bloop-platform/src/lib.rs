@@ -5,6 +5,7 @@
 //! guessed, and a display whose colour space cannot be read is reported as an
 //! error instead of being recorded with a plausible-looking default.
 
+pub mod active_app;
 pub mod audio_capture;
 pub mod capture;
 pub mod clipboard;
@@ -20,6 +21,10 @@ pub mod system;
 use std::error::Error as StdError;
 use std::fmt;
 
+pub use active_app::{
+    detect_active_app, local_now, normalize_exe_name, resolve_app_name, sanitize_game_name,
+    DetectedApp, LocalDateTime,
+};
 pub use audio_capture::{available_audio_sources, supports_process_loopback, WasapiAudioSource};
 
 pub use capture::{

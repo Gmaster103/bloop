@@ -729,6 +729,8 @@ impl Pipeline {
                 dest_dir,
                 filename_stem,
                 sidecar_dir: None,
+                game: None,
+                exe_name: None,
             },
             pinned: Arc::clone(&self.pinned),
             paths,
@@ -745,14 +747,36 @@ impl Pipeline {
         let Some(start_ns) = self.recording_start_ns else {
             return Err(SaveError::NothingBuffered);
         };
+        self.finish_recording_into(
+            self.cfg.output_dir.clone(),
+            format!("recording-{start_ns}"),
+            None,
+            None,
+        )
+    }
+
+    /// Finish the retained run into a specific destination folder and filename
+    /// stem, recording optional detected `game` and `exe_name` metadata.
+    pub fn finish_recording_into(
+        &mut self,
+        dest_dir: PathBuf,
+        filename_stem: String,
+        game: Option<String>,
+        exe_name: Option<String>,
+    ) -> Result<SavedClip, SaveError> {
+        let Some(start_ns) = self.recording_start_ns else {
+            return Err(SaveError::NothingBuffered);
+        };
 
         self.seal_current(true).map_err(save_error)?;
 
         let request = SaveRequest {
             replay_ns: self.newest_ns - start_ns,
-            dest_dir: self.cfg.output_dir.clone(),
-            filename_stem: format!("recording-{start_ns}"),
+            dest_dir,
+            filename_stem,
             sidecar_dir: self.cfg.sidecar_dir.clone(),
+            game,
+            exe_name,
         };
         let saved = {
             let saver = &self.saver;

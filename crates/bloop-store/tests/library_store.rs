@@ -2,7 +2,7 @@
 //! directory scanning, and proxy retention pruning.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bloop_store::{
     dated_screenshot_dir, poster_path, proxy_path, ColorFilter, LibraryStore, NewClip,
@@ -32,6 +32,9 @@ fn upserts_filters_and_deletes_clips() {
             peak_nits: Some(1000.0),
             sdr_white_nits: Some(200.0),
             truncated: false,
+            game: None,
+            exe_name: None,
+            favorite: false,
         })
         .expect("insert hdr");
 
@@ -47,6 +50,9 @@ fn upserts_filters_and_deletes_clips() {
             peak_nits: None,
             sdr_white_nits: None,
             truncated: true,
+            game: None,
+            exe_name: None,
+            favorite: false,
         })
         .expect("insert sdr");
 
@@ -210,6 +216,9 @@ fn upserts_scans_filters_and_deletes_screenshots() {
             peak_nits: None,
             sdr_white_nits: None,
             is_region: false,
+            game: None,
+            exe_name: None,
+            favorite: false,
         })
         .unwrap();
     assert!(store.delete_screenshot(manual.id).unwrap().is_some());
@@ -308,6 +317,9 @@ fn batch_deletes_multiple_clips_and_screenshots() {
         peak_nits: None,
         sdr_white_nits: None,
         truncated: false,
+        game: None,
+        exe_name: None,
+        favorite: false,
     };
     let c1 = store.upsert_clip(&make_clip("c1", 100)).unwrap();
     let c2 = store.upsert_clip(&make_clip("c2", 200)).unwrap();
@@ -340,6 +352,9 @@ fn batch_deletes_multiple_clips_and_screenshots() {
         peak_nits: None,
         sdr_white_nits: None,
         is_region: false,
+        game: None,
+        exe_name: None,
+        favorite: false,
     };
     let s1 = store.upsert_screenshot(&make_shot("s1", 100)).unwrap();
     let s2 = store.upsert_screenshot(&make_shot("s2", 200)).unwrap();
@@ -358,4 +373,230 @@ fn batch_deletes_multiple_clips_and_screenshots() {
     let remaining_shots = store.list_screenshots(ColorFilter::All).unwrap();
     assert_eq!(remaining_shots.len(), 1);
     assert_eq!(remaining_shots[0].id, s3.id);
+}
+
+#[test]
+fn renames_clip_preserving_id_poster_and_proxy_and_checks_path_collisions() {
+    let store = LibraryStore::open_in_memory().expect("in-memory store opens");
+
+    let c1 = store
+        .upsert_clip(&NewClip {
+            path: PathBuf::from("D:\\clips\\Original.mkv"),
+            title: "Original".to_string(),
+            created_at_s: 200,
+            start_ns: 0,
+            duration_ns: 10_000_000_000,
+            bytes: 40_000_000,
+            is_hdr: true,
+            peak_nits: Some(1000.0),
+            sdr_white_nits: Some(203.0),
+            truncated: false,
+            game: Some("Elden Ring".to_string()),
+            exe_name: Some("eldenring.exe".to_string()),
+            favorite: true,
+        })
+        .expect("insert c1");
+    let c2 = store
+        .upsert_clip(&NewClip {
+            path: PathBuf::from("D:\\clips\\Other.mkv"),
+            title: "Other".to_string(),
+            created_at_s: 100,
+            start_ns: 0,
+            duration_ns: 5_000_000_000,
+            bytes: 12_000_000,
+            is_hdr: false,
+            peak_nits: None,
+            sdr_white_nits: None,
+            truncated: false,
+            game: None,
+            exe_name: None,
+            favorite: false,
+        })
+        .expect("insert c2");
+
+    let poster = PathBuf::from("D:\\clips\\.cache\\posters\\clip-1.jpg");
+    let proxy = PathBuf::from("D:\\clips\\.cache\\proxies\\clip-1.mp4");
+    store.set_poster(c1.id, &poster).unwrap();
+    store
+        .set_proxy(c1.id, ProxyStatus::Ready, Some(&proxy))
+        .unwrap();
+
+    // Case-insensitive collision detection against c2, but not against c1 itself.
+    assert!(store
+        .has_clip_at_path_except(Path::new("D:\\clips\\other.mkv"), c1.id)
+        .unwrap());
+    assert!(!store
+        .has_clip_at_path_except(Path::new("D:\\clips\\original.mkv"), c1.id)
+        .unwrap());
+
+    let renamed = store
+        .rename_clip(c1.id, Path::new("D:\\clips\\Renamed.mkv"), "Renamed")
+        .expect("rename c1")
+        .expect("c1 exists");
+    assert_eq!(renamed.id, c1.id);
+    assert_eq!(renamed.path, PathBuf::from("D:\\clips\\Renamed.mkv"));
+    assert_eq!(renamed.title, "Renamed");
+    assert_eq!(renamed.poster_path, Some(poster));
+    assert_eq!(renamed.proxy_path, Some(proxy));
+    assert_eq!(renamed.proxy_status, ProxyStatus::Ready);
+    assert_eq!(renamed.game.as_deref(), Some("Elden Ring"));
+    assert_eq!(renamed.exe_name.as_deref(), Some("eldenring.exe"));
+    assert!(renamed.favorite);
+
+    assert!(store
+        .rename_clip(999_999, Path::new("D:\\clips\\Missing.mkv"), "Missing")
+        .unwrap()
+        .is_none());
+    let _ = c2;
+}
+
+#[test]
+fn migrates_legacy_v023_schema_without_losing_rows() {
+    let dir = temp_dir("legacy-migration");
+    let db_path = dir.join("library.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create legacy db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE clips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                created_at_s INTEGER NOT NULL,
+                start_ns INTEGER NOT NULL,
+                duration_ns INTEGER NOT NULL,
+                bytes INTEGER NOT NULL,
+                is_hdr INTEGER NOT NULL,
+                peak_nits REAL,
+                sdr_white_nits REAL,
+                truncated INTEGER NOT NULL,
+                poster_path TEXT,
+                proxy_path TEXT,
+                proxy_status TEXT NOT NULL DEFAULT 'pending'
+            );
+            INSERT INTO clips (path, title, created_at_s, start_ns, duration_ns, bytes, is_hdr, truncated)
+            VALUES ('D:\\clips\\old.mkv', 'old', 123, 0, 5000000000, 999, 1, 0);
+            CREATE TABLE screenshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL UNIQUE,
+                hdr_master_path TEXT,
+                title TEXT NOT NULL,
+                created_at_s INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                bytes INTEGER NOT NULL,
+                hdr_bytes INTEGER,
+                is_hdr INTEGER NOT NULL,
+                peak_nits REAL,
+                sdr_white_nits REAL,
+                is_region INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO screenshots (path, title, created_at_s, width, height, bytes, is_hdr, is_region)
+            VALUES ('D:\\shots\\old.png', 'old-shot', 456, 1920, 1080, 555, 0, 0);
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = LibraryStore::open(&db_path).expect("migrate legacy db");
+    let clips = store.list_clips(ColorFilter::All).unwrap();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].title, "old");
+    assert_eq!(clips[0].game, None);
+    assert_eq!(clips[0].exe_name, None);
+    assert!(!clips[0].favorite);
+
+    let shots = store.list_screenshots(ColorFilter::All).unwrap();
+    assert_eq!(shots.len(), 1);
+    assert_eq!(shots[0].title, "old-shot");
+    assert_eq!(shots[0].game, None);
+    assert!(!shots[0].favorite);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persists_game_and_favorite_across_sidecar_patch_and_rescan() {
+    let dir = temp_dir("game-fav-roundtrip");
+    let db = dir.join("library.db");
+    let clips_dir = dir.join("clips");
+    let shots_dir = dir.join("screenshots");
+    fs::create_dir_all(&clips_dir).unwrap();
+    fs::create_dir_all(&shots_dir).unwrap();
+
+    let clip_path = clips_dir.join("Elden Ring 2026-12-04 18-30-12.mkv");
+    fs::write(&clip_path, b"mkv").unwrap();
+    fs::write(
+        clip_path.with_extension("bloop.json"),
+        r#"{"color":{"primaries":"bt2020","transfer":"pq","matrix":"bt2020nc","range":"limited","peak_nits":1000},"start_ns":0,"duration_ns":8000000000,"truncated":false,"game":"ELDEN RING","exe_name":"eldenring.exe","favorite":false}"#,
+    )
+    .unwrap();
+
+    let mut fake_png = Vec::from(*b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+    fake_png.extend_from_slice(&1280u32.to_be_bytes());
+    fake_png.extend_from_slice(&720u32.to_be_bytes());
+    let shot_path = shots_dir.join("Elden Ring 2026-12-04 18-30-15.png");
+    fs::write(&shot_path, &fake_png).unwrap();
+    fs::write(
+        shot_path.with_extension("bloop.json"),
+        r#"{"kind":"screenshot","width":1280,"height":720,"is_hdr":false,"game":"ELDEN RING","exe_name":"eldenring.exe","favorite":false}"#,
+    )
+    .unwrap();
+
+    let store = LibraryStore::open(&db).unwrap();
+    store.scan_dir(&dir).unwrap();
+
+    let clip = store.list_clips(ColorFilter::All).unwrap()[0].clone();
+    assert_eq!(clip.game.as_deref(), Some("ELDEN RING"));
+    assert_eq!(clip.exe_name.as_deref(), Some("eldenring.exe"));
+    assert!(!clip.favorite);
+
+    // Toggle favorite and update game via exe batch, then patch sidecars.
+    let fav_clip = store.set_clip_favorite(clip.id, true).unwrap().unwrap();
+    bloop_store::patch_clip_sidecar_metadata(
+        &fav_clip.path,
+        None,
+        None,
+        None,
+        Some(true),
+        &fav_clip,
+    )
+    .unwrap();
+
+    let (upd_clips, upd_shots) = store
+        .set_game_for_exe("ELDENRING.EXE", Some("Elden Ring"))
+        .unwrap();
+    assert_eq!(upd_clips.len(), 1);
+    assert_eq!(upd_shots.len(), 1);
+    bloop_store::patch_clip_sidecar_metadata(
+        &upd_clips[0].path,
+        None,
+        Some(Some("Elden Ring")),
+        None,
+        None,
+        &upd_clips[0],
+    )
+    .unwrap();
+    bloop_store::patch_screenshot_sidecar_metadata(
+        &upd_shots[0].path,
+        Some(Some("Elden Ring")),
+        None,
+        Some(true),
+        &upd_shots[0],
+    )
+    .unwrap();
+
+    // Re-ingest into a fresh DB from disk sidecars only.
+    let fresh = LibraryStore::open_in_memory().unwrap();
+    fresh.scan_dir(&dir).unwrap();
+    let fresh_clip = fresh.list_clips(ColorFilter::All).unwrap()[0].clone();
+    let fresh_shot = fresh.list_screenshots(ColorFilter::All).unwrap()[0].clone();
+    assert_eq!(fresh_clip.game.as_deref(), Some("Elden Ring"));
+    assert_eq!(fresh_clip.exe_name.as_deref(), Some("eldenring.exe"));
+    assert!(fresh_clip.favorite);
+    assert_eq!(fresh_shot.game.as_deref(), Some("Elden Ring"));
+    assert!(fresh_shot.favorite);
+
+    let _ = fs::remove_dir_all(&dir);
 }

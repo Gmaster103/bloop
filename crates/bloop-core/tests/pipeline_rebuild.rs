@@ -230,6 +230,8 @@ fn fake_saved_clip(request: &SaveRequest) -> SavedClip {
         color: ColorInfo::sdr_709(),
         truncated: false,
         bytes: 0,
+        game: request.game.clone(),
+        exe_name: request.exe_name.clone(),
     }
 }
 
@@ -524,6 +526,8 @@ fn a_save_seals_the_segment_and_the_next_keyframe_starts_a_new_one() {
         dest_dir: dir.join("clips"),
         filename_stem: "first".to_string(),
         sidecar_dir: None,
+        game: None,
+        exe_name: None,
     };
     pipeline.save_now(&request).expect("first save succeeds");
     let count_after_first = pipeline.ring().segments().len();
@@ -555,6 +559,8 @@ fn a_save_seals_the_segment_and_the_next_keyframe_starts_a_new_one() {
         dest_dir: dir.join("clips"),
         filename_stem: "second".to_string(),
         sidecar_dir: None,
+        game: None,
+        exe_name: None,
     };
     pipeline.save_now(&second).expect("second save succeeds");
     assert_eq!(
@@ -588,6 +594,8 @@ fn sealing_twice_without_new_frames_adds_one_segment() {
         dest_dir: dir.join("clips"),
         filename_stem: "clip".to_string(),
         sidecar_dir: None,
+        game: None,
+        exe_name: None,
     };
     pipeline.save_now(&request).expect("first save succeeds");
     let after_first = pipeline.ring().segments().len();
@@ -628,6 +636,8 @@ fn a_save_asks_the_encoder_for_a_keyframe() {
         dest_dir: dir.join("clips"),
         filename_stem: "clip".to_string(),
         sidecar_dir: None,
+        game: None,
+        exe_name: None,
     };
     pipeline.save_now(&request).expect("first save succeeds");
     assert_eq!(keyframe_requests.get(), 1);
@@ -721,6 +731,8 @@ fn prepare_save_pins_evicted_segments_until_snapshot_drops() {
             dest_dir: dir.join("clips"),
             filename_stem: "bg".to_string(),
             sidecar_dir: None,
+            game: None,
+            exe_name: None,
         })
         .expect("prepare_save succeeds");
 
@@ -784,6 +796,8 @@ fn vfr_slow_frames_still_trigger_timed_keyframes() {
             dest_dir: dir.join("clips"),
             filename_stem: "vfr".to_string(),
             sidecar_dir: None,
+            game: None,
+            exe_name: None,
         })
         .expect("save succeeds");
     let all_keys: Vec<i64> = pipeline

@@ -1,5 +1,6 @@
 //! Background capture→encode→ring-buffer controller for `bloop-app`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -21,26 +22,29 @@ use bloop_core::save::{save_clip, SaveRequest, SavedClip};
 use bloop_core::screenshot::CapturedStill;
 use bloop_export::ExportQueue;
 use bloop_platform::{
-    elevate_capture_thread, free_disk_bytes, list_running_processes, power_source,
-    supports_process_loopback, CaptureSource, D3d11SurfacePool, DisplayInfo, PowerSource,
-    WasapiAudioSource,
+    detect_active_app, elevate_capture_thread, free_disk_bytes, list_running_processes, local_now,
+    power_source, supports_process_loopback, CaptureSource, D3d11SurfacePool, DetectedApp,
+    DisplayInfo, PowerSource, WasapiAudioSource,
 };
 
-use crate::settings::{AudioMixerMode, CodecPreference, StorageLayout};
+use crate::settings::{unique_media_stem, AudioMixerMode, CodecPreference, StorageLayout};
 use crate::state::{unix_now_s, CaptureStartConfigDto, CaptureStatusDto, LivePreviewFramePayload};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 
+pub type SaveContext = (StorageLayout, bool, BTreeMap<String, String>);
 pub type OnSavedCallback = Arc<dyn Fn(&SavedClip, f32) + Send + Sync>;
 pub type OnStatusCallback = Arc<dyn Fn(CaptureStatusDto) + Send + Sync>;
 pub type OnNoticeCallback = Arc<dyn Fn(String, String, bool) + Send + Sync>;
 pub type OnPreviewCallback = Arc<dyn Fn(LivePreviewFramePayload) + Send + Sync>;
+pub type ResolveSaveContextCallback = Arc<dyn Fn() -> SaveContext + Send + Sync>;
 
 pub struct CaptureCallbacks {
     pub on_saved: OnSavedCallback,
     pub on_status: OnStatusCallback,
     pub on_notice: OnNoticeCallback,
     pub on_preview: OnPreviewCallback,
+    pub resolve_save_context: ResolveSaveContextCallback,
 }
 
 enum CaptureCmd {
@@ -550,6 +554,7 @@ fn run_capture_thread(
     let mut last_state = String::from("buffering");
     let mut last_health = String::from("ok");
     let mut final_error: Option<String> = None;
+    let mut recording_detected: Option<DetectedApp> = None;
 
     let mut stats_window_start = Instant::now();
     let mut stats_prev_counters = pipeline.counters();
@@ -620,17 +625,27 @@ fn run_capture_thread(
             match cmd {
                 CaptureCmd::Stop => break 'capture,
                 CaptureCmd::SaveClip => {
+                    let (cur_layout, detect_enabled, aliases) = (callbacks.resolve_save_context)();
                     trigger_save(
                         &mut pipeline,
                         replay_ns,
-                        &layout,
+                        &cur_layout,
+                        config.display_id,
+                        detect_enabled,
+                        &aliases,
                         &save_tx,
                         &mut final_error,
                     );
                 }
                 CaptureCmd::ToggleRecording => {
+                    let (cur_layout, detect_enabled, aliases) = (callbacks.resolve_save_context)();
                     trigger_toggle_recording(
                         &mut pipeline,
+                        &cur_layout,
+                        config.display_id,
+                        detect_enabled,
+                        &aliases,
+                        &mut recording_detected,
                         &callbacks.on_saved,
                         sdr_white_nits,
                         &mut final_error,
@@ -893,24 +908,33 @@ fn write_live_preview_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> 
     std::fs::write(path, buf).map_err(|e| format!("preview PNG write failed: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trigger_save(
     pipeline: &mut Pipeline,
     replay_ns: i64,
     layout: &StorageLayout,
+    display_id: u32,
+    detect_enabled: bool,
+    aliases: &BTreeMap<String, String>,
     save_tx: &mpsc::Sender<SaveSnapshot>,
     error_slot: &mut Option<String>,
 ) {
     let now_s = unix_now_s();
-    let dest_dir = layout.clip_save_dir(now_s);
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let detected = if detect_enabled {
+        Some(detect_active_app(Some(display_id), aliases))
+    } else {
+        None
+    };
+    let game_ref = detected.as_ref().map(|d| d.game.as_str());
+    let dest_dir = layout.clip_save_dir_for_game(now_s, game_ref);
+    let filename_stem = unique_media_stem(&dest_dir, "mkv", game_ref, "clip", &local_now());
     match pipeline.prepare_save(SaveRequest {
         replay_ns,
         dest_dir,
-        filename_stem: format!("clip-{millis}"),
+        filename_stem,
         sidecar_dir: layout.sidecar_dir.clone(),
+        game: detected.as_ref().map(|d| d.game.clone()),
+        exe_name: detected.and_then(|d| d.exe_name),
     }) {
         Ok(snapshot) => {
             if save_tx.send(snapshot).is_err() {
@@ -925,23 +949,51 @@ fn trigger_save(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trigger_toggle_recording(
     pipeline: &mut Pipeline,
+    layout: &StorageLayout,
+    display_id: u32,
+    detect_enabled: bool,
+    aliases: &BTreeMap<String, String>,
+    recording_detected: &mut Option<DetectedApp>,
     on_saved: &OnSavedCallback,
     sdr_white_nits: f32,
     error_slot: &mut Option<String>,
 ) {
     if matches!(pipeline.state(), State::Recording) {
-        match pipeline.finish_recording() {
+        let should_redetect = detect_enabled
+            && recording_detected
+                .as_ref()
+                .is_none_or(|d| d.game == "Desktop");
+        if should_redetect {
+            *recording_detected = Some(detect_active_app(Some(display_id), aliases));
+        }
+        let detected = recording_detected.take();
+        let game_ref = detected.as_ref().map(|d| d.game.as_str());
+        let dest_dir = layout.recording_save_dir_for_game(game_ref);
+        let filename_stem =
+            unique_media_stem(&dest_dir, "mkv", game_ref, "recording", &local_now());
+        let game = detected.as_ref().map(|d| d.game.clone());
+        let exe_name = detected.and_then(|d| d.exe_name);
+        match pipeline.finish_recording_into(dest_dir, filename_stem, game, exe_name) {
             Ok(saved) => on_saved(&saved, sdr_white_nits),
             Err(err) => {
                 tracing::error!("finish recording failed: {err}");
                 *error_slot = Some(format!("finish recording failed: {err}"));
             }
         }
-    } else if let Err(err) = pipeline.set_recording(true) {
-        tracing::error!("start recording failed: {err}");
-        *error_slot = Some(format!("start recording failed: {err}"));
+    } else {
+        *recording_detected = if detect_enabled {
+            Some(detect_active_app(Some(display_id), aliases))
+        } else {
+            None
+        };
+        if let Err(err) = pipeline.set_recording(true) {
+            *recording_detected = None;
+            tracing::error!("start recording failed: {err}");
+            *error_slot = Some(format!("start recording failed: {err}"));
+        }
     }
 }
 

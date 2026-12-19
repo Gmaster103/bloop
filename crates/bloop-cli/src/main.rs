@@ -453,6 +453,8 @@ fn handle_action(
                     dest_dir: out.to_path_buf(),
                     filename_stem: format!("clip-{millis}"),
                     sidecar_dir: None,
+                    game: None,
+                    exe_name: None,
                 })
                 .map_err(|error| {
                     eprintln!("save failed: {error}");

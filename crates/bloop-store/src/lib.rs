@@ -27,7 +27,10 @@ CREATE TABLE IF NOT EXISTS clips (
     truncated INTEGER NOT NULL,
     poster_path TEXT,
     proxy_path TEXT,
-    proxy_status TEXT NOT NULL DEFAULT 'pending'
+    proxy_status TEXT NOT NULL DEFAULT 'pending',
+    game TEXT,
+    exe_name TEXT,
+    favorite INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_clips_created ON clips(created_at_s DESC, id DESC);
 CREATE TABLE IF NOT EXISTS screenshots (
@@ -43,7 +46,10 @@ CREATE TABLE IF NOT EXISTS screenshots (
     is_hdr INTEGER NOT NULL,
     peak_nits REAL,
     sdr_white_nits REAL,
-    is_region INTEGER NOT NULL DEFAULT 0
+    is_region INTEGER NOT NULL DEFAULT 0,
+    game TEXT,
+    exe_name TEXT,
+    favorite INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_screenshots_created ON screenshots(created_at_s DESC, id DESC);
 "#;
@@ -101,6 +107,9 @@ pub struct ClipRecord {
     pub poster_path: Option<PathBuf>,
     pub proxy_path: Option<PathBuf>,
     pub proxy_status: ProxyStatus,
+    pub game: Option<String>,
+    pub exe_name: Option<String>,
+    pub favorite: bool,
 }
 
 /// Input metadata used to insert or refresh a clip row.
@@ -116,6 +125,9 @@ pub struct NewClip {
     pub peak_nits: Option<f32>,
     pub sdr_white_nits: Option<f32>,
     pub truncated: bool,
+    pub game: Option<String>,
+    pub exe_name: Option<String>,
+    pub favorite: bool,
 }
 
 /// One indexed screenshot record stored in SQLite.
@@ -134,6 +146,9 @@ pub struct ScreenshotRecord {
     pub peak_nits: Option<f32>,
     pub sdr_white_nits: Option<f32>,
     pub is_region: bool,
+    pub game: Option<String>,
+    pub exe_name: Option<String>,
+    pub favorite: bool,
 }
 
 /// Input metadata used to insert or refresh a screenshot row.
@@ -151,6 +166,9 @@ pub struct NewScreenshot {
     pub peak_nits: Option<f32>,
     pub sdr_white_nits: Option<f32>,
     pub is_region: bool,
+    pub game: Option<String>,
+    pub exe_name: Option<String>,
+    pub favorite: bool,
 }
 
 /// Summary returned by [`LibraryStore::scan_dir`].
@@ -214,6 +232,12 @@ struct SidecarJson {
     truncated: bool,
     #[serde(default)]
     sdr_white_nits: Option<f32>,
+    #[serde(default)]
+    game: Option<String>,
+    #[serde(default)]
+    exe_name: Option<String>,
+    #[serde(default)]
+    favorite: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +256,12 @@ struct ScreenshotSidecarJson {
     hdr_master_file: Option<String>,
     #[serde(default)]
     region: Option<serde_json::Value>,
+    #[serde(default)]
+    game: Option<String>,
+    #[serde(default)]
+    exe_name: Option<String>,
+    #[serde(default)]
+    favorite: bool,
 }
 
 /// SQLite-backed clip library index.
@@ -251,6 +281,7 @@ impl LibraryStore {
         let conn = Connection::open(db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&conn)?;
         Ok(Self { conn })
     }
 
@@ -258,6 +289,7 @@ impl LibraryStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&conn)?;
         Ok(Self { conn })
     }
 
@@ -266,13 +298,15 @@ impl LibraryStore {
     pub fn upsert_clip(&self, clip: &NewClip) -> Result<ClipRecord, StoreError> {
         let path_str = path_to_string(&clip.path);
         let bytes = i64::try_from(clip.bytes).unwrap_or(i64::MAX);
+        let game = normalize_opt_string(clip.game.as_deref());
+        let exe_name = normalize_opt_string(clip.exe_name.as_deref()).map(|s| s.to_ascii_lowercase());
         self.conn.execute(
             r#"
             INSERT INTO clips (
                 path, title, created_at_s, start_ns, duration_ns, bytes,
-                is_hdr, peak_nits, sdr_white_nits, truncated
+                is_hdr, peak_nits, sdr_white_nits, truncated, game, exe_name, favorite
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(path) DO UPDATE SET
                 title = excluded.title,
                 created_at_s = excluded.created_at_s,
@@ -282,7 +316,10 @@ impl LibraryStore {
                 is_hdr = excluded.is_hdr,
                 peak_nits = excluded.peak_nits,
                 sdr_white_nits = excluded.sdr_white_nits,
-                truncated = excluded.truncated
+                truncated = excluded.truncated,
+                game = excluded.game,
+                exe_name = excluded.exe_name,
+                favorite = excluded.favorite
             "#,
             params![
                 path_str,
@@ -295,6 +332,9 @@ impl LibraryStore {
                 clip.peak_nits.map(f64::from),
                 clip.sdr_white_nits.map(f64::from),
                 i32::from(clip.truncated),
+                game,
+                exe_name,
+                i32::from(clip.favorite),
             ],
         )?;
 
@@ -346,7 +386,7 @@ impl LibraryStore {
             None
         };
 
-        let (is_hdr, peak_nits, sdr_white_nits, start_ns, duration_ns, truncated) =
+        let (is_hdr, peak_nits, sdr_white_nits, start_ns, duration_ns, truncated, game, exe_name, favorite) =
             if let Some(sidecar_path) = sidecar_path {
                 let raw = fs::read_to_string(&sidecar_path)?;
                 let parsed: SidecarJson = serde_json::from_str(&raw).map_err(|err| {
@@ -359,9 +399,17 @@ impl LibraryStore {
                     parsed.start_ns,
                     parsed.duration_ns,
                     parsed.truncated,
+                    normalize_opt_string(parsed.game.as_deref()),
+                    normalize_opt_string(parsed.exe_name.as_deref())
+                        .map(|s| s.to_ascii_lowercase()),
+                    parsed.favorite,
                 )
             } else {
-                (false, None, None, 0, 0, false)
+                let existing = self.get_by_path(&path_to_string(mkv_path))?;
+                match existing {
+                    Some(prev) => (false, None, None, 0, 0, false, prev.game, prev.exe_name, prev.favorite),
+                    None => (false, None, None, 0, 0, false, None, None, false),
+                }
             };
 
         self.upsert_clip(&NewClip {
@@ -375,6 +423,9 @@ impl LibraryStore {
             peak_nits,
             sdr_white_nits,
             truncated,
+            game,
+            exe_name,
+            favorite,
         })
     }
 
@@ -491,7 +542,8 @@ impl LibraryStore {
         };
         let sql = format!(
             "SELECT id, path, title, created_at_s, start_ns, duration_ns, bytes, \
-             is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status \
+             is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status, \
+             game, exe_name, favorite \
              FROM clips {where_clause} ORDER BY created_at_s DESC, id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -508,7 +560,8 @@ impl LibraryStore {
         self.conn
             .query_row(
                 "SELECT id, path, title, created_at_s, start_ns, duration_ns, bytes, \
-                 is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status \
+                 is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status, \
+                 game, exe_name, favorite \
                  FROM clips WHERE id = ?1",
                 params![id],
                 row_to_record,
@@ -541,6 +594,196 @@ impl LibraryStore {
         Ok(())
     }
 
+    /// Set the favorite flag on a single clip and return the updated record.
+    pub fn set_clip_favorite(&self, id: i64, favorite: bool) -> Result<Option<ClipRecord>, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE clips SET favorite = ?1 WHERE id = ?2",
+            params![i32::from(favorite), id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_clip(id)
+    }
+
+    /// Set the favorite flag on multiple clips in one transaction.
+    pub fn set_clips_favorite(&self, ids: &[i64], favorite: bool) -> Result<Vec<ClipRecord>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut updated = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let changed = tx.execute(
+                "UPDATE clips SET favorite = ?1 WHERE id = ?2",
+                params![i32::from(favorite), id],
+            )?;
+            if changed > 0 {
+                if let Some(rec) = tx
+                    .query_row(
+                        "SELECT id, path, title, created_at_s, start_ns, duration_ns, bytes, \
+                         is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status, \
+                         game, exe_name, favorite \
+                         FROM clips WHERE id = ?1",
+                        params![id],
+                        row_to_record,
+                    )
+                    .optional()?
+                {
+                    updated.push(rec);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Set or clear the game label on a single clip.
+    pub fn set_clip_game(&self, id: i64, game: Option<&str>) -> Result<Option<ClipRecord>, StoreError> {
+        let normalized = normalize_opt_string(game);
+        let changed = self.conn.execute(
+            "UPDATE clips SET game = ?1 WHERE id = ?2",
+            params![normalized, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_clip(id)
+    }
+
+    /// Set or clear the game label on multiple clips in one transaction.
+    pub fn set_clips_game(&self, ids: &[i64], game: Option<&str>) -> Result<Vec<ClipRecord>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let normalized = normalize_opt_string(game);
+        let tx = self.conn.unchecked_transaction()?;
+        let mut updated = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let changed = tx.execute(
+                "UPDATE clips SET game = ?1 WHERE id = ?2",
+                params![normalized, id],
+            )?;
+            if changed > 0 {
+                if let Some(rec) = tx
+                    .query_row(
+                        "SELECT id, path, title, created_at_s, start_ns, duration_ns, bytes, \
+                         is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status, \
+                         game, exe_name, favorite \
+                         FROM clips WHERE id = ?1",
+                        params![id],
+                        row_to_record,
+                    )
+                    .optional()?
+                {
+                    updated.push(rec);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Set or clear the game label on every clip and screenshot matching `exe_name`
+    /// (case-insensitive) and return all updated records.
+    pub fn set_game_for_exe(
+        &self,
+        exe_name: &str,
+        game: Option<&str>,
+    ) -> Result<(Vec<ClipRecord>, Vec<ScreenshotRecord>), StoreError> {
+        let target_exe = exe_name.trim().to_ascii_lowercase();
+        if target_exe.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let normalized = normalize_opt_string(game);
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE clips SET game = ?1 WHERE LOWER(exe_name) = ?2",
+            params![normalized, target_exe],
+        )?;
+        tx.execute(
+            "UPDATE screenshots SET game = ?1 WHERE LOWER(exe_name) = ?2",
+            params![normalized, target_exe],
+        )?;
+
+        let mut clips = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, path, title, created_at_s, start_ns, duration_ns, bytes, \
+                 is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status, \
+                 game, exe_name, favorite \
+                 FROM clips WHERE LOWER(exe_name) = ?1",
+            )?;
+            let rows = stmt.query_map(params![target_exe], row_to_record)?;
+            for row in rows {
+                clips.push(row?);
+            }
+        }
+        let mut shots = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
+                 bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region, \
+                 game, exe_name, favorite \
+                 FROM screenshots WHERE LOWER(exe_name) = ?1",
+            )?;
+            let rows = stmt.query_map(params![target_exe], row_to_screenshot_record)?;
+            for row in rows {
+                shots.push(row?);
+            }
+        }
+        tx.commit()?;
+        Ok((clips, shots))
+    }
+
+    /// Update a clip's stored path and title in place, preserving its row id,
+    /// poster, proxy state, game, exe_name, and favorite flag.
+    pub fn rename_clip(
+        &self,
+        id: i64,
+        new_path: &Path,
+        new_title: &str,
+    ) -> Result<Option<ClipRecord>, StoreError> {
+        let path_str = path_to_string(new_path);
+        let changed = self.conn.execute(
+            "UPDATE clips SET path = ?1, title = ?2 WHERE id = ?3",
+            params![path_str, new_title, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_clip(id)
+    }
+
+    /// Return `true` if any clip other than `exclude_id` is indexed at `path`
+    /// (using normalized, case-insensitive path components).
+    pub fn has_clip_at_path_except(
+        &self,
+        path: &Path,
+        exclude_id: i64,
+    ) -> Result<bool, StoreError> {
+        let target_parts = normalized_components(path);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM clips WHERE id != ?1")?;
+        let rows = stmt.query_map(params![exclude_id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let existing = row?;
+            if normalized_components(Path::new(&existing)) == target_parts {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Delete a clip row from the index and return its previous record if found.
     pub fn delete_clip(&self, id: i64) -> Result<Option<ClipRecord>, StoreError> {
         let existing = self.get_clip(id)?;
@@ -567,7 +810,8 @@ impl LibraryStore {
             let existing = tx
                 .query_row(
                     "SELECT id, path, title, created_at_s, start_ns, duration_ns, bytes, \
-                     is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status \
+                     is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status, \
+                     game, exe_name, favorite \
                      FROM clips WHERE id = ?1",
                     params![id],
                     row_to_record,
@@ -590,13 +834,16 @@ impl LibraryStore {
         let hdr_bytes = shot
             .hdr_bytes
             .map(|b| i64::try_from(b).unwrap_or(i64::MAX));
+        let game = normalize_opt_string(shot.game.as_deref());
+        let exe_name = normalize_opt_string(shot.exe_name.as_deref()).map(|s| s.to_ascii_lowercase());
         self.conn.execute(
             r#"
             INSERT INTO screenshots (
                 path, hdr_master_path, title, created_at_s, width, height,
-                bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region
+                bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region,
+                game, exe_name, favorite
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(path) DO UPDATE SET
                 hdr_master_path = excluded.hdr_master_path,
                 title = excluded.title,
@@ -608,7 +855,10 @@ impl LibraryStore {
                 is_hdr = excluded.is_hdr,
                 peak_nits = excluded.peak_nits,
                 sdr_white_nits = excluded.sdr_white_nits,
-                is_region = excluded.is_region
+                is_region = excluded.is_region,
+                game = excluded.game,
+                exe_name = excluded.exe_name,
+                favorite = excluded.favorite
             "#,
             params![
                 path_str,
@@ -623,6 +873,9 @@ impl LibraryStore {
                 shot.peak_nits.map(f64::from),
                 shot.sdr_white_nits.map(f64::from),
                 i32::from(shot.is_region),
+                game,
+                exe_name,
+                i32::from(shot.favorite),
             ],
         )?;
 
@@ -675,24 +928,38 @@ impl LibraryStore {
             .as_ref()
             .and_then(|p| fs::metadata(p).ok().map(|m| m.len()));
 
-        let (width, height, is_hdr, peak_nits, sdr_white_nits, is_region) = match parsed {
-            Some(s) => (
-                if s.width > 0 { s.width } else { ihdr_w },
-                if s.height > 0 { s.height } else { ihdr_h },
-                s.is_hdr || hdr_master_path.is_some(),
-                s.peak_nits,
-                s.sdr_white_nits,
-                s.region.is_some(),
-            ),
-            None => (
-                ihdr_w,
-                ihdr_h,
-                hdr_master_path.is_some(),
-                None,
-                None,
-                false,
-            ),
-        };
+        let (width, height, is_hdr, peak_nits, sdr_white_nits, is_region, game, exe_name, favorite) =
+            match parsed {
+                Some(s) => (
+                    if s.width > 0 { s.width } else { ihdr_w },
+                    if s.height > 0 { s.height } else { ihdr_h },
+                    s.is_hdr || hdr_master_path.is_some(),
+                    s.peak_nits,
+                    s.sdr_white_nits,
+                    s.region.is_some(),
+                    normalize_opt_string(s.game.as_deref()),
+                    normalize_opt_string(s.exe_name.as_deref()).map(|e| e.to_ascii_lowercase()),
+                    s.favorite,
+                ),
+                None => {
+                    let existing = self.get_screenshot_by_path(&path_to_string(png_path))?;
+                    let (g, e, f) = match existing {
+                        Some(prev) => (prev.game, prev.exe_name, prev.favorite),
+                        None => (None, None, false),
+                    };
+                    (
+                        ihdr_w,
+                        ihdr_h,
+                        hdr_master_path.is_some(),
+                        None,
+                        None,
+                        false,
+                        g,
+                        e,
+                        f,
+                    )
+                }
+            };
 
         self.upsert_screenshot(&NewScreenshot {
             path: png_path.to_path_buf(),
@@ -707,6 +974,9 @@ impl LibraryStore {
             peak_nits,
             sdr_white_nits,
             is_region,
+            game,
+            exe_name,
+            favorite,
         })
     }
 
@@ -722,7 +992,8 @@ impl LibraryStore {
         };
         let sql = format!(
             "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
-             bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region \
+             bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region, \
+             game, exe_name, favorite \
              FROM screenshots {where_clause} ORDER BY created_at_s DESC, id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -739,13 +1010,128 @@ impl LibraryStore {
         self.conn
             .query_row(
                 "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
-                 bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region \
+                 bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region, \
+                 game, exe_name, favorite \
                  FROM screenshots WHERE id = ?1",
                 params![id],
                 row_to_screenshot_record,
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Set the favorite flag on a single screenshot and return the updated record.
+    pub fn set_screenshot_favorite(
+        &self,
+        id: i64,
+        favorite: bool,
+    ) -> Result<Option<ScreenshotRecord>, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE screenshots SET favorite = ?1 WHERE id = ?2",
+            params![i32::from(favorite), id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_screenshot(id)
+    }
+
+    /// Set the favorite flag on multiple screenshots in one transaction.
+    pub fn set_screenshots_favorite(
+        &self,
+        ids: &[i64],
+        favorite: bool,
+    ) -> Result<Vec<ScreenshotRecord>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut updated = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let changed = tx.execute(
+                "UPDATE screenshots SET favorite = ?1 WHERE id = ?2",
+                params![i32::from(favorite), id],
+            )?;
+            if changed > 0 {
+                if let Some(rec) = tx
+                    .query_row(
+                        "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
+                         bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region, \
+                         game, exe_name, favorite \
+                         FROM screenshots WHERE id = ?1",
+                        params![id],
+                        row_to_screenshot_record,
+                    )
+                    .optional()?
+                {
+                    updated.push(rec);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Set or clear the game label on a single screenshot.
+    pub fn set_screenshot_game(
+        &self,
+        id: i64,
+        game: Option<&str>,
+    ) -> Result<Option<ScreenshotRecord>, StoreError> {
+        let normalized = normalize_opt_string(game);
+        let changed = self.conn.execute(
+            "UPDATE screenshots SET game = ?1 WHERE id = ?2",
+            params![normalized, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_screenshot(id)
+    }
+
+    /// Set or clear the game label on multiple screenshots in one transaction.
+    pub fn set_screenshots_game(
+        &self,
+        ids: &[i64],
+        game: Option<&str>,
+    ) -> Result<Vec<ScreenshotRecord>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let normalized = normalize_opt_string(game);
+        let tx = self.conn.unchecked_transaction()?;
+        let mut updated = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let changed = tx.execute(
+                "UPDATE screenshots SET game = ?1 WHERE id = ?2",
+                params![normalized, id],
+            )?;
+            if changed > 0 {
+                if let Some(rec) = tx
+                    .query_row(
+                        "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
+                         bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region, \
+                         game, exe_name, favorite \
+                         FROM screenshots WHERE id = ?1",
+                        params![id],
+                        row_to_screenshot_record,
+                    )
+                    .optional()?
+                {
+                    updated.push(rec);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Delete a screenshot row from the index and return its previous record if found.
@@ -774,7 +1160,8 @@ impl LibraryStore {
             let existing = tx
                 .query_row(
                     "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
-                     bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region \
+                     bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region, \
+                     game, exe_name, favorite \
                      FROM screenshots WHERE id = ?1",
                     params![id],
                     row_to_screenshot_record,
@@ -824,7 +1211,8 @@ impl LibraryStore {
         self.conn
             .query_row(
                 "SELECT id, path, title, created_at_s, start_ns, duration_ns, bytes, \
-                 is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status \
+                 is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status, \
+                 game, exe_name, favorite \
                  FROM clips WHERE path = ?1",
                 params![path],
                 row_to_record,
@@ -837,7 +1225,8 @@ impl LibraryStore {
         self.conn
             .query_row(
                 "SELECT id, path, hdr_master_path, title, created_at_s, width, height, \
-                 bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region \
+                 bytes, hdr_bytes, is_hdr, peak_nits, sdr_white_nits, is_region, \
+                 game, exe_name, favorite \
                  FROM screenshots WHERE path = ?1",
                 params![path],
                 row_to_screenshot_record,
@@ -877,6 +1266,259 @@ pub fn dated_screenshot_dir(root: &Path, unix_s: i64) -> PathBuf {
         .join(format!("{year:04}-{month:02}-{day:02}"))
 }
 
+/// Directory for clips organized by game: `<root>/<game>` in clean mode, or
+/// `<root>/clips/<game>` in standard mode.
+pub fn game_clip_dir(root: &Path, clean_mode: bool, game: &str) -> PathBuf {
+    if clean_mode {
+        root.join(game)
+    } else {
+        root.join("clips").join(game)
+    }
+}
+
+/// Directory for screenshots organized by game: `<base_root>/<game>` when using
+/// a custom screenshot folder, or `<base_root>/screenshots/<game>` otherwise.
+pub fn game_screenshot_dir(base_root: &Path, is_custom_dir: bool, game: &str) -> PathBuf {
+    if is_custom_dir {
+        base_root.join(game)
+    } else {
+        base_root.join("screenshots").join(game)
+    }
+}
+
+/// Atomically patch metadata fields (`game`, `exe_name`, `favorite`) inside a
+/// clip's `.bloop.json` sidecar (creating a minimal sidecar if none exists).
+/// Respects `sidecar_dir` (clean mode) and also updates any existing sibling sidecar.
+pub fn patch_clip_sidecar_metadata(
+    mkv_path: &Path,
+    sidecar_dir: Option<&Path>,
+    game: Option<Option<&str>>,
+    exe_name: Option<Option<&str>>,
+    favorite: Option<bool>,
+    fallback_clip: &ClipRecord,
+) -> Result<(), StoreError> {
+    let primary_path = sidecar_path_for(mkv_path, sidecar_dir);
+    let sibling_path = mkv_path.with_extension("bloop.json");
+    let seed = if primary_path.exists() {
+        Some(primary_path.as_path())
+    } else if sidecar_dir.is_some() && sibling_path.exists() {
+        Some(sibling_path.as_path())
+    } else {
+        None
+    };
+
+    let mut obj = seed
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_else(|| minimal_clip_sidecar_map(fallback_clip));
+
+    apply_metadata_patch(&mut obj, game, exe_name, favorite);
+    write_json_atomic(&primary_path, &serde_json::Value::Object(obj.clone()))?;
+
+    if sidecar_dir.is_some() && sibling_path != primary_path && sibling_path.exists() {
+        let mut sib_obj = fs::read_to_string(&sibling_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or(obj);
+        apply_metadata_patch(&mut sib_obj, game, exe_name, favorite);
+        write_json_atomic(&sibling_path, &serde_json::Value::Object(sib_obj))?;
+    }
+    Ok(())
+}
+
+/// Atomically patch metadata fields (`game`, `exe_name`, `favorite`) inside a
+/// screenshot's sibling `.bloop.json` sidecar (creating a minimal one if missing).
+pub fn patch_screenshot_sidecar_metadata(
+    png_path: &Path,
+    game: Option<Option<&str>>,
+    exe_name: Option<Option<&str>>,
+    favorite: Option<bool>,
+    fallback_shot: &ScreenshotRecord,
+) -> Result<(), StoreError> {
+    let sidecar_path = png_path.with_extension("bloop.json");
+    let mut obj = fs::read_to_string(&sidecar_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_else(|| minimal_screenshot_sidecar_map(fallback_shot));
+
+    apply_metadata_patch(&mut obj, game, exe_name, favorite);
+    write_json_atomic(&sidecar_path, &serde_json::Value::Object(obj))
+}
+
+fn minimal_clip_sidecar_map(clip: &ClipRecord) -> serde_json::Map<String, serde_json::Value> {
+    let color = if clip.is_hdr {
+        serde_json::json!({
+            "primaries": "bt2020",
+            "transfer": "pq",
+            "matrix": "bt2020nc",
+            "range": "limited",
+            "peak_nits": clip.peak_nits,
+        })
+    } else {
+        serde_json::json!({
+            "primaries": "bt709",
+            "transfer": "srgb",
+            "matrix": "bt709",
+            "range": "limited",
+            "peak_nits": null,
+        })
+    };
+    let mut map = serde_json::Map::new();
+    map.insert("color".to_string(), color);
+    map.insert("start_ns".to_string(), serde_json::json!(clip.start_ns));
+    map.insert("duration_ns".to_string(), serde_json::json!(clip.duration_ns));
+    map.insert("truncated".to_string(), serde_json::json!(clip.truncated));
+    if let Some(nits) = clip.sdr_white_nits {
+        map.insert("sdr_white_nits".to_string(), serde_json::json!(nits));
+    }
+    if let Some(game) = clip.game.as_deref() {
+        map.insert("game".to_string(), serde_json::json!(game));
+    }
+    if let Some(exe) = clip.exe_name.as_deref() {
+        map.insert("exe_name".to_string(), serde_json::json!(exe));
+    }
+    map.insert("favorite".to_string(), serde_json::json!(clip.favorite));
+    map
+}
+
+fn minimal_screenshot_sidecar_map(
+    shot: &ScreenshotRecord,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    map.insert("kind".to_string(), serde_json::json!("screenshot"));
+    map.insert("width".to_string(), serde_json::json!(shot.width));
+    map.insert("height".to_string(), serde_json::json!(shot.height));
+    map.insert("is_hdr".to_string(), serde_json::json!(shot.is_hdr));
+    if let Some(peak) = shot.peak_nits {
+        map.insert("peak_nits".to_string(), serde_json::json!(peak));
+    }
+    if let Some(nits) = shot.sdr_white_nits {
+        map.insert("sdr_white_nits".to_string(), serde_json::json!(nits));
+    }
+    if let Some(hdr) = shot
+        .hdr_master_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        map.insert("hdr_master_file".to_string(), serde_json::json!(hdr));
+    }
+    if let Some(game) = shot.game.as_deref() {
+        map.insert("game".to_string(), serde_json::json!(game));
+    }
+    if let Some(exe) = shot.exe_name.as_deref() {
+        map.insert("exe_name".to_string(), serde_json::json!(exe));
+    }
+    map.insert("favorite".to_string(), serde_json::json!(shot.favorite));
+    map
+}
+
+fn apply_metadata_patch(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    game: Option<Option<&str>>,
+    exe_name: Option<Option<&str>>,
+    favorite: Option<bool>,
+) {
+    if let Some(game_patch) = game {
+        match normalize_opt_string(game_patch) {
+            Some(val) => {
+                obj.insert("game".to_string(), serde_json::Value::String(val));
+            }
+            None => {
+                obj.remove("game");
+            }
+        }
+    }
+    if let Some(exe_patch) = exe_name {
+        match normalize_opt_string(exe_patch).map(|s| s.to_ascii_lowercase()) {
+            Some(val) => {
+                obj.insert("exe_name".to_string(), serde_json::Value::String(val));
+            }
+            None => {
+                obj.remove("exe_name");
+            }
+        }
+    }
+    if let Some(fav) = favorite {
+        obj.insert("favorite".to_string(), serde_json::Value::Bool(fav));
+    }
+}
+
+fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| StoreError::Sidecar(format!("sidecar serialize failed: {err}")))?;
+    let tmp_name = format!(
+        ".{}.bloop-tmp",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sidecar.json")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+            if let Err(retry_err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(StoreError::Io(retry_err));
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StoreError::Io(err));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_opt_string(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, StoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut cols = HashSet::new();
+    for row in rows {
+        cols.insert(row?.to_ascii_lowercase());
+    }
+    Ok(cols)
+}
+
+fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
+    for table in ["clips", "screenshots"] {
+        let cols = table_columns(conn, table)?;
+        if !cols.contains("game") {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN game TEXT"), [])?;
+        }
+        if !cols.contains("exe_name") {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN exe_name TEXT"), [])?;
+        }
+        if !cols.contains("favorite") {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0"),
+                [],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_clips_game ON clips(game);
+         CREATE INDEX IF NOT EXISTS idx_clips_favorite ON clips(favorite);
+         CREATE INDEX IF NOT EXISTS idx_screenshots_game ON screenshots(game);
+         CREATE INDEX IF NOT EXISTS idx_screenshots_favorite ON screenshots(favorite);",
+    )?;
+    Ok(())
+}
+
 /// Canonical poster thumbnail location inside `cache_dir`.
 pub fn poster_path(cache_dir: &Path, clip_id: i64) -> PathBuf {
     cache_dir
@@ -902,6 +1544,10 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> {
     let proxy: Option<String> = row.get(12)?;
     let status: String = row.get(13)?;
 
+    let game: Option<String> = row.get(14)?;
+    let exe_name: Option<String> = row.get(15)?;
+    let favorite_i: i32 = row.get(16)?;
+
     Ok(ClipRecord {
         id: row.get(0)?,
         path: PathBuf::from(path),
@@ -917,6 +1563,9 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> {
         poster_path: poster.map(PathBuf::from),
         proxy_path: proxy.map(PathBuf::from),
         proxy_status: ProxyStatus::parse(&status),
+        game,
+        exe_name,
+        favorite: favorite_i != 0,
     })
 }
 
@@ -931,6 +1580,9 @@ fn row_to_screenshot_record(row: &Row<'_>) -> rusqlite::Result<ScreenshotRecord>
     let peak: Option<f64> = row.get(10)?;
     let sdr_white: Option<f64> = row.get(11)?;
     let is_region_i: i32 = row.get(12)?;
+    let game: Option<String> = row.get(13)?;
+    let exe_name: Option<String> = row.get(14)?;
+    let favorite_i: i32 = row.get(15)?;
 
     Ok(ScreenshotRecord {
         id: row.get(0)?,
@@ -946,6 +1598,9 @@ fn row_to_screenshot_record(row: &Row<'_>) -> rusqlite::Result<ScreenshotRecord>
         peak_nits: peak.map(|v| v as f32),
         sdr_white_nits: sdr_white.map(|v| v as f32),
         is_region: is_region_i != 0,
+        game,
+        exe_name,
+        favorite: favorite_i != 0,
     })
 }
 
