@@ -1230,22 +1230,23 @@
 
                 <div id="prof-audio-exclude-wrap" class="sub-box hidden">
                   <div class="field-row">
-                    <span class="sub-heading">Excluded Application (1 process tree)</span>
+                    <span class="sub-heading">Excluded Application</span>
                     <button id="btn-prof-refresh-exclude-apps" type="button" class="btn btn-secondary btn-xs">Refresh</button>
                   </div>
-                  <div class="path-picker-row">
-                    <select id="prof-audio-exclude-select" data-tooltip="Pick a running app to exclude from System audio."></select>
-                    <button id="btn-prof-use-exclude-app" type="button" class="btn btn-secondary btn-xs">Use</button>
-                  </div>
+                  <select id="prof-audio-exclude-select" data-tooltip="Choose an application to exclude from System audio. Persists by executable name and automatically resolves the running root process tree."></select>
+                  <p id="prof-audio-exclude-status" class="setting-caption hidden"></p>
                   <div class="field-col">
-                    <label for="prof-audio-exclude-input">Executable Name</label>
-                    <input
-                      id="prof-audio-exclude-input"
-                      type="text"
-                      spellcheck="false"
-                      placeholder="e.g. spotify.exe"
-                      data-tooltip="Windows 11 process-loopback sessions support excluding one target process tree per session."
-                    />
+                    <label for="prof-audio-exclude-input">Or enter executable manually</label>
+                    <div class="path-picker-row">
+                      <input
+                        id="prof-audio-exclude-input"
+                        type="text"
+                        spellcheck="false"
+                        placeholder="e.g. spotify.exe"
+                        data-tooltip="Windows 11 process-loopback sessions support excluding one target process tree per session."
+                      />
+                      <button id="btn-prof-clear-exclude-app" type="button" class="btn btn-secondary btn-xs">Clear</button>
+                    </div>
                   </div>
                   <p id="prof-audio-exclude-note" class="setting-caption">
                     Windows OS limit: 1 target process tree per session. If the app isn't running yet, standard System loopback is used and automatically hot-switches when it launches, closes, or restarts.

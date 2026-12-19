@@ -3085,6 +3085,7 @@ function loadEditingProfileFields() {
   el("prof-audio-system").checked = !!p.audio_system;
   el("prof-audio-mic").checked = !!p.audio_mic;
   el("prof-audio-exclude-input").value = p.excluded_audio_app || "";
+  populateExcludeAppSelect(p.excluded_audio_app || "");
   populateAudioDeviceSelects(p.system_device_id || "", p.mic_device_id || "");
   el("prof-system-gain").value = String(Math.round((p.system_gain ?? 1) * 100));
   el("prof-mic-gain").value = String(Math.round((p.mic_gain ?? 1) * 100));
@@ -3294,25 +3295,87 @@ function renderDraftAudioApps(profile) {
   }
 }
 
+function normalizeExeInput(raw) {
+  const trimmed = (raw || "").trim().toLowerCase();
+  if (!trimmed) return "";
+  return trimmed.endsWith(".exe") ? trimmed : `${trimmed}.exe`;
+}
+
+function populateExcludeAppSelect(currentExe) {
+  const sel = el("prof-audio-exclude-select");
+  const statusEl = el("prof-audio-exclude-status");
+  if (!sel) return;
+
+  const normalized = normalizeExeInput(currentExe);
+  const runningMap = new Map();
+  for (const proc of state.audioProcesses?.processes || []) {
+    const exe = normalizeExeInput(proc.name);
+    if (exe && !runningMap.has(exe)) {
+      runningMap.set(exe, proc.name);
+    }
+  }
+
+  sel.innerHTML = "";
+  const noneOpt = document.createElement("option");
+  noneOpt.value = "";
+  noneOpt.textContent = "None (capture full System audio)";
+  sel.appendChild(noneOpt);
+
+  const isRunning = normalized && runningMap.has(normalized);
+  if (normalized && !isRunning) {
+    const savedOpt = document.createElement("option");
+    savedOpt.value = normalized;
+    savedOpt.textContent = `${normalized} (not running — will hot-switch)`;
+    sel.appendChild(savedOpt);
+  }
+
+  for (const [exe, displayName] of runningMap.entries()) {
+    const opt = document.createElement("option");
+    opt.value = exe;
+    opt.textContent = `${displayName} (${exe} · running)`;
+    sel.appendChild(opt);
+  }
+
+  sel.value = normalized;
+
+  if (statusEl) {
+    if (!normalized) {
+      statusEl.textContent = "";
+      statusEl.classList.add("hidden");
+    } else if (isRunning) {
+      statusEl.textContent = `${normalized} is running now — its root process tree will be excluded.`;
+      statusEl.classList.remove("hidden");
+    } else {
+      statusEl.textContent = `${normalized} is not running — System loopback will auto hot-switch when it launches.`;
+      statusEl.classList.remove("hidden");
+    }
+  }
+}
+
 async function refreshAudioProcessesList() {
   try {
     const dto = await invoke("list_audio_processes");
     state.audioProcesses = dto;
-    for (const selId of ["prof-audio-app-select", "prof-audio-exclude-select"]) {
-      const sel = el(selId);
-      if (!sel) continue;
-      sel.innerHTML = "";
+    const appSel = el("prof-audio-app-select");
+    if (appSel) {
+      appSel.innerHTML = "";
       const seen = new Set();
       for (const proc of dto.processes) {
         const key = proc.name.toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
         const opt = document.createElement("option");
-        opt.value = selId === "prof-audio-exclude-select" ? `${proc.name}.exe` : proc.name;
+        opt.value = proc.name;
         opt.textContent = `${proc.name} (PID ${proc.pid})`;
-        sel.appendChild(opt);
+        appSel.appendChild(opt);
       }
     }
+    const currentExcl =
+      el("prof-audio-exclude-input")?.value ??
+      state.draftSettings?.profiles?.find((item) => item.id === state.editingProfileId)
+        ?.excluded_audio_app ??
+      "";
+    populateExcludeAppSelect(currentExcl);
     el("prof-audio-win11-note").textContent = dto.supported
       ? "Per-app stems replace system loopback so Discord voice chat is never recorded twice."
       : "Per-app audio requires Windows 11 build 20348+ — will fall back to System loopback on this OS.";
@@ -3641,11 +3704,17 @@ function bindSettingsEvents() {
   el("prof-mic-device").addEventListener("change", syncAudioMeter);
   el("btn-audio-refresh-devices").addEventListener("click", refreshAudioDevicesList);
   el("btn-prof-refresh-exclude-apps").addEventListener("click", refreshAudioProcessesList);
-  el("btn-prof-use-exclude-app").addEventListener("click", () => {
-    const chosen = el("prof-audio-exclude-select").value;
-    if (chosen) {
-      el("prof-audio-exclude-input").value = chosen.toLowerCase();
-    }
+  el("prof-audio-exclude-select").addEventListener("change", (e) => {
+    const chosen = e.target.value;
+    el("prof-audio-exclude-input").value = chosen;
+    populateExcludeAppSelect(chosen);
+  });
+  el("prof-audio-exclude-input").addEventListener("input", (e) => {
+    populateExcludeAppSelect(e.target.value);
+  });
+  el("btn-prof-clear-exclude-app").addEventListener("click", () => {
+    el("prof-audio-exclude-input").value = "";
+    populateExcludeAppSelect("");
   });
   el("set-auto-discord").addEventListener("change", syncAutoCopyAutoDiscordUi);
   el("set-sound-cues-volume").addEventListener("input", (e) => {
