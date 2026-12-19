@@ -24,7 +24,7 @@ use bloop_export::ExportQueue;
 use bloop_platform::{
     detect_active_app, elevate_capture_thread, free_disk_bytes, list_running_processes, local_now,
     power_source, supports_process_loopback, CaptureSource, D3d11SurfacePool, DetectedApp,
-    DisplayInfo, PowerSource, WasapiAudioSource,
+    DisplayInfo, ExcludeAppAudioSource, PowerSource, SoundCue, WasapiAudioSource,
 };
 
 use crate::settings::{unique_media_stem, AudioMixerMode, CodecPreference, StorageLayout};
@@ -37,6 +37,7 @@ pub type OnSavedCallback = Arc<dyn Fn(&SavedClip, f32) + Send + Sync>;
 pub type OnStatusCallback = Arc<dyn Fn(CaptureStatusDto) + Send + Sync>;
 pub type OnNoticeCallback = Arc<dyn Fn(String, String, bool) + Send + Sync>;
 pub type OnPreviewCallback = Arc<dyn Fn(LivePreviewFramePayload) + Send + Sync>;
+pub type OnSoundCueCallback = Arc<dyn Fn(SoundCue) + Send + Sync>;
 pub type ResolveSaveContextCallback = Arc<dyn Fn() -> SaveContext + Send + Sync>;
 
 pub struct CaptureCallbacks {
@@ -44,6 +45,7 @@ pub struct CaptureCallbacks {
     pub on_status: OnStatusCallback,
     pub on_notice: OnNoticeCallback,
     pub on_preview: OnPreviewCallback,
+    pub on_sound_cue: OnSoundCueCallback,
     pub resolve_save_context: ResolveSaveContextCallback,
 }
 
@@ -284,7 +286,80 @@ fn run_capture_thread(
     match config.audio_mode {
         AudioMixerMode::Simple => {
             if config.audio_system {
-                match WasapiAudioSource::open_system() {
+                match open_system_with_fallback(
+                    config.system_device_id.as_deref(),
+                    &mut deferred_notices,
+                ) {
+                    Ok(sys) => {
+                        audio_sources.push(Box::new(sys));
+                        audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("system loopback audio failed: {err}")));
+                        return;
+                    }
+                }
+            }
+        }
+        AudioMixerMode::ExcludeApp => {
+            if !supports_process_loopback() {
+                deferred_notices.push((
+                    "Exclude-app audio unavailable".to_string(),
+                    "Windows 11 (build 20348+) is required for Exclude 1 App mode; falling back to System loopback."
+                        .to_string(),
+                    false,
+                ));
+                if let Ok(sys) = WasapiAudioSource::open_system_device(None) {
+                    audio_sources.push(Box::new(sys));
+                    audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
+                }
+            } else if let Some(target_exe) = config
+                .excluded_audio_app
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match ExcludeAppAudioSource::open(target_exe) {
+                    Ok(src) => {
+                        tracing::info!(
+                            excluded_app = target_exe,
+                            "opened dynamic Exclude 1 App system loopback"
+                        );
+                        audio_sources.push(Box::new(src));
+                        audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            excluded_app = target_exe,
+                            "failed to open Exclude 1 App loopback ({err}); falling back to System loopback"
+                        );
+                        deferred_notices.push((
+                            "Exclude-app audio fallback".to_string(),
+                            format!(
+                                "Could not start Exclude mode for {target_exe}; using standard System loopback."
+                            ),
+                            false,
+                        ));
+                        match WasapiAudioSource::open_system_device(None) {
+                            Ok(sys) => {
+                                audio_sources.push(Box::new(sys));
+                                audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
+                            }
+                            Err(sys_err) => {
+                                let _ = ready_tx
+                                    .send(Err(format!("system loopback audio failed: {sys_err}")));
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                deferred_notices.push((
+                    "Exclude-app audio".to_string(),
+                    "No excluded app configured; capturing standard System loopback.".to_string(),
+                    false,
+                ));
+                match WasapiAudioSource::open_system_device(None) {
                     Ok(sys) => {
                         audio_sources.push(Box::new(sys));
                         audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
@@ -305,7 +380,7 @@ fn run_capture_thread(
                     false,
                 ));
                 if config.audio_system {
-                    if let Ok(sys) = WasapiAudioSource::open_system() {
+                    if let Ok(sys) = WasapiAudioSource::open_system_device(None) {
                         audio_sources.push(Box::new(sys));
                         audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
                     }
@@ -363,7 +438,7 @@ fn run_capture_thread(
     }
 
     if config.audio_mic {
-        match WasapiAudioSource::open_mic() {
+        match open_mic_with_fallback(config.mic_device_id.as_deref(), &mut deferred_notices) {
             Ok(mic) => {
                 audio_sources.push(Box::new(mic));
                 audio_stem_gains.push(config.mic_gain.clamp(0.0, 2.0));
@@ -634,6 +709,7 @@ fn run_capture_thread(
                         detect_enabled,
                         &aliases,
                         &save_tx,
+                        &callbacks.on_sound_cue,
                         &mut final_error,
                     );
                 }
@@ -647,6 +723,8 @@ fn run_capture_thread(
                         &aliases,
                         &mut recording_detected,
                         &callbacks.on_saved,
+                        &callbacks.on_sound_cue,
+                        config.record_preroll,
                         sdr_white_nits,
                         &mut final_error,
                     );
@@ -908,6 +986,52 @@ fn write_live_preview_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> 
     std::fs::write(path, buf).map_err(|e| format!("preview PNG write failed: {e}"))
 }
 
+fn open_system_with_fallback(
+    device_id: Option<&str>,
+    deferred_notices: &mut Vec<(String, String, bool)>,
+) -> Result<WasapiAudioSource, bloop_core::audio::AudioSourceError> {
+    let explicit = device_id.map(str::trim).filter(|s| !s.is_empty());
+    match WasapiAudioSource::open_system_device(explicit) {
+        Ok(src) => Ok(src),
+        Err(_err) if explicit.is_some() => {
+            tracing::warn!(
+                device_id = ?explicit,
+                "configured output device unavailable; falling back to Windows default"
+            );
+            deferred_notices.push((
+                "Output device fallback".to_string(),
+                "Selected output device is unavailable — using Default Windows output.".to_string(),
+                false,
+            ));
+            WasapiAudioSource::open_system_device(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn open_mic_with_fallback(
+    device_id: Option<&str>,
+    deferred_notices: &mut Vec<(String, String, bool)>,
+) -> Result<WasapiAudioSource, bloop_core::audio::AudioSourceError> {
+    let explicit = device_id.map(str::trim).filter(|s| !s.is_empty());
+    match WasapiAudioSource::open_mic_device(explicit) {
+        Ok(src) => Ok(src),
+        Err(_err) if explicit.is_some() => {
+            tracing::warn!(
+                device_id = ?explicit,
+                "configured microphone unavailable; falling back to Windows default"
+            );
+            deferred_notices.push((
+                "Microphone fallback".to_string(),
+                "Selected microphone is unavailable — using Default Windows microphone.".to_string(),
+                false,
+            ));
+            WasapiAudioSource::open_mic_device(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn trigger_save(
     pipeline: &mut Pipeline,
@@ -917,6 +1041,7 @@ fn trigger_save(
     detect_enabled: bool,
     aliases: &BTreeMap<String, String>,
     save_tx: &mpsc::Sender<SaveSnapshot>,
+    on_sound_cue: &OnSoundCueCallback,
     error_slot: &mut Option<String>,
 ) {
     let now_s = unix_now_s();
@@ -937,6 +1062,8 @@ fn trigger_save(
         exe_name: detected.and_then(|d| d.exe_name),
     }) {
         Ok(snapshot) => {
+            // Replay boundary is already frozen, so the cue is absent from the saved clip.
+            on_sound_cue(SoundCue::SaveClip);
             if save_tx.send(snapshot).is_err() {
                 tracing::error!("save worker exited unexpectedly");
                 *error_slot = Some("save worker exited unexpectedly".to_string());
@@ -958,6 +1085,8 @@ fn trigger_toggle_recording(
     aliases: &BTreeMap<String, String>,
     recording_detected: &mut Option<DetectedApp>,
     on_saved: &OnSavedCallback,
+    on_sound_cue: &OnSoundCueCallback,
+    record_preroll: bool,
     sdr_white_nits: f32,
     error_slot: &mut Option<String>,
 ) {
@@ -977,7 +1106,10 @@ fn trigger_toggle_recording(
         let game = detected.as_ref().map(|d| d.game.clone());
         let exe_name = detected.and_then(|d| d.exe_name);
         match pipeline.finish_recording_into(dest_dir, filename_stem, game, exe_name) {
-            Ok(saved) => on_saved(&saved, sdr_white_nits),
+            Ok(saved) => {
+                on_sound_cue(SoundCue::RecordingStop);
+                on_saved(&saved, sdr_white_nits);
+            }
             Err(err) => {
                 tracing::error!("finish recording failed: {err}");
                 *error_slot = Some(format!("finish recording failed: {err}"));
@@ -989,10 +1121,20 @@ fn trigger_toggle_recording(
         } else {
             None
         };
-        if let Err(err) = pipeline.set_recording(true) {
-            *recording_detected = None;
-            tracing::error!("start recording failed: {err}");
-            *error_slot = Some(format!("start recording failed: {err}"));
+        if !record_preroll {
+            on_sound_cue(SoundCue::RecordingStart);
+        }
+        match pipeline.set_recording(true) {
+            Ok(()) => {
+                if record_preroll {
+                    on_sound_cue(SoundCue::RecordingStart);
+                }
+            }
+            Err(err) => {
+                *recording_detected = None;
+                tracing::error!("start recording failed: {err}");
+                *error_slot = Some(format!("start recording failed: {err}"));
+            }
         }
     }
 }

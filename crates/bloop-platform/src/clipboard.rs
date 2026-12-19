@@ -1,12 +1,15 @@
-//! Windows clipboard image export (`CF_DIB` + `"PNG"` registered format).
+//! Windows clipboard export (`CF_DIB` + `"PNG"` for images, `CF_HDROP` for files).
 
 use std::ffi::c_void;
+use std::fs;
+use std::mem::size_of;
+use std::path::PathBuf;
 use std::ptr::copy_nonoverlapping;
 use std::thread;
 use std::time::Duration;
 
 use windows::core::w;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, BOOL, HANDLE, HGLOBAL, POINT};
 use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -14,8 +17,10 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
+use windows::Win32::UI::Shell::DROPFILES;
 
+use crate::trash::normalize_shell_path;
 use crate::PlatformError;
 
 const CLIPBOARD_RETRIES: usize = 5;
@@ -103,20 +108,7 @@ pub fn copy_image_to_clipboard(
 ) -> Result<(), PlatformError> {
     let dib = build_dib_v3_from_rgba(width, height, rgba)?;
 
-    let mut attempt = 0;
-    loop {
-        // SAFETY: passing `None` opens the clipboard without associating a window handle.
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => break,
-            Err(err) => {
-                attempt += 1;
-                if attempt >= CLIPBOARD_RETRIES {
-                    return Err(PlatformError::Win(err));
-                }
-                thread::sleep(CLIPBOARD_RETRY_DELAY);
-            }
-        }
-    }
+    open_clipboard_with_retry()?;
     let _guard = ClipboardGuard;
 
     // SAFETY: clipboard is open via `OpenClipboard`.
@@ -131,6 +123,100 @@ pub fn copy_image_to_clipboard(
     }
 
     Ok(())
+}
+
+/// Build a `CF_HDROP` payload (`DROPFILES` header + double-NUL-terminated UTF-16LE paths).
+pub fn build_hdrop_bytes(paths: &[PathBuf]) -> Result<Vec<u8>, PlatformError> {
+    if paths.is_empty() {
+        return Err(PlatformError::InvalidInput(
+            "cannot copy an empty file list to the clipboard".to_string(),
+        ));
+    }
+
+    let header_size = size_of::<DROPFILES>();
+    let header = DROPFILES {
+        pFiles: header_size as u32,
+        pt: POINT { x: 0, y: 0 },
+        fNC: BOOL(0),
+        fWide: BOOL(1),
+    };
+
+    let mut wide_chars: Vec<u16> = Vec::new();
+    for path in paths {
+        let normalized = normalize_shell_path(path);
+        let text = normalized.as_os_str().to_string_lossy();
+        if text.is_empty() {
+            return Err(PlatformError::InvalidInput(
+                "cannot copy an empty path to the clipboard".to_string(),
+            ));
+        }
+        wide_chars.extend(text.encode_utf16());
+        wide_chars.push(0);
+    }
+    wide_chars.push(0);
+
+    let mut out = vec![0u8; header_size + wide_chars.len() * 2];
+    // SAFETY: `DROPFILES` is a plain-old-data C struct.
+    let header_bytes = unsafe {
+        std::slice::from_raw_parts((&header as *const DROPFILES).cast::<u8>(), header_size)
+    };
+    out[..header_size].copy_from_slice(header_bytes);
+
+    let mut offset = header_size;
+    for unit in wide_chars {
+        out[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        offset += 2;
+    }
+
+    Ok(out)
+}
+
+/// Place one or more existing files onto the Windows clipboard as `CF_HDROP`
+/// so they can be pasted directly into Discord, Telegram, or Explorer (`Ctrl+V`).
+pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<(), PlatformError> {
+    if paths.is_empty() {
+        return Err(PlatformError::InvalidInput(
+            "cannot copy an empty file list to the clipboard".to_string(),
+        ));
+    }
+
+    let mut canonical = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !path.exists() {
+            return Err(PlatformError::InvalidInput(format!(
+                "file does not exist: {}",
+                path.display()
+            )));
+        }
+        let abs = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        canonical.push(normalize_shell_path(&abs));
+    }
+
+    let hdrop = build_hdrop_bytes(&canonical)?;
+    open_clipboard_with_retry()?;
+    let _guard = ClipboardGuard;
+
+    // SAFETY: clipboard is open via `OpenClipboard`.
+    unsafe { EmptyClipboard().map_err(PlatformError::Win)? };
+    set_clipboard_bytes(CF_HDROP.0 as u32, &hdrop)?;
+    Ok(())
+}
+
+fn open_clipboard_with_retry() -> Result<(), PlatformError> {
+    let mut attempt = 0;
+    loop {
+        // SAFETY: passing `None` opens the clipboard without associating a window handle.
+        match unsafe { OpenClipboard(None) } {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= CLIPBOARD_RETRIES {
+                    return Err(PlatformError::Win(err));
+                }
+                thread::sleep(CLIPBOARD_RETRY_DELAY);
+            }
+        }
+    }
 }
 
 fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), PlatformError> {
@@ -197,5 +283,45 @@ mod tests {
         // Followed by top row: red [0,0,255,255], green [0,255,0,255]
         assert_eq!(&dib[48..52], &[0, 0, 255, 255]);
         assert_eq!(&dib[52..56], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn builds_valid_cf_hdrop_payload_and_strips_verbatim_prefix() {
+        let p1 = PathBuf::from(r"\\?\C:\Clips\game clip.mp4");
+        let p2 = PathBuf::from(r"\\?\UNC\server\share\clip2.mp4");
+        let buf = build_hdrop_bytes(&[p1, p2]).expect("valid CF_HDROP");
+
+        let header_size = size_of::<DROPFILES>();
+        assert_eq!(header_size, 20);
+        let p_files = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let f_wide = i32::from_le_bytes(buf[16..20].try_into().unwrap());
+        assert_eq!(p_files, 20);
+        assert_eq!(f_wide, 1);
+
+        let payload_u16: Vec<u16> = buf[header_size..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(payload_u16[payload_u16.len() - 2..], [0, 0]);
+
+        let expected: Vec<u16> = r"C:\Clips\game clip.mp4"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .chain(r"\\server\share\clip2.mp4".encode_utf16())
+            .chain([0, 0])
+            .collect();
+        assert_eq!(payload_u16, expected);
+    }
+
+    #[test]
+    fn rejects_empty_and_missing_clipboard_file_lists() {
+        assert!(build_hdrop_bytes(&[]).is_err());
+        assert!(copy_files_to_clipboard(&[]).is_err());
+        assert!(copy_files_to_clipboard(&[PathBuf::from(
+            r"C:\__bloop_missing_clipboard_file_987654__.mp4"
+        )])
+        .is_err());
     }
 }

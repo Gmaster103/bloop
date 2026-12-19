@@ -13,8 +13,9 @@ use bloop_export::{
     MediaProbe, ScreenshotRegion, TonemapConfig, TonemapCurve, TrimRange, UploadCapTable,
 };
 use bloop_platform::{
-    copy_image_to_clipboard, list_displays as platform_list_displays, list_running_processes,
-    set_launch_at_login, supports_process_loopback,
+    copy_files_to_clipboard, copy_image_to_clipboard, list_audio_devices as platform_list_audio_devices,
+    list_displays as platform_list_displays, list_running_processes, play_sound_cue,
+    set_launch_at_login, supports_process_loopback, SoundCue,
 };
 use bloop_store::{
     poster_path, sidecar_path_for, ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport,
@@ -27,10 +28,10 @@ use crate::settings::{
     export_hotkeys_json, import_hotkeys_json, save_settings as persist_settings, AppSettings,
 };
 use crate::state::{
-    unix_now_s, AppInfoDto, AppState, AudioProcessesDto, CaptureStartConfigDto, CaptureStatusDto,
-    DisplayDto, ExportPresetKindDto, ExportRequestDto, JobRecord, RegionFreezeDto,
-    RunningProcessDto, ScreenshotSavedPayload, SettingsSnapshotDto, TonemapCompareDto,
-    TopmostToastPayload, TrimRequestDto,
+    unix_now_s, AppInfoDto, AppState, AudioDevicesDto, AudioProcessesDto, CaptureStartConfigDto,
+    CaptureStatusDto, DisplayDto, ExportOrigin, ExportPresetKindDto, ExportRequestDto, JobRecord,
+    RegionFreezeDto, RunningProcessDto, ScreenshotSavedPayload, SettingsSnapshotDto,
+    TonemapCompareDto, TopmostToastPayload, TrimRequestDto,
 };
 
 #[tauri::command]
@@ -424,7 +425,12 @@ pub async fn start_export(
             .map(PathBuf::from)
             .unwrap_or_else(|| layout.default_export_path(&clip.path, default_suffix));
 
-        Ok(state_clone.enqueue_export(&clip, output_path, preset, range, label))
+        let export_origin = if request.preset == ExportPresetKindDto::Discord {
+            ExportOrigin::ManualDiscord
+        } else {
+            ExportOrigin::Other
+        };
+        Ok(state_clone.enqueue_export(&clip, output_path, preset, range, label, export_origin))
     })
     .await
     .map_err(|e| format!("export start failed: {e}"))?
@@ -504,36 +510,42 @@ pub async fn set_allow_while_buffering(
     Ok(state.queue.allow_while_buffering())
 }
 
-fn cleanup_deleted_clip_files(
-    clip: &ClipRecord,
-    sidecar_dir: Option<&Path>,
-    delete_files: bool,
-) {
-    if let Some(poster) = &clip.poster_path {
-        let _ = fs::remove_file(poster);
-    }
-    if let Some(proxy) = &clip.proxy_path {
-        let _ = fs::remove_file(proxy);
-    }
-    if delete_files {
-        let _ = fs::remove_file(&clip.path);
-        let sidecar = clip.path.with_extension("bloop.json");
-        let _ = fs::remove_file(sidecar);
-        if let Some(dir) = sidecar_dir {
-            let meta_sidecar = sidecar_path_for(&clip.path, Some(dir));
-            let _ = fs::remove_file(meta_sidecar);
+fn collect_clip_trash_paths(clip: &ClipRecord, sidecar_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = vec![clip.path.clone()];
+    let sibling_sidecar = clip.path.with_extension("bloop.json");
+    paths.push(sibling_sidecar.clone());
+    if let Some(dir) = sidecar_dir {
+        let meta_sidecar = sidecar_path_for(&clip.path, Some(dir));
+        if meta_sidecar != sibling_sidecar {
+            paths.push(meta_sidecar);
         }
     }
+    paths
 }
 
-fn cleanup_deleted_screenshot_files(shot: &ScreenshotRecord, delete_files: bool) {
-    if delete_files {
-        let _ = fs::remove_file(&shot.path);
-        if let Some(hdr) = &shot.hdr_master_path {
-            let _ = fs::remove_file(hdr);
-        }
-        let sidecar = shot.path.with_extension("bloop.json");
-        let _ = fs::remove_file(sidecar);
+fn collect_clip_cache_paths(clip: &ClipRecord) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(poster) = &clip.poster_path {
+        paths.push(poster.clone());
+    }
+    if let Some(proxy) = &clip.proxy_path {
+        paths.push(proxy.clone());
+    }
+    paths
+}
+
+fn collect_screenshot_trash_paths(shot: &ScreenshotRecord) -> Vec<PathBuf> {
+    let mut paths = vec![shot.path.clone()];
+    if let Some(hdr) = &shot.hdr_master_path {
+        paths.push(hdr.clone());
+    }
+    paths.push(shot.path.with_extension("bloop.json"));
+    paths
+}
+
+fn remove_cache_paths(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -667,22 +679,27 @@ pub async fn set_screenshots_game(
 }
 
 #[tauri::command]
-pub async fn delete_clip(
-    state: State<'_, Arc<AppState>>,
-    clip_id: i64,
-    delete_files: bool,
-) -> Result<(), String> {
+pub async fn delete_clip(state: State<'_, Arc<AppState>>, clip_id: i64) -> Result<(), String> {
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let removed = {
+        let clip = {
             let store = state_clone.store.lock().expect("store lock");
-            store.delete_clip(clip_id).map_err(|e| e.to_string())?
+            store.get_clip(clip_id).map_err(|e| e.to_string())?
         };
-        if let Some(clip) = removed {
-            let sidecar_dir = state_clone.storage_layout().sidecar_dir;
-            cleanup_deleted_clip_files(&clip, sidecar_dir.as_deref(), delete_files);
-            state_clone.emit_event("library-updated", ());
+        let Some(clip) = clip else {
+            return Ok(());
+        };
+        let sidecar_dir = state_clone.storage_layout().sidecar_dir;
+        let trash_paths = collect_clip_trash_paths(&clip, sidecar_dir.as_deref());
+        bloop_platform::trash_files(&trash_paths)
+            .map_err(|e| format!("Failed to move files to Recycle Bin: {e}"))?;
+        let cache_paths = collect_clip_cache_paths(&clip);
+        remove_cache_paths(&cache_paths);
+        {
+            let store = state_clone.store.lock().expect("store lock");
+            let _ = store.delete_clip(clip_id).map_err(|e| e.to_string())?;
         }
+        state_clone.emit_event("library-updated", ());
         Ok(())
     })
     .await
@@ -693,26 +710,43 @@ pub async fn delete_clip(
 pub async fn delete_clips(
     state: State<'_, Arc<AppState>>,
     clip_ids: Vec<i64>,
-    delete_files: bool,
 ) -> Result<usize, String> {
     if clip_ids.is_empty() {
         return Ok(0);
     }
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let targets: Vec<ClipRecord> = {
+            let store = state_clone.store.lock().expect("store lock");
+            let mut out = Vec::with_capacity(clip_ids.len());
+            for id in &clip_ids {
+                if let Some(clip) = store.get_clip(*id).map_err(|e| e.to_string())? {
+                    out.push(clip);
+                }
+            }
+            out
+        };
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let sidecar_dir = state_clone.storage_layout().sidecar_dir;
+        let mut trash_paths = Vec::new();
+        let mut cache_paths = Vec::new();
+        for clip in &targets {
+            trash_paths.extend(collect_clip_trash_paths(clip, sidecar_dir.as_deref()));
+            cache_paths.extend(collect_clip_cache_paths(clip));
+        }
+        bloop_platform::trash_files(&trash_paths)
+            .map_err(|e| format!("Failed to move files to Recycle Bin: {e}"))?;
+        remove_cache_paths(&cache_paths);
         let removed = {
             let store = state_clone.store.lock().expect("store lock");
             store.delete_clips(&clip_ids).map_err(|e| e.to_string())?
         };
-        let count = removed.len();
-        if count > 0 {
-            let sidecar_dir = state_clone.storage_layout().sidecar_dir;
-            for clip in &removed {
-                cleanup_deleted_clip_files(clip, sidecar_dir.as_deref(), delete_files);
-            }
+        if !removed.is_empty() {
             state_clone.emit_event("library-updated", ());
         }
-        Ok(count)
+        Ok(removed.len())
     })
     .await
     .map_err(|e| format!("delete clips task failed: {e}"))?
@@ -747,6 +781,7 @@ pub async fn capture_start(
         let weak_for_status = Arc::downgrade(&state_clone);
         let weak_for_notice = Arc::downgrade(&state_clone);
         let weak_for_preview = Arc::downgrade(&state_clone);
+        let weak_for_cue = Arc::downgrade(&state_clone);
         let weak_for_ctx = Arc::downgrade(&state_clone);
         let callbacks = CaptureCallbacks {
             on_saved: Arc::new(move |saved, sdr_white_nits| {
@@ -767,6 +802,11 @@ pub async fn capture_start(
             on_preview: Arc::new(move |frame| {
                 if let Some(st) = weak_for_preview.upgrade() {
                     st.emit_event("live-preview-frame", frame);
+                }
+            }),
+            on_sound_cue: Arc::new(move |cue| {
+                if let Some(st) = weak_for_cue.upgrade() {
+                    st.play_cue_if_enabled(cue);
                 }
             }),
             resolve_save_context: Arc::new(move || {
@@ -1019,20 +1059,28 @@ pub async fn copy_screenshot_to_clipboard(
 pub async fn delete_screenshot(
     state: State<'_, Arc<AppState>>,
     screenshot_id: i64,
-    delete_files: bool,
 ) -> Result<(), String> {
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let removed = {
+        let shot = {
             let store = state_clone.store.lock().expect("store lock");
             store
-                .delete_screenshot(screenshot_id)
+                .get_screenshot(screenshot_id)
                 .map_err(|e| e.to_string())?
         };
-        if let Some(shot) = removed {
-            cleanup_deleted_screenshot_files(&shot, delete_files);
-            state_clone.emit_event("library-updated", ());
+        let Some(shot) = shot else {
+            return Ok(());
+        };
+        let trash_paths = collect_screenshot_trash_paths(&shot);
+        bloop_platform::trash_files(&trash_paths)
+            .map_err(|e| format!("Failed to move files to Recycle Bin: {e}"))?;
+        {
+            let store = state_clone.store.lock().expect("store lock");
+            let _ = store
+                .delete_screenshot(screenshot_id)
+                .map_err(|e| e.to_string())?;
         }
+        state_clone.emit_event("library-updated", ());
         Ok(())
     })
     .await
@@ -1043,27 +1091,41 @@ pub async fn delete_screenshot(
 pub async fn delete_screenshots(
     state: State<'_, Arc<AppState>>,
     screenshot_ids: Vec<i64>,
-    delete_files: bool,
 ) -> Result<usize, String> {
     if screenshot_ids.is_empty() {
         return Ok(0);
     }
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let targets: Vec<ScreenshotRecord> = {
+            let store = state_clone.store.lock().expect("store lock");
+            let mut out = Vec::with_capacity(screenshot_ids.len());
+            for id in &screenshot_ids {
+                if let Some(shot) = store.get_screenshot(*id).map_err(|e| e.to_string())? {
+                    out.push(shot);
+                }
+            }
+            out
+        };
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut trash_paths = Vec::new();
+        for shot in &targets {
+            trash_paths.extend(collect_screenshot_trash_paths(shot));
+        }
+        bloop_platform::trash_files(&trash_paths)
+            .map_err(|e| format!("Failed to move files to Recycle Bin: {e}"))?;
         let removed = {
             let store = state_clone.store.lock().expect("store lock");
             store
                 .delete_screenshots(&screenshot_ids)
                 .map_err(|e| e.to_string())?
         };
-        let count = removed.len();
-        if count > 0 {
-            for shot in &removed {
-                cleanup_deleted_screenshot_files(shot, delete_files);
-            }
+        if !removed.is_empty() {
             state_clone.emit_event("library-updated", ());
         }
-        Ok(count)
+        Ok(removed.len())
     })
     .await
     .map_err(|e| format!("delete screenshots task failed: {e}"))?
@@ -1536,9 +1598,149 @@ pub async fn get_latest_toast(
 }
 
 #[tauri::command]
+pub async fn copy_file_to_clipboard(path: String) -> Result<(), String> {
+    let target = PathBuf::from(path.trim());
+    if !target.exists() {
+        return Err(format!("file does not exist: {}", target.display()));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_files_to_clipboard(&[target]).map_err(|e| format!("clipboard copy failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("clipboard copy task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_audio_devices() -> Result<AudioDevicesDto, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        AudioDevicesDto::from_list(platform_list_audio_devices(), supports_process_loopback())
+    })
+    .await
+    .map_err(|e| format!("audio device enumeration failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn start_audio_meter(
+    state: State<'_, Arc<AppState>>,
+    output_device_id: Option<String>,
+    input_device_id: Option<String>,
+    monitor_output: bool,
+    monitor_input: bool,
+) -> Result<(), String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        state_clone.start_audio_meter(
+            output_device_id,
+            input_device_id,
+            monitor_output,
+            monitor_input,
+        );
+    })
+    .await
+    .map_err(|e| format!("audio meter start failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn stop_audio_meter(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        state_clone.stop_audio_meter();
+    })
+    .await
+    .map_err(|e| format!("audio meter stop failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn test_sound_cue(cue: Option<String>, volume: f32) -> Result<(), String> {
+    let parsed = cue
+        .as_deref()
+        .map(SoundCue::from_id)
+        .unwrap_or(SoundCue::SaveClip);
+    let safe_vol = if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.4
+    };
+    play_sound_cue(parsed, safe_vol);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn hide_toast_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("bloop-toast") {
         let _ = win.hide();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_helpers_route_masters_and_sidecars_to_trash_and_cache_to_direct_delete() {
+        let clip_path = PathBuf::from(r"D:\Clips\match.mkv");
+        let sidecar_dir = PathBuf::from(r"C:\Data\metadata");
+        let poster = PathBuf::from(r"C:\Data\cache\poster-1.png");
+        let proxy = PathBuf::from(r"C:\Data\cache\proxy-1.mp4");
+        let clip = ClipRecord {
+            id: 1,
+            path: clip_path.clone(),
+            title: "match".to_string(),
+            created_at_s: 0,
+            start_ns: 0,
+            duration_ns: 0,
+            bytes: 0,
+            is_hdr: false,
+            peak_nits: None,
+            sdr_white_nits: None,
+            truncated: false,
+            poster_path: Some(poster.clone()),
+            proxy_path: Some(proxy.clone()),
+            proxy_status: ProxyStatus::Ready,
+            game: None,
+            exe_name: None,
+            favorite: false,
+        };
+
+        let trash = collect_clip_trash_paths(&clip, Some(&sidecar_dir));
+        assert!(trash.contains(&clip_path));
+        assert!(trash.contains(&clip_path.with_extension("bloop.json")));
+        assert!(trash.contains(&sidecar_path_for(&clip_path, Some(&sidecar_dir))));
+        assert!(!trash.contains(&poster));
+        assert!(!trash.contains(&proxy));
+
+        let cache = collect_clip_cache_paths(&clip);
+        assert_eq!(cache, vec![poster, proxy]);
+
+        let shot_path = PathBuf::from(r"D:\Shots\shot.png");
+        let hdr_path = PathBuf::from(r"D:\Shots\shot.hdr.png");
+        let shot = ScreenshotRecord {
+            id: 2,
+            path: shot_path.clone(),
+            hdr_master_path: Some(hdr_path.clone()),
+            title: "shot".to_string(),
+            created_at_s: 0,
+            width: 2560,
+            height: 1440,
+            bytes: 0,
+            hdr_bytes: Some(0),
+            is_hdr: true,
+            peak_nits: Some(1000.0),
+            sdr_white_nits: Some(203.0),
+            is_region: false,
+            game: None,
+            exe_name: None,
+            favorite: false,
+        };
+        let shot_trash = collect_screenshot_trash_paths(&shot);
+        assert_eq!(
+            shot_trash,
+            vec![
+                shot_path.clone(),
+                hdr_path,
+                shot_path.with_extension("bloop.json")
+            ]
+        );
+    }
 }

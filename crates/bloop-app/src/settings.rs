@@ -28,6 +28,7 @@ pub enum CodecPreference {
 pub enum AudioMixerMode {
     #[default]
     Simple,
+    ExcludeApp,
     Advanced,
 }
 
@@ -50,6 +51,9 @@ pub struct CaptureProfile {
     pub audio_mode: AudioMixerMode,
     pub audio_system: bool,
     pub audio_mic: bool,
+    pub system_device_id: Option<String>,
+    pub mic_device_id: Option<String>,
+    pub excluded_audio_app: Option<String>,
     pub audio_apps: Vec<String>,
     pub system_gain: f32,
     pub mic_gain: f32,
@@ -77,6 +81,9 @@ impl Default for CaptureProfile {
             audio_mode: AudioMixerMode::Simple,
             audio_system: true,
             audio_mic: false,
+            system_device_id: None,
+            mic_device_id: None,
+            excluded_audio_app: None,
             audio_apps: Vec::new(),
             system_gain: 1.0,
             mic_gain: 1.0,
@@ -359,6 +366,8 @@ impl Default for PresetDestinations {
 #[serde(default)]
 pub struct ExportSettings {
     pub auto_discord_on_save: bool,
+    pub auto_copy_discord_export: bool,
+    pub auto_copy_auto_discord: bool,
     pub default_discord_plan: DiscordPlan,
     pub upload_caps: UploadCapTable,
     pub tiktok_reframe: TikTokReframe,
@@ -371,6 +380,8 @@ impl Default for ExportSettings {
     fn default() -> Self {
         Self {
             auto_discord_on_save: false,
+            auto_copy_discord_export: true,
+            auto_copy_auto_discord: false,
             default_discord_plan: DiscordPlan::Free,
             upload_caps: UploadCapTable::default(),
             tiktok_reframe: TikTokReframe::CentreCrop,
@@ -506,6 +517,22 @@ impl Default for CaptureSettings {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SoundSettings {
+    pub sound_cues_enabled: bool,
+    pub sound_cues_volume: f32,
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self {
+            sound_cues_enabled: false,
+            sound_cues_volume: 0.4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub version: u32,
     pub active_profile_id: String,
@@ -515,6 +542,7 @@ pub struct AppSettings {
     pub hotkeys: HotkeySettings,
     pub startup: StartupSettings,
     pub capture: CaptureSettings,
+    pub sound: SoundSettings,
     pub game_aliases: BTreeMap<String, String>,
 }
 
@@ -546,6 +574,7 @@ impl AppSettings {
             hotkeys: HotkeySettings::default(),
             startup: StartupSettings::default(),
             capture: CaptureSettings::default(),
+            sound: SoundSettings::default(),
             game_aliases: BTreeMap::new(),
         }
     }
@@ -590,6 +619,20 @@ impl AppSettings {
             profile.live_preview_fps = profile.live_preview_fps.clamp(1, 10);
             profile.system_gain = profile.system_gain.clamp(0.0, 2.0);
             profile.mic_gain = profile.mic_gain.clamp(0.0, 2.0);
+            profile.system_device_id = profile
+                .system_device_id
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            profile.mic_device_id = profile
+                .mic_device_id
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            profile.excluded_audio_app = profile
+                .excluded_audio_app
+                .take()
+                .and_then(|s| normalize_exe_name(&s));
             let mut deduped = Vec::new();
             for raw in profile.audio_apps.drain(..) {
                 let trimmed = raw.trim().to_string();
@@ -606,6 +649,11 @@ impl AppSettings {
         if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
             self.active_profile_id = self.profiles[0].id.clone();
         }
+        self.sound.sound_cues_volume = if self.sound.sound_cues_volume.is_finite() {
+            self.sound.sound_cues_volume.clamp(0.0, 1.0)
+        } else {
+            0.4
+        };
         self.storage.free_space_floor_gib = self.storage.free_space_floor_gib.clamp(0, 500);
         self.exports.upload_caps.free_bytes = self.exports.upload_caps.free_bytes.max(1024 * 1024);
         self.exports.upload_caps.nitro_basic_bytes =
@@ -748,8 +796,50 @@ pub const SETTINGS_HELP: &[HelpEntryDto] = &[
     HelpEntryDto {
         id: "audio_mode",
         label: "Audio mixer mode",
-        tooltip: "Simple captures System + Mic. Advanced captures chosen Windows 11 app processes + Mic instead of system loopback.",
-        caption: "Simple and Advanced are mutually exclusive so voice chat is never doubled into system audio.",
+        tooltip: "System captures desktop loopback + Mic. System · Exclude 1 App captures all system audio except one Windows 11 process tree (auto hot-switches on launch/exit). Selected Apps captures only chosen app processes + Mic.",
+        caption: "Modes are mutually exclusive so voice chat or excluded apps are never doubled into system audio.",
+    },
+    HelpEntryDto {
+        id: "system_device_id",
+        label: "Output device",
+        tooltip: "Select which physical Windows render endpoint to capture in System mode. Unavailable in Exclude 1 App and Selected Apps modes because Windows virtual process loopback captures the system mixer.",
+        caption: "Defaults to Windows default output device; falls back automatically if unplugged at capture start.",
+    },
+    HelpEntryDto {
+        id: "mic_device_id",
+        label: "Microphone device",
+        tooltip: "Select which physical Windows capture endpoint to record when microphone capture is enabled.",
+        caption: "Defaults to Windows default microphone; falls back automatically if unavailable at capture start.",
+    },
+    HelpEntryDto {
+        id: "excluded_audio_app",
+        label: "Excluded application",
+        tooltip: "Executable name (e.g. spotify.exe) excluded from System audio via Windows 11 PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE (OS limit: 1 process tree per session).",
+        caption: "If the app is not running yet, standard System loopback is used and automatically hot-switches when it launches, closes, or restarts.",
+    },
+    HelpEntryDto {
+        id: "auto_copy_discord_export",
+        label: "Auto-copy Discord exports",
+        tooltip: "Automatically places completed manual Discord MP4 exports on the Windows clipboard (CF_HDROP) so you can paste directly with Ctrl+V.",
+        caption: "On by default for manual Discord exports. YouTube, TikTok, and Custom exports never overwrite your clipboard automatically.",
+    },
+    HelpEntryDto {
+        id: "auto_copy_auto_discord",
+        label: "Auto-copy background Auto-Discord exports",
+        tooltip: "Also copies background save-triggered Discord MP4 exports to the Windows clipboard when finished.",
+        caption: "Off by default so background exports do not overwrite your clipboard mid-game.",
+    },
+    HelpEntryDto {
+        id: "sound_cues_enabled",
+        label: "Sound cues",
+        tooltip: "Plays subtle synthesized chimes (no external audio files) for Save Clip, Recording Start/Stop, and Screenshot. Save Clip plays after the replay boundary is frozen, though saving a second clip seconds later under System loopback could faintly capture the previous chime.",
+        caption: "Off by default. Synthesized in memory and played asynchronously off the capture and hotkey threads.",
+    },
+    HelpEntryDto {
+        id: "sound_cues_volume",
+        label: "Sound cues volume",
+        tooltip: "Volume multiplier (0–100%) applied to synthesized sound cues.",
+        caption: "Defaults to 40% for subtle feedback.",
     },
     HelpEntryDto {
         id: "merge_audio_tracks",
@@ -1142,5 +1232,52 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v040_settings_backward_compat_exclude_app_and_sound_cues() {
+        // v0.3.0 JSON without any v0.4.0 fields deserializes with safe defaults.
+        let v030 = r#"{
+            "version": 1,
+            "active_profile_id": "default",
+            "profiles": [{"id": "default", "name": "Default", "audio_mode": "simple"}],
+            "exports": {"auto_discord_on_save": true}
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(v030).expect("deserialize v0.3.0 settings");
+        assert!(parsed.exports.auto_copy_discord_export);
+        assert!(!parsed.exports.auto_copy_auto_discord);
+        assert_eq!(parsed.active_profile().audio_mode, AudioMixerMode::Simple);
+        assert_eq!(parsed.active_profile().system_device_id, None);
+        assert_eq!(parsed.active_profile().mic_device_id, None);
+        assert_eq!(parsed.active_profile().excluded_audio_app, None);
+        assert!(!parsed.sound.sound_cues_enabled);
+        assert!((parsed.sound.sound_cues_volume - 0.4).abs() < 1e-6);
+
+        // ExcludeApp mode, device ID trimming, exe canonicalization, and volume clamp.
+        let mut cfg = AppSettings::default();
+        cfg.profiles[0].audio_mode = AudioMixerMode::ExcludeApp;
+        cfg.profiles[0].system_device_id = Some("   ".to_string());
+        cfg.profiles[0].mic_device_id = Some("  {0.0.1.00000000}.{abc}  ".to_string());
+        cfg.profiles[0].excluded_audio_app = Some("Spotify".to_string());
+        cfg.sound.sound_cues_enabled = true;
+        cfg.sound.sound_cues_volume = 3.0;
+        let _ = cfg.validate();
+
+        assert_eq!(cfg.profiles[0].audio_mode, AudioMixerMode::ExcludeApp);
+        assert_eq!(cfg.profiles[0].system_device_id, None);
+        assert_eq!(
+            cfg.profiles[0].mic_device_id.as_deref(),
+            Some("{0.0.1.00000000}.{abc}")
+        );
+        assert_eq!(
+            cfg.profiles[0].excluded_audio_app.as_deref(),
+            Some("spotify.exe")
+        );
+        assert!((cfg.sound.sound_cues_volume - 1.0).abs() < 1e-6);
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        assert!(json.contains("\"exclude_app\""));
+        let round_tripped: AppSettings = serde_json::from_str(&json).expect("round-trip");
+        assert_eq!(round_tripped, cfg);
     }
 }

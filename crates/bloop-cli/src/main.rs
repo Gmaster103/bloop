@@ -588,6 +588,7 @@ fn print_audio_event(event: &AudioEvent) {
 fn stem_desc(kind: &StemKind) -> String {
     match kind {
         StemKind::System => "system".to_string(),
+        StemKind::SystemExcludeApp { name } => format!("system (exclude {name})"),
         StemKind::Mic => "mic".to_string(),
         StemKind::App { pid, name } => format!("{name} (pid {pid})"),
     }

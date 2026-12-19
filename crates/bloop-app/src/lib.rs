@@ -151,6 +151,8 @@ pub fn run(initial_root: PathBuf) {
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                 api.prevent_close();
+                let state = window.app_handle().state::<Arc<AppState>>();
+                state.stop_audio_meter();
                 let _ = window.hide();
             }
             WindowEvent::CloseRequested { api, .. } if window.label() == "region-selector" => {
@@ -211,6 +213,7 @@ pub fn run(initial_root: PathBuf) {
             commands::commit_region_screenshot,
             commands::cancel_region_screenshot,
             commands::copy_screenshot_to_clipboard,
+            commands::copy_file_to_clipboard,
             commands::get_settings,
             commands::save_settings,
             commands::set_active_profile,
@@ -220,6 +223,10 @@ pub fn run(initial_root: PathBuf) {
             commands::import_hotkeys_file,
             commands::pick_folder,
             commands::list_audio_processes,
+            commands::list_audio_devices,
+            commands::start_audio_meter,
+            commands::stop_audio_meter,
+            commands::test_sound_cue,
             commands::set_live_preview,
             commands::peek_buffer,
             commands::render_tonemap_compare,
@@ -413,6 +420,7 @@ fn build_tray(app: &AppHandle, settings: &AppSettings) -> tauri::Result<()> {
                     let _ = toast_win.close();
                 }
                 let state = app.state::<Arc<AppState>>();
+                state.stop_audio_meter();
                 {
                     let mut capture = state.capture.lock().expect("capture lock");
                     capture.stop();

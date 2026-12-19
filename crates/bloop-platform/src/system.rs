@@ -234,6 +234,88 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
     out
 }
 
+/// Normalize an executable name to lowercase with `.exe` suffix for PID lookup.
+fn canonical_exe_match(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.ends_with(".exe") {
+        Some(trimmed)
+    } else {
+        Some(format!("{trimmed}.exe"))
+    }
+}
+
+/// Given `(pid, parent_pid, exe_file_name)` tuples, select the root PID of the
+/// matching process tree (a matching process whose parent is NOT itself a match).
+/// Ties break on lowest PID so multi-process apps like Spotify/Discord/Chrome
+/// resolve to their main parent process rather than a renderer child.
+pub fn select_root_process_pid(entries: &[(u32, u32, String)], target_exe: &str) -> Option<u32> {
+    let want = canonical_exe_match(target_exe)?;
+    let matches: Vec<(u32, u32)> = entries
+        .iter()
+        .filter(|(pid, _, exe)| {
+            *pid != 0 && *pid != 4 && canonical_exe_match(exe).as_deref() == Some(want.as_str())
+        })
+        .map(|(pid, ppid, _)| (*pid, *ppid))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let matched_pids: std::collections::HashSet<u32> = matches.iter().map(|(pid, _)| *pid).collect();
+    matches
+        .iter()
+        .filter(|(_, ppid)| !matched_pids.contains(ppid))
+        .map(|(pid, _)| *pid)
+        .min()
+        .or_else(|| matches.iter().map(|(pid, _)| *pid).min())
+}
+
+/// Find the root PID of a running Windows application by executable name
+/// (case-insensitive, with or without `.exe`).
+pub fn find_root_process_pid(exe_name: &str) -> Option<u32> {
+    canonical_exe_match(exe_name)?;
+    // SAFETY: read-only process snapshot for the current host.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    if snap == INVALID_HANDLE_VALUE || snap.is_invalid() {
+        return None;
+    }
+    let _guard = SnapshotHandleGuard(snap);
+
+    let self_pid = std::process::id();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut entries = Vec::new();
+    // SAFETY: `entry.dwSize` equals `size_of::<PROCESSENTRY32W>()`.
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_err() {
+        return None;
+    }
+
+    loop {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != 4 && pid != self_pid {
+            let nul = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let raw_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+            entries.push((pid, entry.th32ParentProcessID, raw_name));
+        }
+
+        // SAFETY: `entry.dwSize` remains valid across `Process32NextW`.
+        if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+            break;
+        }
+    }
+
+    select_root_process_pid(&entries, exe_name)
+}
+
 /// Opt the capture thread and process out of Windows 11 EcoQoS / background
 /// timer-resolution throttling so minimized or occluded recording stays smooth.
 pub fn elevate_capture_thread() {
@@ -300,5 +382,26 @@ mod tests {
         let self_pid = std::process::id();
         assert!(procs.iter().all(|p| p.pid != 0 && p.pid != 4 && p.pid != self_pid));
         assert!(procs.iter().all(|p| !p.name.is_empty()));
+    }
+
+    #[test]
+    fn selects_root_process_pid_for_multi_process_trees() {
+        let entries = vec![
+            (50, 4, "explorer.exe".to_string()),
+            (200, 100, "Spotify.exe".to_string()),
+            (300, 100, "spotify.exe".to_string()),
+            (100, 50, "Spotify.exe".to_string()),
+            (400, 200, "spotify.exe".to_string()),
+        ];
+        assert_eq!(select_root_process_pid(&entries, "spotify.exe"), Some(100));
+        assert_eq!(select_root_process_pid(&entries, "SPOTIFY"), Some(100));
+        assert_eq!(select_root_process_pid(&entries, "missing.exe"), None);
+
+        // Even if the parent row is missing, picks the lowest root-candidate PID.
+        let disjoint = vec![
+            (250, 999, "discord.exe".to_string()),
+            (180, 999, "Discord.exe".to_string()),
+        ];
+        assert_eq!(select_root_process_pid(&disjoint, "discord"), Some(180));
     }
 }

@@ -15,9 +15,11 @@ use bloop_export::{
 };
 use bloop_hotkeys::Action;
 use bloop_platform::{
-    capture_one_shot_still_with_display, copy_image_to_clipboard, detect_active_app,
-    free_disk_bytes, get_launch_at_login, list_displays, local_now, normalize_exe_name,
-    power_source, sanitize_game_name, DetectedApp, DisplayInfo, PowerSource, RunningProcessInfo,
+    capture_one_shot_still_with_display, copy_files_to_clipboard, copy_image_to_clipboard,
+    detect_active_app, free_disk_bytes, get_launch_at_login, list_displays, local_now,
+    normalize_exe_name, play_sound_cue, power_source, sanitize_game_name, AudioDeviceInfo,
+    AudioDevicesList, AudioMeter, AudioMeterLevels, DetectedApp, DisplayInfo, PowerSource,
+    RunningProcessInfo, SoundCue,
 };
 use bloop_store::{
     patch_clip_sidecar_metadata, patch_screenshot_sidecar_metadata, poster_path, proxy_path,
@@ -53,6 +55,15 @@ pub enum JobStatusDto {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportOrigin {
+    ManualDiscord,
+    AutoDiscord,
+    #[default]
+    Other,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRecord {
     pub id: u64,
@@ -65,6 +76,8 @@ pub struct JobRecord {
     pub error: Option<String>,
     pub progress: Option<JobProgress>,
     pub created_at_s: i64,
+    #[serde(skip)]
+    pub export_origin: ExportOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +209,12 @@ pub struct CaptureStartConfigDto {
     #[serde(default)]
     pub audio_mode: AudioMixerMode,
     #[serde(default)]
+    pub system_device_id: Option<String>,
+    #[serde(default)]
+    pub mic_device_id: Option<String>,
+    #[serde(default)]
+    pub excluded_audio_app: Option<String>,
+    #[serde(default)]
     pub audio_apps: Vec<String>,
     #[serde(default)]
     pub merge_audio_tracks: bool,
@@ -281,6 +300,7 @@ pub struct ExportFinishedPayload {
     pub output_path: String,
     pub ok: bool,
     pub error: Option<String>,
+    pub copied_to_clipboard: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -366,6 +386,63 @@ pub struct AudioProcessesDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AudioDeviceDto {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+impl From<AudioDeviceInfo> for AudioDeviceDto {
+    fn from(info: AudioDeviceInfo) -> Self {
+        Self {
+            id: info.id,
+            name: info.name,
+            is_default: info.is_default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioDevicesDto {
+    pub supported_process_loopback: bool,
+    pub outputs: Vec<AudioDeviceDto>,
+    pub inputs: Vec<AudioDeviceDto>,
+}
+
+impl AudioDevicesDto {
+    pub fn from_list(list: AudioDevicesList, supported_process_loopback: bool) -> Self {
+        Self {
+            supported_process_loopback,
+            outputs: list.outputs.into_iter().map(AudioDeviceDto::from).collect(),
+            inputs: list.inputs.into_iter().map(AudioDeviceDto::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioMeterLevelsDto {
+    pub output_peak: f32,
+    pub output_rms: f32,
+    pub input_peak: f32,
+    pub input_rms: f32,
+    pub output_available: bool,
+    pub input_available: bool,
+}
+
+impl From<AudioMeterLevels> for AudioMeterLevelsDto {
+    fn from(levels: AudioMeterLevels) -> Self {
+        Self {
+            output_peak: levels.output_peak,
+            output_rms: levels.output_rms,
+            input_peak: levels.input_peak,
+            input_rms: levels.input_rms,
+            output_available: levels.output_available,
+            input_available: levels.input_available,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct TonemapCompareDto {
     pub left_path: String,
     pub right_path: String,
@@ -395,6 +472,7 @@ pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub hotkeys: Mutex<AppHotkeyManager>,
     pub latest_toast: Mutex<Option<TopmostToastPayload>>,
+    pub audio_meter: Mutex<Option<AudioMeter>>,
 }
 
 impl AppState {
@@ -438,6 +516,7 @@ impl AppState {
             settings: Mutex::new(settings),
             hotkeys: Mutex::new(AppHotkeyManager::new()),
             latest_toast: Mutex::new(None),
+            audio_meter: Mutex::new(None),
         })
     }
 
@@ -573,6 +652,39 @@ impl AppState {
                     }
                 }
                 (JobKindDto::Export, JobStatusDto::Done | JobStatusDto::Failed, _) => {
+                    let mut copied_to_clipboard = false;
+                    if job.status == JobStatusDto::Done {
+                        let (auto_copy_manual, auto_copy_bg) = {
+                            let s = self.settings.lock().expect("settings lock");
+                            (
+                                s.exports.auto_copy_discord_export,
+                                s.exports.auto_copy_auto_discord,
+                            )
+                        };
+                        let should_copy = match job.export_origin {
+                            ExportOrigin::ManualDiscord => auto_copy_manual,
+                            ExportOrigin::AutoDiscord => auto_copy_bg,
+                            ExportOrigin::Other => false,
+                        };
+                        if should_copy {
+                            let path = PathBuf::from(&job.output_path);
+                            match copy_files_to_clipboard(&[path]) {
+                                Ok(()) => copied_to_clipboard = true,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        path = %job.output_path,
+                                        "auto-copy exported file to clipboard failed: {err}"
+                                    );
+                                }
+                            }
+                        }
+                        let title = if copied_to_clipboard {
+                            "Export finished · Copied to clipboard"
+                        } else {
+                            "Export finished"
+                        };
+                        self.show_topmost_toast(title, &job.output_path, false);
+                    }
                     self.emit_event(
                         "export-finished",
                         ExportFinishedPayload {
@@ -582,6 +694,7 @@ impl AppState {
                             output_path: job.output_path.clone(),
                             ok: job.status == JobStatusDto::Done,
                             error: job.error.clone(),
+                            copied_to_clipboard,
                         },
                     );
                 }
@@ -849,6 +962,7 @@ impl AppState {
             JobKindDto::Poster,
             "Poster thumbnail".to_string(),
             output,
+            ExportOrigin::Other,
         ))
     }
 
@@ -884,6 +998,7 @@ impl AppState {
             JobKindDto::Proxy,
             "720p SDR preview proxy".to_string(),
             output,
+            ExportOrigin::Other,
         ))
     }
 
@@ -894,6 +1009,7 @@ impl AppState {
         preset: ExportPreset,
         range: Option<TrimRange>,
         label: String,
+        export_origin: ExportOrigin,
     ) -> JobRecord {
         let kind = ExportJobKind::Export {
             input: clip.path.clone(),
@@ -909,6 +1025,7 @@ impl AppState {
             JobKindDto::Export,
             label,
             output,
+            export_origin,
         )
     }
 
@@ -938,6 +1055,7 @@ impl AppState {
             JobKindDto::Trim,
             label,
             output,
+            ExportOrigin::Other,
         )
     }
 
@@ -967,6 +1085,7 @@ impl AppState {
         kind_dto: JobKindDto,
         label: String,
         output_path: PathBuf,
+        export_origin: ExportOrigin,
     ) -> JobRecord {
         let job_id = self.queue.enqueue(priority, kind);
         let status = match self.queue.status(job_id) {
@@ -987,6 +1106,7 @@ impl AppState {
             error: None,
             progress: None,
             created_at_s: unix_now_s(),
+            export_origin,
         };
         {
             let mut jobs = self.jobs.lock().expect("jobs lock");
@@ -996,6 +1116,7 @@ impl AppState {
                 existing.kind = record.kind;
                 existing.label = record.label.clone();
                 existing.output_path = record.output_path.clone();
+                existing.export_origin = record.export_origin;
             } else {
                 jobs.push(record.clone());
             }
@@ -1414,6 +1535,7 @@ impl AppState {
             let p = s.active_profile();
             let enabled_sources = match p.audio_mode {
                 AudioMixerMode::Simple => usize::from(p.audio_system) + usize::from(p.audio_mic),
+                AudioMixerMode::ExcludeApp => 1 + usize::from(p.audio_mic),
                 AudioMixerMode::Advanced => p.audio_apps.len() + usize::from(p.audio_mic),
             };
             (
@@ -1480,7 +1602,14 @@ impl AppState {
                 audio_bitrate_bps: DEFAULT_AUDIO_BPS,
             },
         };
-        let _ = self.enqueue_export(clip, out_path, preset, None, "Auto Discord MP4".to_string());
+        let _ = self.enqueue_export(
+            clip,
+            out_path,
+            preset,
+            None,
+            "Auto Discord MP4".to_string(),
+            ExportOrigin::AutoDiscord,
+        );
     }
 
     pub fn active_display_id(&self) -> u32 {
@@ -1553,6 +1682,7 @@ impl AppState {
             &rendered.png_bytes,
         )
         .is_ok();
+        self.play_cue_if_enabled(SoundCue::Screenshot);
 
         let record = {
             let store = self.store.lock().expect("store lock");
@@ -1830,6 +1960,50 @@ impl AppState {
         let _ = win.show();
     }
 
+    pub fn play_cue_if_enabled(&self, cue: SoundCue) {
+        let (enabled, volume) = {
+            let s = self.settings.lock().expect("settings lock");
+            (s.sound.sound_cues_enabled, s.sound.sound_cues_volume)
+        };
+        if enabled && volume > 0.0 {
+            play_sound_cue(cue, volume);
+        }
+    }
+
+    pub fn stop_audio_meter(&self) {
+        let mut slot = self.audio_meter.lock().expect("audio_meter lock");
+        if let Some(mut meter) = slot.take() {
+            meter.stop();
+        }
+    }
+
+    pub fn start_audio_meter(
+        self: &Arc<Self>,
+        output_device_id: Option<String>,
+        input_device_id: Option<String>,
+        monitor_output: bool,
+        monitor_input: bool,
+    ) {
+        self.stop_audio_meter();
+        if !monitor_output && !monitor_input {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let meter = AudioMeter::start(
+            output_device_id,
+            input_device_id,
+            monitor_output,
+            monitor_input,
+            move |levels| {
+                if let Some(st) = weak.upgrade() {
+                    st.emit_event("audio-meter-levels", AudioMeterLevelsDto::from(levels));
+                }
+            },
+        );
+        let mut slot = self.audio_meter.lock().expect("audio_meter lock");
+        *slot = Some(meter);
+    }
+
     pub fn start_active_profile_capture(self: &Arc<Self>) -> Result<CaptureStatusDto, String> {
         let config = {
             let s = self.settings.lock().expect("settings lock");
@@ -1847,6 +2021,9 @@ impl AppState {
                 health_warnings: p.health_warnings,
                 codec_preference: p.codec_preference,
                 audio_mode: p.audio_mode,
+                system_device_id: p.system_device_id.clone(),
+                mic_device_id: p.mic_device_id.clone(),
+                excluded_audio_app: p.excluded_audio_app.clone(),
                 audio_apps: p.audio_apps.clone(),
                 merge_audio_tracks: p.merge_audio_tracks,
                 system_gain: p.system_gain,
@@ -1862,6 +2039,7 @@ impl AppState {
         let weak_status = Arc::downgrade(self);
         let weak_notice = Arc::downgrade(self);
         let weak_preview = Arc::downgrade(self);
+        let weak_cue = Arc::downgrade(self);
         let weak_ctx = Arc::downgrade(self);
         let callbacks = CaptureCallbacks {
             on_saved: Arc::new(move |saved, sdr_white_nits| {
@@ -1882,6 +2060,11 @@ impl AppState {
             on_preview: Arc::new(move |frame| {
                 if let Some(st) = weak_preview.upgrade() {
                     st.emit_event("live-preview-frame", frame);
+                }
+            }),
+            on_sound_cue: Arc::new(move |cue| {
+                if let Some(st) = weak_cue.upgrade() {
+                    st.play_cue_if_enabled(cue);
                 }
             }),
             resolve_save_context: Arc::new(move || {

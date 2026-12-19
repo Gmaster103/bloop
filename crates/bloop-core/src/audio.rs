@@ -54,6 +54,11 @@ const NS_TIME_BASE: Rational = Rational(1, 1_000_000_000);
 pub enum StemKind {
     /// Desktop render loopback (Windows 10 2004+).
     System,
+    /// Desktop render loopback excluding one Windows 11 process tree.
+    SystemExcludeApp {
+        /// Canonical target executable name (e.g. `spotify.exe`).
+        name: String,
+    },
     /// Microphone input.
     Mic,
     /// Per-process loopback (Windows 11 build 20348+).
@@ -69,7 +74,7 @@ impl StemKind {
     /// Matroska track title for this stem.
     pub fn label(&self) -> &str {
         match self {
-            StemKind::System => "System",
+            StemKind::System | StemKind::SystemExcludeApp { .. } => "System",
             StemKind::Mic => "Mic",
             StemKind::App { name, .. } => name.as_str(),
         }

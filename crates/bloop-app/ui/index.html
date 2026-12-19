@@ -256,13 +256,10 @@
               aria-label="Confirm bulk delete"
             >
               <div class="bulk-delete-confirm-body">
-                <p id="bulk-delete-confirm-title">Remove selected items from the library?</p>
-                <label class="checkbox-row">
-                  <input type="checkbox" id="chk-bulk-delete-files" />
-                  <span id="chk-bulk-delete-files-label">
-                    Also delete the MKV masters and sidecars from disk
-                  </span>
-                </label>
+                <p id="bulk-delete-confirm-title">Move selected items to the Recycle Bin?</p>
+                <p id="bulk-delete-confirm-desc" class="setting-caption">
+                  Master media and sidecar metadata move to the Windows Recycle Bin (recoverable). Cached thumbnails and proxies are cleared immediately.
+                </p>
               </div>
               <div class="delete-confirm-actions">
                 <button id="btn-bulk-delete-cancel" type="button" class="btn btn-secondary btn-xs">
@@ -456,14 +453,13 @@
               </div>
             </div>
             <div id="delete-confirm" class="delete-confirm hidden">
-              <p>Remove this clip from the library?</p>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chk-delete-files" />
-                <span>Also delete the MKV master and sidecar from disk</span>
-              </label>
+              <p>Move this clip to the Recycle Bin?</p>
+              <p class="setting-caption">
+                The MKV master and sidecar metadata move to the Windows Recycle Bin (recoverable). Cached poster and proxy files are removed immediately.
+              </p>
               <div class="delete-confirm-actions">
                 <button id="btn-delete-cancel" class="btn btn-secondary btn-xs">Cancel</button>
-                <button id="btn-delete-confirm" class="btn btn-danger btn-xs">Confirm Delete</button>
+                <button id="btn-delete-confirm" class="btn btn-danger btn-xs">Move to Recycle Bin</button>
               </div>
             </div>
           </section>
@@ -886,15 +882,14 @@
                 </button>
               </div>
               <div id="shot-delete-confirm" class="delete-confirm hidden">
-                <p>Remove this screenshot from the library?</p>
-                <label class="checkbox-row">
-                  <input type="checkbox" id="chk-shot-delete-files" />
-                  <span>Also delete PNG, HDR master, and sidecar from disk</span>
-                </label>
+                <p>Move this screenshot to the Recycle Bin?</p>
+                <p class="setting-caption">
+                  The PNG, optional HDR master, and sidecar metadata move to the Windows Recycle Bin (recoverable).
+                </p>
                 <div class="delete-confirm-actions">
                   <button id="btn-shot-delete-cancel" class="btn btn-secondary btn-xs">Cancel</button>
                   <button id="btn-shot-delete-confirm" class="btn btn-danger btn-xs">
-                    Confirm Delete
+                    Move to Recycle Bin
                   </button>
                 </div>
               </div>
@@ -1089,6 +1084,7 @@
           <div class="settings-shell">
             <nav class="settings-nav" aria-label="Settings sections">
               <button class="settings-nav-btn is-active" data-settings-tab="profiles">Profiles &amp; Capture</button>
+              <button class="settings-nav-btn" data-settings-tab="audio">Audio</button>
               <button class="settings-nav-btn" data-settings-tab="storage">Storage</button>
               <button class="settings-nav-btn" data-settings-tab="exports">Exports</button>
               <button class="settings-nav-btn" data-settings-tab="hotkeys">Hotkeys</button>
@@ -1158,61 +1154,6 @@
                   </div>
                 </div>
 
-                <div class="field-col">
-                  <label for="prof-audio-mode">Audio Mixer Mode</label>
-                  <select
-                    id="prof-audio-mode"
-                    data-tooltip="Simple captures System + Mic. Advanced captures chosen Windows 11 apps + Mic (mutually exclusive with system loopback)."
-                  >
-                    <option value="simple">Simple (System + Mic)</option>
-                    <option value="advanced">Advanced (Per-App + Mic · Win 11)</option>
-                  </select>
-                </div>
-
-                <div id="prof-audio-simple-wrap">
-                  <label class="checkbox-row" data-tooltip="Capture desktop render loopback audio stem.">
-                    <input type="checkbox" id="prof-audio-system" checked />
-                    <span>Capture System Audio</span>
-                  </label>
-                </div>
-
-                <div id="prof-audio-advanced-wrap" class="sub-box hidden">
-                  <div class="field-row">
-                    <span class="sub-heading">Target Applications</span>
-                    <button id="btn-prof-refresh-apps" type="button" class="btn btn-secondary btn-xs">Refresh</button>
-                  </div>
-                  <div class="path-picker-row">
-                    <select id="prof-audio-app-select" data-tooltip="Choose a running application process to capture as its own audio stem."></select>
-                    <button id="btn-prof-add-app" type="button" class="btn btn-secondary btn-xs">Add App</button>
-                  </div>
-                  <div id="prof-audio-apps-list" class="app-chips"></div>
-                  <p id="prof-audio-win11-note" class="setting-caption">
-                    Per-app stems replace system loopback so Discord voice chat is never recorded twice.
-                  </p>
-                </div>
-
-                <label class="checkbox-row" data-tooltip="Capture default microphone stem.">
-                  <input type="checkbox" id="prof-audio-mic" />
-                  <span>Capture Microphone</span>
-                </label>
-
-                <div class="field-grid-2">
-                  <div class="field-col">
-                    <label for="prof-system-gain">Default System Gain (%)</label>
-                    <input id="prof-system-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default System stem gain applied to merged MKV tracks and Auto-Discord exports." />
-                  </div>
-                  <div class="field-col">
-                    <label for="prof-mic-gain">Default Mic Gain (%)</label>
-                    <input id="prof-mic-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default Mic stem gain applied to merged MKV tracks and Auto-Discord exports." />
-                  </div>
-                </div>
-
-                <label class="checkbox-row" data-tooltip="Mix all enabled audio sources into a single track inside saved MKV clips so media players play full audio without exporting to MP4.">
-                  <input type="checkbox" id="prof-merge-audio-tracks" />
-                  <span>Merge audio tracks into a single track in MKV clips</span>
-                </label>
-                <p class="setting-caption">Off by default to keep separate tracks for export rebalancing. When on, enabled audio sources are mixed using Default System / Mic Gain so MKV clips play full audio directly without exporting to MP4. Applies the next time buffering starts.</p>
-
                 <label class="checkbox-row" data-tooltip="Include the preceding replay buffer when starting a continuous recording.">
                   <input type="checkbox" id="prof-record-preroll" />
                   <span>Include replay buffer pre-roll on manual Record</span>
@@ -1245,6 +1186,163 @@
                   <span>Hide bloop window from screen capture / streams</span>
                 </label>
                 <p class="setting-caption">Off by default so bloop is visible in Discord streams; takes effect immediately.</p>
+              </section>
+
+              <!-- Audio -->
+              <section id="settings-tab-audio" class="settings-pane hidden">
+                <div class="settings-profile-bar">
+                  <span class="sub-heading">Profile</span>
+                  <select id="audio-profile-select" aria-label="Edit profile audio" data-tooltip="Choose which capture profile's audio settings to edit."></select>
+                  <button id="btn-audio-refresh-devices" type="button" class="btn btn-secondary btn-xs" data-tooltip="Refresh connected Windows output and microphone devices.">Refresh Devices</button>
+                </div>
+
+                <div class="field-col">
+                  <label for="prof-audio-mode">Audio Mixer Mode</label>
+                  <select
+                    id="prof-audio-mode"
+                    data-tooltip="System captures desktop loopback + Mic. System · Exclude 1 App excludes one Windows 11 process tree (auto hot-switches on launch/exit). Selected Apps captures only chosen apps + Mic."
+                  >
+                    <option value="simple">System</option>
+                    <option value="exclude_app">System · Exclude 1 App (Win11)</option>
+                    <option value="advanced">Selected Apps (Win11)</option>
+                  </select>
+                </div>
+
+                <div id="prof-audio-simple-wrap">
+                  <label class="checkbox-row" data-tooltip="Capture desktop render loopback audio stem.">
+                    <input type="checkbox" id="prof-audio-system" checked />
+                    <span>Capture System Audio</span>
+                  </label>
+                </div>
+
+                <div id="prof-system-device-wrap" class="field-col">
+                  <label for="prof-system-device">Output Device</label>
+                  <select
+                    id="prof-system-device"
+                    data-tooltip="Explicit Windows output endpoint to capture in System mode. Disabled in Exclude 1 App and Selected Apps modes because Windows virtual process loopback captures the system mixer."
+                  >
+                    <option value="">Default Windows</option>
+                  </select>
+                  <p id="prof-system-device-note" class="setting-caption">
+                    Falls back to Default Windows automatically if the selected device is unplugged at start.
+                  </p>
+                </div>
+
+                <div id="prof-audio-exclude-wrap" class="sub-box hidden">
+                  <div class="field-row">
+                    <span class="sub-heading">Excluded Application (1 process tree)</span>
+                    <button id="btn-prof-refresh-exclude-apps" type="button" class="btn btn-secondary btn-xs">Refresh</button>
+                  </div>
+                  <div class="path-picker-row">
+                    <select id="prof-audio-exclude-select" data-tooltip="Pick a running app to exclude from System audio."></select>
+                    <button id="btn-prof-use-exclude-app" type="button" class="btn btn-secondary btn-xs">Use</button>
+                  </div>
+                  <div class="field-col">
+                    <label for="prof-audio-exclude-input">Executable Name</label>
+                    <input
+                      id="prof-audio-exclude-input"
+                      type="text"
+                      spellcheck="false"
+                      placeholder="e.g. spotify.exe"
+                      data-tooltip="Windows 11 process-loopback sessions support excluding one target process tree per session."
+                    />
+                  </div>
+                  <p id="prof-audio-exclude-note" class="setting-caption">
+                    Windows OS limit: 1 target process tree per session. If the app isn't running yet, standard System loopback is used and automatically hot-switches when it launches, closes, or restarts.
+                  </p>
+                </div>
+
+                <div id="prof-audio-advanced-wrap" class="sub-box hidden">
+                  <div class="field-row">
+                    <span class="sub-heading">Target Applications</span>
+                    <button id="btn-prof-refresh-apps" type="button" class="btn btn-secondary btn-xs">Refresh</button>
+                  </div>
+                  <div class="path-picker-row">
+                    <select id="prof-audio-app-select" data-tooltip="Choose a running application process to capture as its own audio stem."></select>
+                    <button id="btn-prof-add-app" type="button" class="btn btn-secondary btn-xs">Add App</button>
+                  </div>
+                  <div id="prof-audio-apps-list" class="app-chips"></div>
+                  <p id="prof-audio-win11-note" class="setting-caption">
+                    Per-app stems replace system loopback so Discord voice chat is never recorded twice.
+                  </p>
+                </div>
+
+                <label class="checkbox-row" data-tooltip="Capture microphone stem.">
+                  <input type="checkbox" id="prof-audio-mic" />
+                  <span>Capture Microphone</span>
+                </label>
+
+                <div id="prof-mic-device-wrap" class="field-col">
+                  <label for="prof-mic-device">Microphone Device</label>
+                  <select
+                    id="prof-mic-device"
+                    data-tooltip="Explicit Windows microphone endpoint to capture when microphone recording is enabled."
+                  >
+                    <option value="">Default Windows</option>
+                  </select>
+                </div>
+
+                <div class="sub-box vu-meter-box" aria-label="Live audio levels">
+                  <div class="field-row">
+                    <span class="sub-heading">Live Levels</span>
+                    <span class="setting-caption">Active only while this tab is open</span>
+                  </div>
+                  <div class="vu-row">
+                    <span class="vu-label">Output</span>
+                    <div class="vu-track">
+                      <div id="vu-output-bar" class="vu-fill"></div>
+                    </div>
+                  </div>
+                  <div class="vu-row">
+                    <span class="vu-label">Mic</span>
+                    <div class="vu-track">
+                      <div id="vu-input-bar" class="vu-fill"></div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="prof-system-gain">Default System Gain (%)</label>
+                    <input id="prof-system-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default System stem gain applied to merged MKV tracks and Auto-Discord exports." />
+                  </div>
+                  <div class="field-col">
+                    <label for="prof-mic-gain">Default Mic Gain (%)</label>
+                    <input id="prof-mic-gain" type="number" min="0" max="200" step="5" value="100" data-tooltip="Default Mic stem gain applied to merged MKV tracks and Auto-Discord exports." />
+                  </div>
+                </div>
+
+                <label class="checkbox-row" data-tooltip="Mix all enabled audio sources into a single track inside saved MKV clips so media players play full audio without exporting to MP4.">
+                  <input type="checkbox" id="prof-merge-audio-tracks" />
+                  <span>Merge audio tracks into a single track in MKV clips</span>
+                </label>
+                <p class="setting-caption">Off by default to keep separate tracks for export rebalancing. Applies the next time buffering starts.</p>
+
+                <div class="field-row"><span class="sub-heading">Sound Cues (All Profiles)</span></div>
+                <label
+                  class="checkbox-row"
+                  data-tooltip="Plays subtle synthesized chimes (no external audio files) for Save Clip, Recording Start/Stop, and Screenshot. Save Clip plays after the replay boundary is frozen; saving a second clip seconds later under System loopback could faintly capture the previous cue."
+                >
+                  <input type="checkbox" id="set-sound-cues-enabled" />
+                  <span>Enable synthesized sound cues</span>
+                </label>
+                <div class="field-col">
+                  <div class="field-row">
+                    <label for="set-sound-cues-volume">Cue Volume</label>
+                    <span id="set-sound-cues-volume-val" class="trim-readout">40%</span>
+                  </div>
+                  <div class="path-picker-row">
+                    <input id="set-sound-cues-volume" type="range" min="0" max="100" step="5" value="40" data-tooltip="Volume multiplier for synthesized chimes (0–100%)." />
+                    <select id="set-sound-cue-preview" aria-label="Sound cue to preview">
+                      <option value="save_clip">Save Clip</option>
+                      <option value="recording_start">Rec Start</option>
+                      <option value="recording_stop">Rec Stop</option>
+                      <option value="screenshot">Screenshot</option>
+                    </select>
+                    <button id="btn-test-sound-cue" type="button" class="btn btn-secondary btn-xs">Test</button>
+                  </div>
+                  <p class="setting-caption">Off by default. Synthesized in memory and played asynchronously off the capture and hotkey threads.</p>
+                </div>
               </section>
 
               <!-- Storage -->
@@ -1332,11 +1430,26 @@
 
               <!-- Exports -->
               <section id="settings-tab-exports" class="settings-pane hidden">
+                <label class="checkbox-row" data-tooltip="Automatically places completed manual Discord MP4 exports on the Windows clipboard (CF_HDROP) so you can paste directly with Ctrl+V.">
+                  <input type="checkbox" id="set-auto-copy-discord" checked />
+                  <span>Auto-copy Discord exports to clipboard</span>
+                </label>
+                <p class="setting-caption">Applies to manual Discord exports only. YouTube, TikTok, and Custom exports never overwrite your clipboard automatically.</p>
+
                 <label class="checkbox-row" data-tooltip="Automatically queue a Discord SDR MP4 copy after every clip save.">
                   <input type="checkbox" id="set-auto-discord" />
                   <span>Auto-Discord export on save</span>
                 </label>
                 <p class="setting-caption">Off by default so saves stay instant; skips with a toast if the clip exceeds the cap.</p>
+
+                <label
+                  id="set-auto-copy-auto-discord-wrap"
+                  class="checkbox-row nested-checkbox"
+                  data-tooltip="Also copies background save-triggered Auto-Discord MP4 exports to the clipboard when they complete. Off by default so it does not overwrite your clipboard mid-game."
+                >
+                  <input type="checkbox" id="set-auto-copy-auto-discord" />
+                  <span>Auto-copy background Auto-Discord exports</span>
+                </label>
 
                 <label class="checkbox-row" data-tooltip="Exports pause behind an active GPU buffer by default to protect game frame pacing.">
                   <input type="checkbox" id="set-allow-buffering" />

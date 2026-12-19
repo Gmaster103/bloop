@@ -15,36 +15,41 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use bloop_core::audio::{AudioChunk, AudioSource, AudioSourceError, StemKind};
-use windows::core::{implement, Interface, HRESULT, PWSTR};
+use windows::core::{implement, Interface, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
     CloseHandle, E_NOINTERFACE, E_POINTER, HANDLE, MAX_PATH, WAIT_OBJECT_0,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, ActivateAudioInterfaceAsync,
+    eCapture, eConsole, eRender, ActivateAudioInterfaceAsync, EDataFlow,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    DEVICE_STATE_ACTIVE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, StructuredStorage::PropVariantClear,
+    CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VT_BLOB;
+
+use crate::system::find_root_process_pid;
 
 /// Requested WASAPI shared buffer duration in 100-ns units (100 ms).
 const BUFFER_DURATION_100NS: i64 = 1_000_000;
@@ -56,6 +61,169 @@ const MAX_QUEUED_CHUNKS: usize = 512;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 /// Windows 11 build number introducing `PROCESS_LOOPBACK` (per design spec §5).
 const PROCESS_LOOPBACK_MIN_BUILD: u32 = 20348;
+/// Poll interval for watching launch/exit/respawn of the excluded app in `ExcludeApp` mode.
+const EXCLUDE_APP_POLL_INTERVAL_MS: u32 = 1500;
+/// Emit interval for the lightweight Settings VU meter (~20 Hz).
+const METER_EMIT_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Active WASAPI endpoint metadata returned by [`list_audio_devices`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Active Windows output (`eRender`) and input (`eCapture`) WASAPI endpoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioDevicesList {
+    pub outputs: Vec<AudioDeviceInfo>,
+    pub inputs: Vec<AudioDeviceInfo>,
+}
+
+/// Live peak/RMS telemetry emitted by [`AudioMeter`] while Settings → Audio is open.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioMeterLevels {
+    pub output_peak: f32,
+    pub output_rms: f32,
+    pub input_peak: f32,
+    pub input_rms: f32,
+    pub output_available: bool,
+    pub input_available: bool,
+}
+
+/// Normalized target for a WASAPI capture worker thread.
+#[derive(Debug, Clone)]
+enum CaptureTarget {
+    Endpoint {
+        is_mic: bool,
+        device_id: Option<String>,
+        label: String,
+    },
+    ProcessLoopback {
+        pid: u32,
+        exclude: bool,
+        label: String,
+    },
+}
+
+impl CaptureTarget {
+    fn from_stem(kind: &StemKind, device_id: Option<&str>) -> Self {
+        let normalized_id = device_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        match kind {
+            StemKind::System | StemKind::SystemExcludeApp { .. } => CaptureTarget::Endpoint {
+                is_mic: false,
+                device_id: normalized_id,
+                label: kind.label().to_string(),
+            },
+            StemKind::Mic => CaptureTarget::Endpoint {
+                is_mic: true,
+                device_id: normalized_id,
+                label: kind.label().to_string(),
+            },
+            StemKind::App { pid, name } => CaptureTarget::ProcessLoopback {
+                pid: *pid,
+                exclude: false,
+                label: name.clone(),
+            },
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            CaptureTarget::Endpoint { label, .. }
+            | CaptureTarget::ProcessLoopback { label, .. } => label.as_str(),
+        }
+    }
+}
+
+/// Enumerate active Windows render (output) and capture (input) WASAPI endpoints.
+pub fn list_audio_devices() -> AudioDevicesList {
+    // SAFETY: initializes COM on the caller thread if not already initialized.
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let com_owned = com_hr.is_ok();
+
+    let list = (|| -> AudioDevicesList {
+        // SAFETY: creates the system MMDeviceEnumerator COM object.
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
+        else {
+            return AudioDevicesList::default();
+        };
+        AudioDevicesList {
+            outputs: enumerate_flow_devices(&enumerator, eRender),
+            inputs: enumerate_flow_devices(&enumerator, eCapture),
+        }
+    })();
+
+    if com_owned {
+        // SAFETY: balanced with `CoInitializeEx` above on this exact thread.
+        unsafe { CoUninitialize() };
+    }
+    list
+}
+
+fn enumerate_flow_devices(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Vec<AudioDeviceInfo> {
+    let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+        .ok()
+        .and_then(|dev| read_device_id(&dev));
+
+    let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }) else {
+        return Vec::new();
+    };
+    let count = unsafe { collection.GetCount() }.unwrap_or(0);
+    let mut out = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let Ok(device) = (unsafe { collection.Item(idx) }) else {
+            continue;
+        };
+        let Some(id) = read_device_id(&device) else {
+            continue;
+        };
+        let name = read_device_friendly_name(&device).unwrap_or_else(|| id.clone());
+        let is_default = default_id
+            .as_deref()
+            .is_some_and(|def| def.eq_ignore_ascii_case(&id));
+        out.push(AudioDeviceInfo {
+            id,
+            name,
+            is_default,
+        });
+    }
+    sort_audio_devices(&mut out);
+    out
+}
+
+fn sort_audio_devices(devices: &mut [AudioDeviceInfo]) {
+    devices.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+}
+
+fn read_device_id(device: &IMMDevice) -> Option<String> {
+    // SAFETY: `GetId` returns a CoTaskMem-allocated UTF-16 string freed below.
+    let pwstr = unsafe { device.GetId() }.ok()?;
+    let id = unsafe { pwstr.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+    id.filter(|s| !s.is_empty())
+}
+
+fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
+    // SAFETY: opens read-only property store and reads `PKEY_Device_FriendlyName`.
+    let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    let mut prop = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+    let text = prop.to_string();
+    unsafe {
+        let _ = PropVariantClear(&mut prop);
+    }
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
 
 /// Normalized PCM sample format negotiated with WASAPI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,21 +285,35 @@ impl Drop for CaptureWorker {
 /// Live WASAPI audio capture source implementing [`AudioSource`].
 pub struct WasapiAudioSource {
     kind: StemKind,
+    device_id: Option<String>,
     queue: Arc<Mutex<SharedQueue>>,
     worker: Option<CaptureWorker>,
 }
 
 impl WasapiAudioSource {
-    /// Open the requested stem (`System`, `Mic`, or `App { pid, name }`) and
-    /// immediately begin capturing into the internal chunk queue.
+    /// Open the requested stem (`System`, `Mic`, or `App { pid, name }`) using
+    /// the Windows default endpoint and immediately begin capturing.
     pub fn open(kind: StemKind) -> Result<Self, AudioSourceError> {
+        Self::open_with_device(kind, None)
+    }
+
+    /// Open the requested stem with an optional explicit WASAPI endpoint ID.
+    pub fn open_with_device(
+        kind: StemKind,
+        device_id: Option<String>,
+    ) -> Result<Self, AudioSourceError> {
+        let clean_id = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let target = CaptureTarget::from_stem(&kind, clean_id.as_deref());
         let queue = Arc::new(Mutex::new(SharedQueue {
             chunks: VecDeque::new(),
             error: None,
         }));
-        let worker = spawn_worker(&kind, Arc::clone(&queue))?;
+        let worker = spawn_worker(&target, Arc::clone(&queue))?;
         Ok(Self {
             kind,
+            device_id: clean_id,
             queue,
             worker: Some(worker),
         })
@@ -142,9 +324,21 @@ impl WasapiAudioSource {
         Self::open(StemKind::System)
     }
 
+    /// Open system desktop loopback capture for an explicit output endpoint ID
+    /// (or the default Windows output when `None`).
+    pub fn open_system_device(device_id: Option<&str>) -> Result<Self, AudioSourceError> {
+        Self::open_with_device(StemKind::System, device_id.map(ToOwned::to_owned))
+    }
+
     /// Open default microphone capture (Windows 10 2004+).
     pub fn open_mic() -> Result<Self, AudioSourceError> {
         Self::open(StemKind::Mic)
+    }
+
+    /// Open microphone capture for an explicit capture endpoint ID
+    /// (or the default Windows microphone when `None`).
+    pub fn open_mic_device(device_id: Option<&str>) -> Result<Self, AudioSourceError> {
+        Self::open_with_device(StemKind::Mic, device_id.map(ToOwned::to_owned))
     }
 
     /// Open per-process loopback capture for `pid` (Windows 11 build 20348+).
@@ -184,10 +378,220 @@ impl AudioSource for WasapiAudioSource {
             guard.chunks.clear();
             guard.error = None;
         }
-        let worker = spawn_worker(&self.kind, Arc::clone(&self.queue))?;
+        let target = CaptureTarget::from_stem(&self.kind, self.device_id.as_deref());
+        let worker = spawn_worker(&target, Arc::clone(&self.queue))?;
         self.worker = Some(worker);
         Ok(())
     }
+}
+
+struct ExcludeAppInner {
+    current_pid: Option<u32>,
+    worker: Option<CaptureWorker>,
+}
+
+/// Windows 11 `System · Exclude 1 App` audio source with dynamic hot-switch.
+///
+/// Opens `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` when `target_exe`
+/// is running, or standard System Loopback when it is not. A lightweight watcher
+/// thread polls running processes every ~1.5 s and swaps the capture worker
+/// onto the same [`SharedQueue`] whenever the target app launches, exits, or
+/// respawns under a new root PID — without resetting the ring buffer.
+pub struct ExcludeAppAudioSource {
+    kind: StemKind,
+    target_exe: String,
+    queue: Arc<Mutex<SharedQueue>>,
+    inner: Arc<Mutex<ExcludeAppInner>>,
+    watcher_stop: Arc<AtomicBool>,
+    watcher_event: usize,
+    watcher_join: Option<JoinHandle<()>>,
+}
+
+impl ExcludeAppAudioSource {
+    /// Open dynamic `System` loopback excluding the process tree of `target_exe`.
+    pub fn open(target_exe: impl Into<String>) -> Result<Self, AudioSourceError> {
+        let exe = target_exe.into().trim().to_ascii_lowercase();
+        if exe.is_empty() {
+            return Err(AudioSourceError::Unavailable);
+        }
+        if !supports_process_loopback() {
+            return Err(AudioSourceError::Unavailable);
+        }
+
+        let queue = Arc::new(Mutex::new(SharedQueue {
+            chunks: VecDeque::new(),
+            error: None,
+        }));
+        let (initial_pid, initial_worker) = open_exclude_or_system(&exe, Arc::clone(&queue))?;
+        let inner = Arc::new(Mutex::new(ExcludeAppInner {
+            current_pid: initial_pid,
+            worker: Some(initial_worker),
+        }));
+
+        // SAFETY: manual-reset event to wake the watcher immediately on drop.
+        let stop_handle = unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|_| AudioSourceError::Unavailable)?;
+        let stop_raw = stop_handle.0 as usize;
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+
+        let watch_stop_clone = Arc::clone(&watcher_stop);
+        let inner_clone = Arc::clone(&inner);
+        let queue_clone = Arc::clone(&queue);
+        let exe_clone = exe.clone();
+        let watcher_join = thread::Builder::new()
+            .name("bloop-audio-exclude-watch".to_string())
+            .spawn(move || {
+                while !watch_stop_clone.load(Ordering::Acquire) {
+                    // SAFETY: wait until stop event or 1.5 s polling interval.
+                    let _ = unsafe {
+                        WaitForSingleObject(
+                            HANDLE(stop_raw as *mut c_void),
+                            EXCLUDE_APP_POLL_INTERVAL_MS,
+                        )
+                    };
+                    if watch_stop_clone.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    let desired_pid = find_root_process_pid(&exe_clone);
+                    let current_pid = inner_clone.lock().ok().and_then(|g| g.current_pid);
+                    if desired_pid == current_pid {
+                        continue;
+                    }
+
+                    if let Ok((actual_pid, new_worker)) =
+                        open_exclude_or_system_for_pid(desired_pid, &exe_clone, Arc::clone(&queue_clone))
+                    {
+                        if let Ok(mut guard) = inner_clone.lock() {
+                            if let Some(mut old) = guard.worker.take() {
+                                old.stop_and_join();
+                            }
+                            if let Ok(mut q) = queue_clone.lock() {
+                                q.error = None;
+                            }
+                            guard.current_pid = actual_pid;
+                            guard.worker = Some(new_worker);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        if watcher_join.is_none() {
+            // SAFETY: thread failed to spawn, so close the handle we own.
+            unsafe {
+                let _ = CloseHandle(HANDLE(stop_raw as *mut c_void));
+            }
+            return Err(AudioSourceError::Unavailable);
+        }
+
+        Ok(Self {
+            kind: StemKind::SystemExcludeApp { name: exe.clone() },
+            target_exe: exe,
+            queue,
+            inner,
+            watcher_stop,
+            watcher_event: stop_raw,
+            watcher_join,
+        })
+    }
+}
+
+impl AudioSource for ExcludeAppAudioSource {
+    fn kind(&self) -> &StemKind {
+        &self.kind
+    }
+
+    fn drain_chunks(&mut self) -> Result<Vec<AudioChunk>, AudioSourceError> {
+        let mut guard = self
+            .queue
+            .lock()
+            .map_err(|_| AudioSourceError::Unavailable)?;
+        if !guard.chunks.is_empty() {
+            return Ok(guard.chunks.drain(..).collect());
+        }
+        if let Some(error) = guard.error {
+            return Err(error);
+        }
+        Ok(Vec::new())
+    }
+
+    fn reconnect(&mut self) -> Result<(), AudioSourceError> {
+        let (pid, worker) = open_exclude_or_system(&self.target_exe, Arc::clone(&self.queue))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| AudioSourceError::Unavailable)?;
+        if let Some(mut old) = guard.worker.take() {
+            old.stop_and_join();
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            q.chunks.clear();
+            q.error = None;
+        }
+        guard.current_pid = pid;
+        guard.worker = Some(worker);
+        Ok(())
+    }
+}
+
+impl Drop for ExcludeAppAudioSource {
+    fn drop(&mut self) {
+        self.watcher_stop.store(true, Ordering::Release);
+        if self.watcher_event != 0 {
+            // SAFETY: wake watcher thread waiting on stop handle.
+            unsafe {
+                let _ = SetEvent(HANDLE(self.watcher_event as *mut c_void));
+            }
+        }
+        if let Some(handle) = self.watcher_join.take() {
+            let _ = handle.join();
+        }
+        if self.watcher_event != 0 {
+            // SAFETY: watcher thread has joined.
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.watcher_event as *mut c_void));
+            }
+            self.watcher_event = 0;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(mut worker) = guard.worker.take() {
+                worker.stop_and_join();
+            }
+        }
+    }
+}
+
+fn open_exclude_or_system(
+    target_exe: &str,
+    queue: Arc<Mutex<SharedQueue>>,
+) -> Result<(Option<u32>, CaptureWorker), AudioSourceError> {
+    let pid = find_root_process_pid(target_exe);
+    open_exclude_or_system_for_pid(pid, target_exe, queue)
+}
+
+fn open_exclude_or_system_for_pid(
+    pid: Option<u32>,
+    target_exe: &str,
+    queue: Arc<Mutex<SharedQueue>>,
+) -> Result<(Option<u32>, CaptureWorker), AudioSourceError> {
+    if let Some(root_pid) = pid {
+        let exclude_target = CaptureTarget::ProcessLoopback {
+            pid: root_pid,
+            exclude: true,
+            label: format!("System-excl-{target_exe}"),
+        };
+        if let Ok(worker) = spawn_worker(&exclude_target, Arc::clone(&queue)) {
+            return Ok((Some(root_pid), worker));
+        }
+    }
+    let sys_target = CaptureTarget::Endpoint {
+        is_mic: false,
+        device_id: None,
+        label: "System".to_string(),
+    };
+    let worker = spawn_worker(&sys_target, queue)?;
+    Ok((None, worker))
 }
 
 /// Open the default Simple-mode sources (`System` + `Mic`) that are currently
@@ -210,10 +614,148 @@ pub fn supports_process_loopback() -> bool {
     windows_build_number().is_some_and(|build| build >= PROCESS_LOOPBACK_MIN_BUILD)
 }
 
+/// Lightweight live peak/RMS meter active only while **Settings → Audio** is open.
+pub struct AudioMeter {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    _out_worker: Option<CaptureWorker>,
+    _in_worker: Option<CaptureWorker>,
+}
+
+impl AudioMeter {
+    /// Start metering the selected output and/or input endpoints at ~20 Hz.
+    pub fn start(
+        output_device_id: Option<String>,
+        input_device_id: Option<String>,
+        monitor_output: bool,
+        monitor_input: bool,
+        on_levels: impl Fn(AudioMeterLevels) + Send + 'static,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        let out_queue = Arc::new(Mutex::new(SharedQueue {
+            chunks: VecDeque::new(),
+            error: None,
+        }));
+        let out_worker = if monitor_output {
+            let target = CaptureTarget::Endpoint {
+                is_mic: false,
+                device_id: output_device_id.filter(|s| !s.trim().is_empty()),
+                label: "meter-out".to_string(),
+            };
+            spawn_worker(&target, Arc::clone(&out_queue)).ok()
+        } else {
+            None
+        };
+        let output_available = out_worker.is_some();
+
+        let in_queue = Arc::new(Mutex::new(SharedQueue {
+            chunks: VecDeque::new(),
+            error: None,
+        }));
+        let in_worker = if monitor_input {
+            let target = CaptureTarget::Endpoint {
+                is_mic: true,
+                device_id: input_device_id.filter(|s| !s.trim().is_empty()),
+                label: "meter-in".to_string(),
+            };
+            spawn_worker(&target, Arc::clone(&in_queue)).ok()
+        } else {
+            None
+        };
+        let input_available = in_worker.is_some();
+
+        let join = thread::Builder::new()
+            .name("bloop-audio-meter".to_string())
+            .spawn(move || {
+                let mut out_peak = 0.0_f32;
+                let mut out_rms = 0.0_f32;
+                let mut in_peak = 0.0_f32;
+                let mut in_rms = 0.0_f32;
+                let mut last_emit = Instant::now();
+                while !stop_clone.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(20));
+                    if output_available {
+                        let (p, r) = drain_queue_levels(&out_queue);
+                        out_peak = p.max(out_peak * 0.72);
+                        out_rms = r.max(out_rms * 0.72);
+                    }
+                    if input_available {
+                        let (p, r) = drain_queue_levels(&in_queue);
+                        in_peak = p.max(in_peak * 0.72);
+                        in_rms = r.max(in_rms * 0.72);
+                    }
+                    if last_emit.elapsed() >= METER_EMIT_INTERVAL {
+                        last_emit = Instant::now();
+                        on_levels(AudioMeterLevels {
+                            output_peak: out_peak,
+                            output_rms: out_rms,
+                            input_peak: in_peak,
+                            input_rms: in_rms,
+                            output_available,
+                            input_available,
+                        });
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            stop,
+            join,
+            _out_worker: out_worker,
+            _in_worker: in_worker,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+        self._out_worker.take();
+        self._in_worker.take();
+    }
+}
+
+impl Drop for AudioMeter {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn drain_queue_levels(queue: &Arc<Mutex<SharedQueue>>) -> (f32, f32) {
+    let Ok(mut guard) = queue.lock() else {
+        return (0.0, 0.0);
+    };
+    let mut peak = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0_u64;
+    for chunk in guard.chunks.drain(..) {
+        for &s in &chunk.samples {
+            if s.is_finite() {
+                let abs = s.abs();
+                if abs > peak {
+                    peak = abs;
+                }
+                sum_sq += f64::from(s) * f64::from(s);
+                count += 1;
+            }
+        }
+    }
+    let rms = if count > 0 {
+        (sum_sq / count as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    (peak.clamp(0.0, 1.0), rms.clamp(0.0, 1.0))
+}
+
 /// Spawn a WASAPI capture thread, waiting until stream startup succeeds or
 /// fails synchronously so callers learn immediately if an endpoint is absent.
 fn spawn_worker(
-    kind: &StemKind,
+    target: &CaptureTarget,
     queue: Arc<Mutex<SharedQueue>>,
 ) -> Result<CaptureWorker, AudioSourceError> {
     // Waitable stop event owned by CaptureWorker.
@@ -224,13 +766,13 @@ fn spawn_worker(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
-    let kind_clone = kind.clone();
+    let target_clone = target.clone();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), AudioSourceError>>();
 
     let join = thread::Builder::new()
-        .name(format!("bloop-wasapi-{}", kind.label()))
+        .name(format!("bloop-wasapi-{}", target.label()))
         .spawn(move || {
-            run_capture_thread(kind_clone, queue, stop_clone, stop_raw, ready_tx);
+            run_capture_thread(target_clone, queue, stop_clone, stop_raw, ready_tx);
         })
         .map_err(|_| {
             // SAFETY: worker failed to spawn, so close the handle we own.
@@ -269,7 +811,7 @@ fn spawn_worker(
 /// Dedicated COM MTA thread owning `IAudioClient`, `IAudioCaptureClient`, and
 /// the audio event handle.
 fn run_capture_thread(
-    kind: StemKind,
+    target: CaptureTarget,
     queue: Arc<Mutex<SharedQueue>>,
     stop: Arc<AtomicBool>,
     stop_event_raw: usize,
@@ -279,7 +821,7 @@ fn run_capture_thread(
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let com_owned = com_hr.is_ok();
 
-    let result = capture_loop(&kind, &queue, &stop, stop_event_raw, Some(ready_tx));
+    let result = capture_loop(&target, &queue, &stop, stop_event_raw, Some(ready_tx));
     if let Err(err) = result {
         if let Ok(mut guard) = queue.lock() {
             guard.error = Some(err);
@@ -293,7 +835,7 @@ fn run_capture_thread(
 }
 
 fn capture_loop(
-    kind: &StemKind,
+    target: &CaptureTarget,
     queue: &Arc<Mutex<SharedQueue>>,
     stop: &Arc<AtomicBool>,
     stop_event_raw: usize,
@@ -307,7 +849,7 @@ fn capture_loop(
         }
     };
 
-    let (client, format) = match open_audio_client(kind) {
+    let (client, format) = match open_audio_client(target) {
         Ok(pair) => pair,
         Err(err) => {
             notify_ready(&mut ready_tx, Err(err));
@@ -451,25 +993,43 @@ fn drain_client(
     Ok(())
 }
 
-/// Open and initialize an `IAudioClient` for `kind`.
-fn open_audio_client(kind: &StemKind) -> Result<(IAudioClient, StreamFormat), AudioSourceError> {
-    match kind {
-        StemKind::System => open_endpoint_client(false),
-        StemKind::Mic => open_endpoint_client(true),
-        StemKind::App { pid, .. } => open_process_loopback_client(*pid),
+/// Open and initialize an `IAudioClient` for `target`.
+fn open_audio_client(
+    target: &CaptureTarget,
+) -> Result<(IAudioClient, StreamFormat), AudioSourceError> {
+    match target {
+        CaptureTarget::Endpoint {
+            is_mic, device_id, ..
+        } => open_endpoint_client(*is_mic, device_id.as_deref()),
+        CaptureTarget::ProcessLoopback { pid, exclude, .. } => {
+            open_process_loopback_client(*pid, *exclude)
+        }
     }
 }
 
-/// Open the default render loopback (`is_mic == false`) or capture endpoint (`is_mic == true`).
-fn open_endpoint_client(is_mic: bool) -> Result<(IAudioClient, StreamFormat), AudioSourceError> {
+/// Open render loopback (`is_mic == false`) or capture endpoint (`is_mic == true`),
+/// optionally targeting an explicit WASAPI endpoint ID.
+fn open_endpoint_client(
+    is_mic: bool,
+    device_id: Option<&str>,
+) -> Result<(IAudioClient, StreamFormat), AudioSourceError> {
     // SAFETY: creates the system MMDeviceEnumerator COM object.
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(map_hr_err)?;
 
     let flow = if is_mic { eCapture } else { eRender };
-    // SAFETY: queries default console endpoint for capture or render loopback.
-    let device =
-        unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }.map_err(map_hr_err)?;
+    let device = match device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let mut wide: Vec<u16> = id.encode_utf16().collect();
+            wide.push(0);
+            // SAFETY: `wide` is a NUL-terminated WASAPI endpoint ID string.
+            unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }.map_err(map_hr_err)?
+        }
+        None => {
+            // SAFETY: queries default console endpoint for capture or render loopback.
+            unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }.map_err(map_hr_err)?
+        }
+    };
     // SAFETY: activates `IAudioClient` on the chosen endpoint.
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(map_hr_err)?;
 
@@ -551,20 +1111,27 @@ struct RawBlobPropVariant {
     blob: RawBlob,
 }
 
-/// Open Windows 11 per-process loopback capture for `pid`.
+/// Open Windows 11 per-process loopback capture for `pid` (include or exclude tree).
 fn open_process_loopback_client(
     pid: u32,
+    exclude: bool,
 ) -> Result<(IAudioClient, StreamFormat), AudioSourceError> {
     if !supports_process_loopback() {
         return Err(AudioSourceError::Unavailable);
     }
+
+    let mode = if exclude {
+        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+    } else {
+        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+    };
 
     let mut activation = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: pid,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode: mode,
             },
         },
     };
@@ -874,5 +1441,44 @@ mod tests {
         };
         assert!((f32_i24[0] - 1.0).abs() < 1e-5);
         assert!((f32_i24[1] + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sorts_audio_devices_default_first_then_alphabetical() {
+        let mut list = vec![
+            AudioDeviceInfo {
+                id: "2".to_string(),
+                name: "Speakers (Realtek)".to_string(),
+                is_default: false,
+            },
+            AudioDeviceInfo {
+                id: "1".to_string(),
+                name: "Headphones (USB)".to_string(),
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                id: "3".to_string(),
+                name: "Monitor HDMI".to_string(),
+                is_default: false,
+            },
+        ];
+        sort_audio_devices(&mut list);
+        assert_eq!(list[0].id, "1");
+        assert_eq!(list[1].id, "3");
+        assert_eq!(list[2].id, "2");
+    }
+
+    #[test]
+    fn capture_target_normalizes_empty_device_id_to_none() {
+        let target = CaptureTarget::from_stem(&StemKind::System, Some("   "));
+        match target {
+            CaptureTarget::Endpoint {
+                is_mic, device_id, ..
+            } => {
+                assert!(!is_mic);
+                assert_eq!(device_id, None);
+            }
+            _ => panic!("expected endpoint target"),
+        }
     }
 }

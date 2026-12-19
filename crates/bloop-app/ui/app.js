@@ -43,6 +43,9 @@ const state = {
   recordingInputId: null,
   livePreviewVisible: false,
   audioProcesses: null,
+  audioDevices: null,
+  activeSettingsTab: "profiles",
+  audioMeterRunning: false,
   renamingClip: false,
   renameSubmitting: false,
   searchQuery: "",
@@ -171,7 +174,17 @@ function formatDate(unixS) {
   });
 }
 
-function showToast(title, body, { error = false, actionLabel = null, onAction = null } = {}) {
+function showToast(
+  title,
+  body,
+  {
+    error = false,
+    actionLabel = null,
+    onAction = null,
+    secondaryActionLabel = null,
+    onSecondaryAction = null,
+  } = {}
+) {
   const stack = el("toast-stack");
   const card = document.createElement("div");
   card.className = `toast${error ? " is-error" : ""}`;
@@ -188,15 +201,30 @@ function showToast(title, body, { error = false, actionLabel = null, onAction = 
     card.appendChild(p);
   }
 
-  if (actionLabel && onAction) {
-    const btn = document.createElement("button");
-    btn.className = "btn btn-secondary btn-xs";
-    btn.textContent = actionLabel;
-    btn.addEventListener("click", () => {
-      onAction();
-      card.remove();
-    });
-    card.appendChild(btn);
+  if ((actionLabel && onAction) || (secondaryActionLabel && onSecondaryAction)) {
+    const actions = document.createElement("div");
+    actions.className = "toast-actions";
+    if (actionLabel && onAction) {
+      const btn = document.createElement("button");
+      btn.className = "btn btn-secondary btn-xs";
+      btn.textContent = actionLabel;
+      btn.addEventListener("click", () => {
+        onAction();
+        card.remove();
+      });
+      actions.appendChild(btn);
+    }
+    if (secondaryActionLabel && onSecondaryAction) {
+      const btn2 = document.createElement("button");
+      btn2.className = "btn btn-secondary btn-xs";
+      btn2.textContent = secondaryActionLabel;
+      btn2.addEventListener("click", () => {
+        onSecondaryAction();
+        card.remove();
+      });
+      actions.appendChild(btn2);
+    }
+    card.appendChild(actions);
   }
 
   stack.appendChild(card);
@@ -634,17 +662,12 @@ function updateSelectionBar() {
 function openBulkDeleteConfirm() {
   const count = state.multiSelectedIds.size;
   if (count === 0 || state.bulkDeleting) return;
-  el("chk-bulk-delete-files").checked = false;
-  el("bulk-delete-confirm-title").textContent = `Remove ${count} ${mediaNoun(count)} from the library?`;
-  el("chk-bulk-delete-files-label").textContent =
+  el("bulk-delete-confirm-title").textContent = `Move ${count} ${mediaNoun(count)} to the Recycle Bin?`;
+  el("bulk-delete-confirm-desc").textContent =
     state.view === "screenshots"
-      ? count === 1
-        ? "Also delete PNG, HDR master, and sidecar from disk"
-        : "Also delete PNGs, HDR masters, and sidecars from disk"
-      : count === 1
-        ? "Also delete the MKV master and sidecar from disk"
-        : "Also delete the MKV masters and sidecars from disk";
-  el("btn-bulk-delete-confirm").textContent = `Confirm Delete (${count})`;
+      ? "PNGs, optional HDR masters, and sidecar metadata move to the Windows Recycle Bin (recoverable)."
+      : "MKV masters and sidecar metadata move to the Windows Recycle Bin (recoverable). Cached thumbnails and proxies are removed immediately.";
+  el("btn-bulk-delete-confirm").textContent = `Move to Recycle Bin (${count})`;
   el("bulk-delete-confirm").classList.remove("hidden");
 }
 
@@ -1773,6 +1796,43 @@ function applyJobsSnapshot(jobs) {
       sub.textContent = job.error ? `Error: ${job.error}` : job.output_path;
 
       item.appendChild(sub);
+
+      if (job.kind === "export" && job.status === "done" && job.output_path) {
+        const actions = document.createElement("div");
+        actions.className = "queue-item-actions";
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-secondary btn-xs";
+        copyBtn.textContent = "Copy File";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await invoke("copy_file_to_clipboard", { path: job.output_path });
+            copyBtn.textContent = "Copied!";
+            showToast("Copied to clipboard", "Ready to paste with Ctrl+V into Discord, Telegram, or Explorer.");
+            setTimeout(() => {
+              copyBtn.textContent = "Copy File";
+            }, 1600);
+          } catch (err) {
+            showToast("Copy failed", String(err), { error: true });
+          }
+        });
+
+        const revealBtn = document.createElement("button");
+        revealBtn.type = "button";
+        revealBtn.className = "btn btn-ghost btn-xs";
+        revealBtn.textContent = "Show in Folder";
+        revealBtn.addEventListener("click", () => {
+          invoke("reveal_in_explorer", { path: job.output_path }).catch((err) => {
+            showToast("Reveal failed", String(err), { error: true });
+          });
+        });
+
+        actions.appendChild(copyBtn);
+        actions.appendChild(revealBtn);
+        item.appendChild(actions);
+      }
+
       list.appendChild(item);
     }
   }
@@ -2074,7 +2134,6 @@ function bindEvents() {
 
   el("btn-delete-clip").addEventListener("click", () => {
     closeRenameClipForm();
-    el("chk-delete-files").checked = false;
     el("delete-confirm").classList.toggle("hidden");
   });
   el("btn-delete-cancel").addEventListener("click", () => {
@@ -2082,11 +2141,11 @@ function bindEvents() {
   });
   el("btn-delete-confirm").addEventListener("click", async () => {
     if (state.selectedClipId === null) return;
-    const deleteFiles = el("chk-delete-files").checked;
     try {
-      await invoke("delete_clip", { clipId: state.selectedClipId, deleteFiles });
+      await invoke("delete_clip", { clipId: state.selectedClipId });
       closeInspector();
       await refreshLibrary();
+      showToast("Moved to Recycle Bin", "Clip and sidecar metadata can be restored from the Windows Recycle Bin.");
     } catch (err) {
       showToast("Delete failed", String(err), { error: true });
     }
@@ -2356,6 +2415,9 @@ function bindEvents() {
           health_warnings: prof?.health_warnings ?? true,
           codec_preference: prof?.codec_preference ?? "auto",
           audio_mode: prof?.audio_mode ?? "simple",
+          system_device_id: prof?.system_device_id ?? null,
+          mic_device_id: prof?.mic_device_id ?? null,
+          excluded_audio_app: prof?.excluded_audio_app ?? null,
           audio_apps: prof?.audio_apps ?? [],
           merge_audio_tracks: !!prof?.merge_audio_tracks,
           system_gain: prof?.system_gain ?? 1.0,
@@ -2437,7 +2499,6 @@ function bindEvents() {
   });
 
   el("btn-shot-delete").addEventListener("click", () => {
-    el("chk-shot-delete-files").checked = false;
     el("shot-delete-confirm").classList.toggle("hidden");
   });
   el("btn-shot-delete-cancel").addEventListener("click", () => {
@@ -2445,14 +2506,13 @@ function bindEvents() {
   });
   el("btn-shot-delete-confirm").addEventListener("click", async () => {
     if (state.selectedScreenshotId === null) return;
-    const deleteFiles = el("chk-shot-delete-files").checked;
     try {
       await invoke("delete_screenshot", {
         screenshotId: state.selectedScreenshotId,
-        deleteFiles,
       });
       closeInspector();
       await refreshLibrary();
+      showToast("Moved to Recycle Bin", "Screenshot and sidecar metadata can be restored from the Windows Recycle Bin.");
     } catch (err) {
       showToast("Delete failed", String(err), { error: true });
     }
@@ -2506,18 +2566,17 @@ function bindEvents() {
   el("btn-bulk-delete-confirm").addEventListener("click", async () => {
     if (state.bulkDeleting || state.multiSelectedIds.size === 0) return;
     const ids = Array.from(state.multiSelectedIds);
-    const deleteFiles = el("chk-bulk-delete-files").checked;
     const isShots = state.view === "screenshots";
 
     state.bulkDeleting = true;
     el("btn-bulk-delete-confirm").disabled = true;
-    el("btn-bulk-delete-confirm").textContent = "Deleting…";
+    el("btn-bulk-delete-confirm").textContent = "Moving…";
     el("btn-bulk-delete").disabled = true;
 
     try {
       const deleted = isShots
-        ? await invoke("delete_screenshots", { screenshotIds: ids, deleteFiles })
-        : await invoke("delete_clips", { clipIds: ids, deleteFiles });
+        ? await invoke("delete_screenshots", { screenshotIds: ids })
+        : await invoke("delete_clips", { clipIds: ids });
       const noun = isShots
         ? deleted === 1
           ? "screenshot"
@@ -2528,10 +2587,8 @@ function bindEvents() {
       clearMultiSelection({ render: false });
       await refreshLibrary();
       showToast(
-        `Deleted ${deleted} ${noun}`,
-        deleteFiles
-          ? "Removed from library index and deleted files from disk."
-          : "Removed from library index (files kept on disk)."
+        `Moved ${deleted} ${noun} to Recycle Bin`,
+        "Files and sidecars are recoverable from the Windows Recycle Bin; cached artifacts were cleared."
       );
     } catch (err) {
       showToast("Bulk delete failed", String(err), { error: true });
@@ -2891,11 +2948,14 @@ function openSettingsModal() {
   state.editingProfileId = state.draftSettings.active_profile_id;
   populateSettingsModal();
   refreshAudioProcessesList();
+  refreshAudioDevicesList();
   el("settings-modal").classList.remove("hidden");
+  syncAudioMeter();
 }
 
 function closeSettingsModal() {
   stopHotkeyRecording();
+  stopAudioMeterNow();
   el("settings-modal").classList.add("hidden");
   state.draftSettings = null;
 }
@@ -2904,16 +2964,19 @@ function populateSettingsModal() {
   const d = state.draftSettings;
   if (!d) return;
 
-  // Profile selector inside Settings.
-  const sel = el("set-profile-select");
-  sel.innerHTML = "";
-  for (const p of d.profiles) {
-    const opt = document.createElement("option");
-    opt.value = p.id;
-    opt.textContent = p.name;
-    sel.appendChild(opt);
+  // Profile selectors inside Settings (Profiles & Capture + Audio tabs).
+  for (const selId of ["set-profile-select", "audio-profile-select"]) {
+    const sel = el(selId);
+    if (!sel) continue;
+    sel.innerHTML = "";
+    for (const p of d.profiles) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.name;
+      sel.appendChild(opt);
+    }
+    sel.value = state.editingProfileId;
   }
-  sel.value = state.editingProfileId;
   el("btn-prof-del").disabled = d.profiles.length <= 1;
 
   // Displays dropdown inside Settings.
@@ -2949,7 +3012,10 @@ function populateSettingsModal() {
   )}`;
 
   // Exports
+  el("set-auto-copy-discord").checked = d.exports.auto_copy_discord_export !== false;
   el("set-auto-discord").checked = !!d.exports.auto_discord_on_save;
+  el("set-auto-copy-auto-discord").checked = !!d.exports.auto_copy_auto_discord;
+  syncAutoCopyAutoDiscordUi();
   el("set-allow-buffering").checked = !!d.exports.allow_while_buffering;
   if (typeof d.exports.default_discord_plan === "string") {
     el("set-discord-plan").value = d.exports.default_discord_plan;
@@ -2988,6 +3054,13 @@ function populateSettingsModal() {
   el("set-pause-battery").checked = !!d.startup.pause_on_battery;
   el("set-show-capture-border").checked = d.capture?.show_capture_border ?? true;
   el("set-hide-from-capture").checked = !!d.capture?.hide_from_capture;
+
+  // Sound cues
+  const sound = d.sound || { sound_cues_enabled: false, sound_cues_volume: 0.4 };
+  el("set-sound-cues-enabled").checked = !!sound.sound_cues_enabled;
+  const volPct = Math.round(Math.max(0, Math.min(1, sound.sound_cues_volume ?? 0.4)) * 100);
+  el("set-sound-cues-volume").value = String(volPct);
+  el("set-sound-cues-volume-val").textContent = `${volPct}%`;
   const pwr = state.settingsSnapshot.power_source || "unknown";
   const pwrPill = el("set-power-pill");
   pwrPill.className = `state-pill ${pwr === "battery" ? "is-failed" : pwr === "ac" ? "is-buffering" : "is-idle"}`;
@@ -3011,6 +3084,8 @@ function loadEditingProfileFields() {
   el("prof-audio-mode").value = p.audio_mode || "simple";
   el("prof-audio-system").checked = !!p.audio_system;
   el("prof-audio-mic").checked = !!p.audio_mic;
+  el("prof-audio-exclude-input").value = p.excluded_audio_app || "";
+  populateAudioDeviceSelects(p.system_device_id || "", p.mic_device_id || "");
   el("prof-system-gain").value = String(Math.round((p.system_gain ?? 1) * 100));
   el("prof-mic-gain").value = String(Math.round((p.mic_gain ?? 1) * 100));
   el("prof-merge-audio-tracks").checked = !!p.merge_audio_tracks;
@@ -3037,6 +3112,12 @@ function commitEditingProfileFields() {
   p.audio_mode = el("prof-audio-mode").value || "simple";
   p.audio_system = el("prof-audio-system").checked;
   p.audio_mic = el("prof-audio-mic").checked;
+  const sysDev = el("prof-system-device").value.trim();
+  const micDev = el("prof-mic-device").value.trim();
+  const exclApp = el("prof-audio-exclude-input").value.trim();
+  p.system_device_id = sysDev ? sysDev : null;
+  p.mic_device_id = micDev ? micDev : null;
+  p.excluded_audio_app = exclApp ? exclApp : null;
   p.system_gain = Math.max(0, Math.min(200, Number(el("prof-system-gain").value) || 100)) / 100;
   p.mic_gain = Math.max(0, Math.min(200, Number(el("prof-mic-gain").value) || 100)) / 100;
   p.merge_audio_tracks = el("prof-merge-audio-tracks").checked;
@@ -3044,6 +3125,14 @@ function commitEditingProfileFields() {
   p.live_preview = el("prof-live-preview").checked;
   p.live_preview_fps = Math.max(1, Math.min(10, Number(el("prof-live-preview-fps").value) || 4));
   p.health_warnings = el("prof-health-warnings").checked;
+}
+
+function syncAutoCopyAutoDiscordUi() {
+  const enabled = el("set-auto-discord").checked;
+  const wrap = el("set-auto-copy-auto-discord-wrap");
+  const chk = el("set-auto-copy-auto-discord");
+  chk.disabled = !enabled;
+  wrap.classList.toggle("is-disabled", !enabled);
 }
 
 function syncCleanStorageUi() {
@@ -3059,8 +3148,120 @@ function syncCleanStorageUi() {
 
 function syncAudioModeUi() {
   const mode = el("prof-audio-mode").value;
-  el("prof-audio-simple-wrap").classList.toggle("hidden", mode === "advanced");
-  el("prof-audio-advanced-wrap").classList.toggle("hidden", mode !== "advanced");
+  const isSimple = mode === "simple";
+  const isExclude = mode === "exclude_app";
+  const isAdvanced = mode === "advanced";
+  el("prof-audio-simple-wrap").classList.toggle("hidden", !isSimple);
+  el("prof-audio-exclude-wrap").classList.toggle("hidden", !isExclude);
+  el("prof-audio-advanced-wrap").classList.toggle("hidden", !isAdvanced);
+
+  const sysSel = el("prof-system-device");
+  const sysNote = el("prof-system-device-note");
+  sysSel.disabled = !isSimple;
+  if (isSimple) {
+    sysNote.textContent =
+      "Falls back to Default Windows automatically if the selected device is unplugged at start.";
+  } else {
+    sysNote.textContent =
+      "N/A — Windows virtual process loopback captures the system mixer and cannot bind to one physical output device.";
+  }
+}
+
+function populateAudioDeviceSelects(selectedOutputId, selectedInputId) {
+  const outSel = el("prof-system-device");
+  const inSel = el("prof-mic-device");
+  const devices = state.audioDevices;
+
+  const fill = (sel, items, selectedId) => {
+    const prev = selectedId ?? sel.value ?? "";
+    sel.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Default Windows";
+    sel.appendChild(defOpt);
+    if (Array.isArray(items)) {
+      for (const dev of items) {
+        const opt = document.createElement("option");
+        opt.value = dev.id;
+        opt.textContent = dev.is_default ? `${dev.name} (Default)` : dev.name;
+        sel.appendChild(opt);
+      }
+    }
+    if (prev && !Array.from(sel.options).some((o) => o.value === prev)) {
+      const missingOpt = document.createElement("option");
+      missingOpt.value = prev;
+      missingOpt.textContent = "Disconnected device (will fall back)";
+      sel.appendChild(missingOpt);
+    }
+    sel.value = prev;
+  };
+
+  fill(outSel, devices?.outputs, selectedOutputId);
+  fill(inSel, devices?.inputs, selectedInputId);
+}
+
+async function refreshAudioDevicesList() {
+  try {
+    const dto = await invoke("list_audio_devices");
+    state.audioDevices = dto;
+    const p = state.draftSettings?.profiles?.find((item) => item.id === state.editingProfileId);
+    populateAudioDeviceSelects(
+      p?.system_device_id ?? el("prof-system-device").value ?? "",
+      p?.mic_device_id ?? el("prof-mic-device").value ?? ""
+    );
+    if (!dto.supported_process_loopback) {
+      el("prof-audio-exclude-note").textContent =
+        "Requires Windows 11 build 20348+ — will fall back to System loopback on this OS.";
+    }
+  } catch (err) {
+    showToast("Audio device list failed", String(err), { error: true });
+  }
+}
+
+function resetVuBars() {
+  const outBar = el("vu-output-bar");
+  const inBar = el("vu-input-bar");
+  if (outBar) outBar.style.width = "0%";
+  if (inBar) inBar.style.width = "0%";
+}
+
+async function syncAudioMeter() {
+  const modalOpen = !el("settings-modal").classList.contains("hidden");
+  if (!modalOpen || state.activeSettingsTab !== "audio") {
+    stopAudioMeterNow();
+    return;
+  }
+  const mode = el("prof-audio-mode").value || "simple";
+  const monitorOutput = mode === "simple" ? el("prof-audio-system").checked : mode === "exclude_app";
+  const monitorInput = el("prof-audio-mic").checked;
+  const outputDeviceId =
+    mode === "simple" && el("prof-system-device").value.trim()
+      ? el("prof-system-device").value.trim()
+      : null;
+  const inputDeviceId = el("prof-mic-device").value.trim() || null;
+
+  if (!monitorOutput && !monitorInput) {
+    stopAudioMeterNow();
+    return;
+  }
+  state.audioMeterRunning = true;
+  try {
+    await invoke("start_audio_meter", {
+      outputDeviceId,
+      inputDeviceId,
+      monitorOutput,
+      monitorInput,
+    });
+  } catch (_) {
+    state.audioMeterRunning = false;
+  }
+}
+
+function stopAudioMeterNow() {
+  resetVuBars();
+  if (!state.audioMeterRunning) return;
+  state.audioMeterRunning = false;
+  invoke("stop_audio_meter").catch(() => {});
 }
 
 function renderDraftAudioApps(profile) {
@@ -3097,21 +3298,27 @@ async function refreshAudioProcessesList() {
   try {
     const dto = await invoke("list_audio_processes");
     state.audioProcesses = dto;
-    const sel = el("prof-audio-app-select");
-    sel.innerHTML = "";
-    const seen = new Set();
-    for (const proc of dto.processes) {
-      const key = proc.name.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const opt = document.createElement("option");
-      opt.value = proc.name;
-      opt.textContent = `${proc.name} (PID ${proc.pid})`;
-      sel.appendChild(opt);
+    for (const selId of ["prof-audio-app-select", "prof-audio-exclude-select"]) {
+      const sel = el(selId);
+      if (!sel) continue;
+      sel.innerHTML = "";
+      const seen = new Set();
+      for (const proc of dto.processes) {
+        const key = proc.name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const opt = document.createElement("option");
+        opt.value = selId === "prof-audio-exclude-select" ? `${proc.name}.exe` : proc.name;
+        opt.textContent = `${proc.name} (PID ${proc.pid})`;
+        sel.appendChild(opt);
+      }
     }
     el("prof-audio-win11-note").textContent = dto.supported
       ? "Per-app stems replace system loopback so Discord voice chat is never recorded twice."
       : "Per-app audio requires Windows 11 build 20348+ — will fall back to System loopback on this OS.";
+    el("prof-audio-exclude-note").textContent = dto.supported
+      ? "Windows OS limit: 1 target process tree per session. If the app isn't running yet, standard System loopback is used and automatically hot-switches when it launches, closes, or restarts."
+      : "Exclude 1 App requires Windows 11 build 20348+ — will fall back to System loopback on this OS.";
   } catch (err) {
     el("prof-audio-win11-note").textContent = `Could not enumerate processes: ${err}`;
   }
@@ -3232,7 +3439,9 @@ function collectDraftSettingsFromDom() {
   d.storage.detect_active_app = el("set-detect-active-app").checked;
   d.storage.game_subfolders = el("set-game-subfolders").checked;
 
+  d.exports.auto_copy_discord_export = el("set-auto-copy-discord").checked;
   d.exports.auto_discord_on_save = el("set-auto-discord").checked;
+  d.exports.auto_copy_auto_discord = el("set-auto-copy-auto-discord").checked;
   d.exports.allow_while_buffering = el("set-allow-buffering").checked;
   d.exports.default_discord_plan = el("set-discord-plan").value;
   d.exports.tiktok_reframe = el("set-tiktok-reframe").value;
@@ -3275,6 +3484,10 @@ function collectDraftSettingsFromDom() {
     ...(d.capture || {}),
     show_capture_border: el("set-show-capture-border").checked,
     hide_from_capture: el("set-hide-from-capture").checked,
+  };
+  d.sound = {
+    sound_cues_enabled: el("set-sound-cues-enabled").checked,
+    sound_cues_volume: Math.max(0, Math.min(100, Number(el("set-sound-cues-volume").value) || 0)) / 100,
   };
   return d;
 }
@@ -3388,12 +3601,16 @@ function bindSettingsEvents() {
     btn.addEventListener("click", () => {
       stopHotkeyRecording();
       const tab = btn.dataset.settingsTab;
+      state.activeSettingsTab = tab;
       document.querySelectorAll(".settings-nav-btn").forEach((b) => b.classList.toggle("is-active", b === btn));
       document.querySelectorAll(".settings-pane").forEach((pane) => {
         pane.classList.toggle("hidden", pane.id !== `settings-tab-${tab}`);
       });
+      syncAudioMeter();
     });
   });
+
+  window.addEventListener("beforeunload", stopAudioMeterNow);
 
   el("btn-banner-dismiss").addEventListener("click", hideStateBanner);
   el("btn-live-preview").addEventListener("click", () => {
@@ -3414,7 +3631,36 @@ function bindSettingsEvents() {
     showToast("Tonemap updated", `Applied ${el("tonemap-curve").value} curve to export settings.`);
   });
 
-  el("prof-audio-mode").addEventListener("change", syncAudioModeUi);
+  el("prof-audio-mode").addEventListener("change", () => {
+    syncAudioModeUi();
+    syncAudioMeter();
+  });
+  el("prof-audio-system").addEventListener("change", syncAudioMeter);
+  el("prof-audio-mic").addEventListener("change", syncAudioMeter);
+  el("prof-system-device").addEventListener("change", syncAudioMeter);
+  el("prof-mic-device").addEventListener("change", syncAudioMeter);
+  el("btn-audio-refresh-devices").addEventListener("click", refreshAudioDevicesList);
+  el("btn-prof-refresh-exclude-apps").addEventListener("click", refreshAudioProcessesList);
+  el("btn-prof-use-exclude-app").addEventListener("click", () => {
+    const chosen = el("prof-audio-exclude-select").value;
+    if (chosen) {
+      el("prof-audio-exclude-input").value = chosen.toLowerCase();
+    }
+  });
+  el("set-auto-discord").addEventListener("change", syncAutoCopyAutoDiscordUi);
+  el("set-sound-cues-volume").addEventListener("input", (e) => {
+    const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+    el("set-sound-cues-volume-val").textContent = `${val}%`;
+  });
+  el("btn-test-sound-cue").addEventListener("click", async () => {
+    const cue = el("set-sound-cue-preview").value || "save_clip";
+    const volume = Math.max(0, Math.min(100, Number(el("set-sound-cues-volume").value) || 0)) / 100;
+    try {
+      await invoke("test_sound_cue", { cue, volume });
+    } catch (err) {
+      showToast("Sound test failed", String(err), { error: true });
+    }
+  });
   el("btn-prof-refresh-apps").addEventListener("click", refreshAudioProcessesList);
   el("btn-prof-add-app").addEventListener("click", () => {
     const d = state.draftSettings;
@@ -3440,11 +3686,16 @@ function bindSettingsEvents() {
     }
   });
 
-  el("set-profile-select").addEventListener("change", (e) => {
-    commitEditingProfileFields();
-    state.editingProfileId = e.target.value;
-    loadEditingProfileFields();
-  });
+  for (const selId of ["set-profile-select", "audio-profile-select"]) {
+    el(selId).addEventListener("change", (e) => {
+      commitEditingProfileFields();
+      state.editingProfileId = e.target.value;
+      el("set-profile-select").value = state.editingProfileId;
+      el("audio-profile-select").value = state.editingProfileId;
+      loadEditingProfileFields();
+      syncAudioMeter();
+    });
+  }
 
   el("prof-replay-s").addEventListener("input", (e) => {
     const secs = Number(e.target.value) || 45;
@@ -3721,13 +3972,31 @@ async function init() {
   await listen("export-finished", (event) => {
     const p = event.payload;
     if (p.ok) {
-      showToast("Export finished", p.output_path, {
-        actionLabel: "Show in Folder",
-        onAction: () => invoke("reveal_in_explorer", { path: p.output_path }),
+      const title = p.copied_to_clipboard
+        ? "Export finished · Copied to clipboard"
+        : "Export finished";
+      showToast(title, p.output_path, {
+        actionLabel: "Copy File",
+        onAction: () =>
+          invoke("copy_file_to_clipboard", { path: p.output_path }).catch((err) => {
+            showToast("Copy failed", String(err), { error: true });
+          }),
+        secondaryActionLabel: "Show in Folder",
+        onSecondaryAction: () => invoke("reveal_in_explorer", { path: p.output_path }),
       });
     } else {
       showToast("Export failed", p.error || p.output_path, { error: true });
     }
+  });
+  await listen("audio-meter-levels", (event) => {
+    if (!state.audioMeterRunning) return;
+    const lv = event.payload || {};
+    const outPct = Math.round(Math.max(0, Math.min(1, lv.output_peak || 0)) * 100);
+    const inPct = Math.round(Math.max(0, Math.min(1, lv.input_peak || 0)) * 100);
+    const outBar = el("vu-output-bar");
+    const inBar = el("vu-input-bar");
+    if (outBar) outBar.style.width = `${outPct}%`;
+    if (inBar) inBar.style.width = `${inPct}%`;
   });
   await listen("screenshot-saved", async (event) => {
     const { screenshot, clipboard_ok } = event.payload;

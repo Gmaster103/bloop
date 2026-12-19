@@ -145,3 +145,126 @@ fn silence_gap_and_device_loss_stay_aligned() {
         "expected 4.0s total span after gap + reconnect, got {span_ns} ns"
     );
 }
+
+/// Simulates a dynamic `System` (44.1 kHz) <-> `ExcludeApp` (48 kHz) hot-swap
+/// on the same stem with a short swap gap, ensuring monotonic PTS and bounded drift.
+#[test]
+fn exclude_app_hot_swap_maintains_continuity_and_bounded_drift() {
+    let kind = StemKind::SystemExcludeApp {
+        name: "spotify.exe".to_string(),
+    };
+    assert_eq!(kind.label(), "System");
+    let mut encoder = AudioStemEncoder::new(kind, 1).expect("libopus encoder opens");
+    let mut mixer = bloop_core::audio::AudioMixEncoder::new(
+        vec![
+            (
+                StemKind::SystemExcludeApp {
+                    name: "spotify.exe".to_string(),
+                },
+                1.0,
+            ),
+            (StemKind::Mic, 0.8),
+        ],
+        1,
+    )
+    .expect("mix encoder opens");
+
+    encoder.start_session(0);
+    mixer.start_session(0);
+
+    // Phase A: 1.0s System Loopback at 44.1 kHz.
+    let sr_a = 44_100_u32;
+    let sys_a = AudioChunk {
+        pts_ns: 0,
+        samples: vec![0.15_f32; sr_a as usize * 2],
+        sample_rate: sr_a,
+        channels: 2,
+    };
+    encoder.push_chunk(&sys_a).expect("push phase A");
+    mixer.push_chunk_deferred(0, &sys_a);
+
+    // Phase B: 50ms swap gap, then 1.0s ExcludeApp Process Loopback at 48 kHz.
+    let swap_b_ns = 1_050_000_000_i64;
+    let sys_b = AudioChunk {
+        pts_ns: swap_b_ns,
+        samples: vec![0.2_f32; MASTER_SAMPLE_RATE as usize * 2],
+        sample_rate: MASTER_SAMPLE_RATE,
+        channels: 2,
+    };
+    encoder.advance_to(swap_b_ns).expect("advance to swap B");
+    encoder.push_chunk(&sys_b).expect("push phase B");
+    mixer.push_chunk_deferred(0, &sys_b);
+
+    // Phase C: 60ms swap gap (app closed), back to 44.1 kHz System Loopback for 1.0s.
+    let swap_c_ns = 2_110_000_000_i64;
+    let sys_c = AudioChunk {
+        pts_ns: swap_c_ns,
+        samples: vec![0.1_f32; sr_a as usize * 2],
+        sample_rate: sr_a,
+        channels: 2,
+    };
+    encoder.advance_to(swap_c_ns).expect("advance to swap C");
+    encoder.push_chunk(&sys_c).expect("push phase C");
+    mixer.push_chunk_deferred(0, &sys_c);
+
+    // Continuous mic stream across the whole 3.11s window.
+    let mic_frames = (MASTER_SAMPLE_RATE as f64 * 3.11) as usize;
+    mixer.push_chunk_deferred(
+        1,
+        &AudioChunk {
+            pts_ns: 0,
+            samples: vec![0.05_f32; mic_frames * 2],
+            sample_rate: MASTER_SAMPLE_RATE,
+            channels: 2,
+        },
+    );
+
+    encoder.flush().expect("flush encoder");
+    mixer.advance_to(Some(3_110_000_000)).expect("advance mixer");
+    mixer.flush().expect("flush mixer");
+
+    for (label, packets) in [
+        (
+            "stem",
+            {
+                let mut out = Vec::new();
+                encoder
+                    .drain_into(&mut |pkt| {
+                        out.push(pkt.clone());
+                        Ok(())
+                    })
+                    .expect("drain stem");
+                out
+            },
+        ),
+        (
+            "mix",
+            {
+                let mut out = Vec::new();
+                mixer
+                    .drain_into(&mut |pkt| {
+                        out.push(pkt.clone());
+                        Ok(())
+                    })
+                    .expect("drain mix");
+                out
+            },
+        ),
+    ] {
+        assert!(!packets.is_empty(), "{label} emitted packets");
+        let mut prev_pts: Option<i64> = None;
+        for pkt in &packets {
+            let pts = pkt.pts().expect("pts present");
+            if let Some(prev) = prev_pts {
+                assert!(pts > prev, "{label} non-monotonic pts: {pts} <= {prev}");
+            }
+            prev_pts = Some(pts);
+        }
+        let end_ns = packets.last().unwrap().pts().unwrap() + packets.last().unwrap().duration();
+        let drift_ms = (end_ns - 3_110_000_000).abs() / 1_000_000;
+        assert!(
+            drift_ms <= 60,
+            "{label} drift after System<->ExcludeApp hot-swap was {drift_ms} ms (end={end_ns})"
+        );
+    }
+}
