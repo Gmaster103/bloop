@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v0.2.3",
+    [string]$Version = "v0.3.0",
     [switch]$SkipBuild,
     [string]$FfmpegBinDir = ""
 )
