@@ -887,7 +887,7 @@ mod tests {
         assert!(over > 0.95 && over <= 1.0, "expected (0.95, 1.0], got {over}");
         let neg_over = soft_clip(-2.0);
         assert!(
-            neg_over < -0.95 && neg_over >= -1.0,
+            (-1.0..-0.95).contains(&neg_over),
             "expected [-1.0, -0.95), got {neg_over}"
         );
     }

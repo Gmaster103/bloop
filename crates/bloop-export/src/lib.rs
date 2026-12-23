@@ -24,8 +24,8 @@ pub use runner::{
 pub use screenshot::{
     crop_rgb, encode_bmp24_from_rgb, encode_hdr_pq_png, encode_sdr_png_from_rgb, f16_to_f32,
     render_sdr_image, render_sdr_pixels, rgba_from_rgb, save_screenshot,
-    save_screenshot_hdr_master, save_screenshot_sdr, save_screenshot_sdr_with_meta,
-    scrgb_to_hdr_pq_rgb16, scrgb_to_srgb8, write_preview_bmp, write_preview_png, RenderedSdrImage,
+    save_screenshot_hdr_master, save_screenshot_hdr_master_in_dirs, save_screenshot_sdr,
+    save_screenshot_sdr_in_dirs, save_screenshot_sdr_with_meta, scrgb_to_hdr_pq_rgb16, scrgb_to_srgb8, write_preview_bmp, write_preview_png, RenderedSdrImage,
     RenderedSdrPixels, SavedScreenshot, ScreenshotMeta, ScreenshotRegion,
 };
 pub use tonemap::{

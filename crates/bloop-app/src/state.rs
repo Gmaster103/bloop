@@ -8,7 +8,7 @@ use bloop_core::save::SavedClip;
 use bloop_core::screenshot::{CapturedStill, CropRect, StillPixelFormat};
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, extract_poster, save_screenshot_hdr_master, save_screenshot_sdr_with_meta,
+    compute_fit, extract_poster, save_screenshot_hdr_master_in_dirs, save_screenshot_sdr_in_dirs,
     write_preview_bmp, AudioMixOptions, DiscordPlan, ExportJobKind, ExportPreset, ExportQueue,
     JobId, JobPriority, JobProgress, JobStatus, RenderedSdrPixels, ScreenshotMeta, TikTokReframe,
     TonemapConfig, TonemapCurve, TrimMode, TrimRange,
@@ -22,8 +22,9 @@ use bloop_platform::{
     PowerSource, RunningProcessInfo, SoundCue, WindowInfo,
 };
 use bloop_store::{
-    patch_clip_sidecar_metadata, patch_screenshot_sidecar_metadata, poster_path, proxy_path,
-    sidecar_path_for, ClipRecord, LibraryStore, ProxyStatus, ScreenshotRecord,
+    patch_clip_sidecar_metadata, patch_screenshot_sidecar_metadata_with_dir, poster_path,
+    proxy_path, screenshot_hdr_master_path_for, screenshot_sidecar_path_for, sidecar_path_for,
+    ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScreenshotRecord,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -335,6 +336,7 @@ pub struct TrimFailedPayload {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfoDto {
+    pub version: String,
     pub library_root: String,
     pub clean_clip_folder: bool,
     pub data_folder: String,
@@ -547,6 +549,7 @@ pub struct AppState {
     pub hotkeys: Mutex<AppHotkeyManager>,
     pub latest_toast: Mutex<Option<TopmostToastPayload>>,
     pub audio_meter: Mutex<Option<AudioMeter>>,
+    pub staged_update_installer: Mutex<Option<(PathBuf, String)>>,
 }
 
 impl AppState {
@@ -569,12 +572,20 @@ impl AppState {
             .map_err(|e| format!("failed to prepare storage directories: {e}"))?;
         let store = LibraryStore::open(&layout.db_path)
             .map_err(|e| format!("failed to open library index {}: {e}", layout.db_path.display()))?;
-        let _ = store.scan_layout(
+        let _ = store.scan_layout_full(
             &layout.clips_root,
             Some(&layout.scan_screenshots_root()),
             layout.sidecar_dir.as_deref(),
+            layout.screenshot_sidecar_dir.as_deref(),
+            layout.hdr_master_dir.as_deref(),
             layout.clean_mode,
         );
+        if layout.clean_mode {
+            let moved = migrate_clean_media_sidecars(&layout, &store);
+            if moved > 0 {
+                tracing::info!(moved, "migrated legacy sidecar/HDR master files into clean data folders");
+            }
+        }
         let allow_while_buffering = settings.exports.allow_while_buffering;
         let export_acceleration = settings.exports.export_acceleration;
         let root = layout.clips_root;
@@ -594,6 +605,7 @@ impl AppState {
             hotkeys: Mutex::new(AppHotkeyManager::new()),
             latest_toast: Mutex::new(None),
             audio_meter: Mutex::new(None),
+            staged_update_installer: Mutex::new(None),
         })
     }
 
@@ -609,6 +621,7 @@ impl AppState {
         let layout = self.storage_layout();
         let default_data = default_data_folder(&layout.clips_root);
         AppInfoDto {
+            version: env!("CARGO_PKG_VERSION").to_string(),
             library_root: layout.clips_root.to_string_lossy().into_owned(),
             clean_clip_folder: layout.clean_mode,
             data_folder: layout.data_root.to_string_lossy().into_owned(),
@@ -1315,7 +1328,9 @@ impl AppState {
         apply_to_all_exe: bool,
     ) -> Result<ClipRecord, String> {
         let clean_game = raw_game.and_then(sanitize_game_name);
-        let sidecar_dir = self.storage_layout().sidecar_dir;
+        let layout = self.storage_layout();
+        let sidecar_dir = layout.sidecar_dir;
+        let shot_sidecar_dir = layout.screenshot_sidecar_dir;
         let existing = {
             let store = self.store.lock().expect("store lock");
             store
@@ -1344,8 +1359,9 @@ impl AppState {
                     );
                 }
                 for shot in &shots {
-                    let _ = patch_screenshot_sidecar_metadata(
+                    let _ = patch_screenshot_sidecar_metadata_with_dir(
                         &shot.path,
+                        shot_sidecar_dir.as_deref(),
                         Some(clean_game.as_deref()),
                         None,
                         None,
@@ -1417,6 +1433,7 @@ impl AppState {
         screenshot_id: i64,
         favorite: bool,
     ) -> Result<ScreenshotRecord, String> {
+        let shot_sidecar_dir = self.storage_layout().screenshot_sidecar_dir;
         let updated = {
             let store = self.store.lock().expect("store lock");
             store
@@ -1424,8 +1441,15 @@ impl AppState {
                 .map_err(|e| format!("failed to update favorite: {e}"))?
                 .ok_or_else(|| "screenshot not found in library".to_string())?
         };
-        patch_screenshot_sidecar_metadata(&updated.path, None, None, Some(favorite), &updated)
-            .map_err(|e| format!("failed to update screenshot sidecar: {e}"))?;
+        patch_screenshot_sidecar_metadata_with_dir(
+            &updated.path,
+            shot_sidecar_dir.as_deref(),
+            None,
+            None,
+            Some(favorite),
+            &updated,
+        )
+        .map_err(|e| format!("failed to update screenshot sidecar: {e}"))?;
         self.emit_event("library-updated", ());
         Ok(updated)
     }
@@ -1435,6 +1459,7 @@ impl AppState {
         screenshot_ids: &[i64],
         favorite: bool,
     ) -> Result<Vec<ScreenshotRecord>, String> {
+        let shot_sidecar_dir = self.storage_layout().screenshot_sidecar_dir;
         let updated = {
             let store = self.store.lock().expect("store lock");
             store
@@ -1442,7 +1467,14 @@ impl AppState {
                 .map_err(|e| format!("failed to update favorites: {e}"))?
         };
         for shot in &updated {
-            let _ = patch_screenshot_sidecar_metadata(&shot.path, None, None, Some(favorite), shot);
+            let _ = patch_screenshot_sidecar_metadata_with_dir(
+                &shot.path,
+                shot_sidecar_dir.as_deref(),
+                None,
+                None,
+                Some(favorite),
+                shot,
+            );
         }
         self.emit_event("library-updated", ());
         Ok(updated)
@@ -1456,7 +1488,9 @@ impl AppState {
         apply_to_all_exe: bool,
     ) -> Result<ScreenshotRecord, String> {
         let clean_game = raw_game.and_then(sanitize_game_name);
-        let sidecar_dir = self.storage_layout().sidecar_dir;
+        let layout = self.storage_layout();
+        let sidecar_dir = layout.sidecar_dir;
+        let shot_sidecar_dir = layout.screenshot_sidecar_dir;
         let existing = {
             let store = self.store.lock().expect("store lock");
             store
@@ -1485,8 +1519,9 @@ impl AppState {
                     );
                 }
                 for shot in &shots {
-                    let _ = patch_screenshot_sidecar_metadata(
+                    let _ = patch_screenshot_sidecar_metadata_with_dir(
                         &shot.path,
+                        shot_sidecar_dir.as_deref(),
                         Some(clean_game.as_deref()),
                         None,
                         None,
@@ -1505,12 +1540,14 @@ impl AppState {
                 self.update_single_screenshot_game_db_and_sidecar(
                     screenshot_id,
                     clean_game.as_deref(),
+                    shot_sidecar_dir.as_deref(),
                 )?
             }
         } else {
             self.update_single_screenshot_game_db_and_sidecar(
                 screenshot_id,
                 clean_game.as_deref(),
+                shot_sidecar_dir.as_deref(),
             )?
         };
 
@@ -1530,6 +1567,7 @@ impl AppState {
         raw_game: Option<&str>,
     ) -> Result<Vec<ScreenshotRecord>, String> {
         let clean_game = raw_game.and_then(sanitize_game_name);
+        let shot_sidecar_dir = self.storage_layout().screenshot_sidecar_dir;
         let updated = {
             let store = self.store.lock().expect("store lock");
             store
@@ -1537,8 +1575,9 @@ impl AppState {
                 .map_err(|e| format!("failed to update games: {e}"))?
         };
         for shot in &updated {
-            let _ = patch_screenshot_sidecar_metadata(
+            let _ = patch_screenshot_sidecar_metadata_with_dir(
                 &shot.path,
+                shot_sidecar_dir.as_deref(),
                 Some(clean_game.as_deref()),
                 None,
                 None,
@@ -1571,6 +1610,7 @@ impl AppState {
         &self,
         screenshot_id: i64,
         game: Option<&str>,
+        shot_sidecar_dir: Option<&Path>,
     ) -> Result<ScreenshotRecord, String> {
         let updated = {
             let store = self.store.lock().expect("store lock");
@@ -1579,8 +1619,15 @@ impl AppState {
                 .map_err(|e| format!("failed to update screenshot game: {e}"))?
                 .ok_or_else(|| "screenshot not found in library".to_string())?
         };
-        patch_screenshot_sidecar_metadata(&updated.path, Some(game), None, None, &updated)
-            .map_err(|e| format!("failed to update screenshot sidecar: {e}"))?;
+        patch_screenshot_sidecar_metadata_with_dir(
+            &updated.path,
+            shot_sidecar_dir,
+            Some(game),
+            None,
+            None,
+            &updated,
+        )
+        .map_err(|e| format!("failed to update screenshot sidecar: {e}"))?;
         Ok(updated)
     }
 
@@ -1748,7 +1795,7 @@ impl AppState {
             favorite: false,
         });
 
-        let (saved, rendered) = save_screenshot_sdr_with_meta(
+        let (saved, rendered) = save_screenshot_sdr_in_dirs(
             &still,
             &dest_dir,
             &stem,
@@ -1756,6 +1803,7 @@ impl AppState {
             cached_full_rgb,
             None,
             meta.as_ref(),
+            layout.screenshot_sidecar_dir.as_deref(),
         )
         .map_err(|e| format!("failed to save screenshot: {e}"))?;
 
@@ -1771,7 +1819,11 @@ impl AppState {
         let record = {
             let store = self.store.lock().expect("store lock");
             store
-                .ingest_screenshot(&saved.sdr_path)
+                .ingest_screenshot_with_dirs(
+                    &saved.sdr_path,
+                    layout.screenshot_sidecar_dir.as_deref(),
+                    layout.hdr_master_dir.as_deref(),
+                )
                 .map_err(|e| format!("failed to index screenshot: {e}"))?
         };
 
@@ -1799,15 +1851,31 @@ impl AppState {
         if still.color.is_hdr() && still.format == StillPixelFormat::Rgba16FloatScrgb {
             let state_bg = Arc::clone(self);
             let sdr_path = saved.sdr_path;
+            let shot_sidecar_dir = layout.screenshot_sidecar_dir.clone();
+            let hdr_master_dir = layout.hdr_master_dir.clone();
             let _ = std::thread::Builder::new()
                 .name("bloop-hdr-shot".to_string())
                 .spawn(move || {
-                    if save_screenshot_hdr_master(&still, &dest_dir, &stem, region).is_ok()
+                    if save_screenshot_hdr_master_in_dirs(
+                        &still,
+                        &dest_dir,
+                        &stem,
+                        region,
+                        shot_sidecar_dir.as_deref(),
+                        hdr_master_dir.as_deref(),
+                    )
+                    .is_ok()
                         && sdr_path.exists()
                     {
                         let ingested = {
                             let store = state_bg.store.lock().expect("store lock");
-                            store.ingest_screenshot(&sdr_path).is_ok()
+                            store
+                                .ingest_screenshot_with_dirs(
+                                    &sdr_path,
+                                    shot_sidecar_dir.as_deref(),
+                                    hdr_master_dir.as_deref(),
+                                )
+                                .is_ok()
                         };
                         if ingested {
                             state_bg.emit_event("library-updated", ());
@@ -2172,6 +2240,8 @@ impl AppState {
                         buffer_dir: PathBuf::from("bloop").join("buffer"),
                         cache_dir: PathBuf::from("bloop").join(".cache"),
                         sidecar_dir: None,
+                        screenshot_sidecar_dir: None,
+                        hdr_master_dir: None,
                         exports_dir: None,
                         screenshots_root: PathBuf::from("bloop"),
                         custom_screenshot_dir: None,
@@ -2351,6 +2421,101 @@ pub fn validate_clip_stem(raw: &str) -> Result<String, String> {
         return Err(format!("\"{base}\" is a reserved Windows device name."));
     }
     Ok(stem.to_string())
+}
+
+/// Move legacy sibling `.bloop.json` and `.hdr.png` files into the clean data
+/// directories when Clean media folders mode is enabled, updating SQLite paths.
+///
+/// Cross-drive moves fall back to copy + sync + remove. Existing destination
+/// files are never blindly overwritten unless identical in path.
+pub fn migrate_clean_media_sidecars(layout: &StorageLayout, store: &LibraryStore) -> usize {
+    if !layout.clean_mode {
+        return 0;
+    }
+    let _ = layout.ensure_dirs();
+    let mut moved = 0usize;
+
+    if let Some(sidecar_dir) = layout.sidecar_dir.as_deref() {
+        if let Ok(clips) = store.list_clips(ColorFilter::All) {
+            for clip in clips {
+                let legacy = clip.path.with_extension("bloop.json");
+                let target = sidecar_path_for(&clip.path, Some(sidecar_dir));
+                if move_file_safe(&legacy, &target) {
+                    moved += 1;
+                }
+            }
+        }
+    }
+
+    let shot_sidecar_dir = layout.screenshot_sidecar_dir.as_deref();
+    let hdr_master_dir = layout.hdr_master_dir.as_deref();
+    if shot_sidecar_dir.is_some() || hdr_master_dir.is_some() {
+        if let Ok(shots) = store.list_screenshots(ColorFilter::All) {
+            for shot in shots {
+                let mut hdr_moved = false;
+                if let Some(sdir) = shot_sidecar_dir {
+                    let legacy = shot.path.with_extension("bloop.json");
+                    let target = screenshot_sidecar_path_for(&shot.path, Some(sdir));
+                    if move_file_safe(&legacy, &target) {
+                        moved += 1;
+                    }
+                }
+                if let Some(hdir) = hdr_master_dir {
+                    let legacy_sibling = shot.path.with_extension("hdr.png");
+                    let target = screenshot_hdr_master_path_for(&shot.path, Some(hdir));
+                    if move_file_safe(&legacy_sibling, &target) {
+                        moved += 1;
+                        hdr_moved = true;
+                    } else if let Some(stored_hdr) = shot.hdr_master_path.as_deref() {
+                        if !same_path_ignore_case(stored_hdr, &target)
+                            && move_file_safe(stored_hdr, &target)
+                        {
+                            moved += 1;
+                            hdr_moved = true;
+                        }
+                    }
+                }
+                if hdr_moved && shot.path.exists() {
+                    let _ = store.ingest_screenshot_with_dirs(
+                        &shot.path,
+                        shot_sidecar_dir,
+                        hdr_master_dir,
+                    );
+                }
+            }
+        }
+    }
+
+    moved
+}
+
+fn move_file_safe(src: &Path, dst: &Path) -> bool {
+    if same_path_ignore_case(src, dst) || !src.is_file() || dst.exists() {
+        return false;
+    }
+    if let Some(parent) = dst.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    if std::fs::rename(src, dst).is_ok() {
+        return true;
+    }
+    // Cross-volume fallback: copy, fsync, then remove original.
+    let copy_ok = (|| -> std::io::Result<()> {
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = std::fs::File::create(dst)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if copy_ok.is_ok() {
+        let _ = std::fs::remove_file(src);
+        true
+    } else {
+        let _ = std::fs::remove_file(dst);
+        false
+    }
 }
 
 fn same_path_ignore_case(a: &Path, b: &Path) -> bool {
@@ -2845,6 +3010,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sidecar_b.get("game").and_then(|v| v.as_str()), Some("New Name"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_clean_media_sidecars_moves_clip_and_screenshot_artifacts() {
+        let dir = std::env::temp_dir().join(format!("bloop-app-migrate-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clips_dir = dir.join("clips");
+        let shots_dir = dir.join("shots");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+        std::fs::create_dir_all(&shots_dir).unwrap();
+
+        let settings_path = dir.join("settings.json");
+        let mut cfg = AppSettings::default_for_root(clips_dir.clone());
+        cfg.storage.screenshot_folder = Some(shots_dir.clone());
+        cfg.storage.data_folder = Some(data_dir.clone());
+        cfg.storage.clean_clip_folder = false;
+        let layout_clean = {
+            let mut c = cfg.clone();
+            c.storage.clean_clip_folder = true;
+            c.storage.resolve_layout()
+        };
+        layout_clean.ensure_dirs().unwrap();
+        crate::settings::save_settings(&settings_path, &cfg).unwrap();
+
+        let mkv = clips_dir.join("clip-1.mkv");
+        let mkv_json = clips_dir.join("clip-1.bloop.json");
+        std::fs::write(&mkv, b"fake-mkv").unwrap();
+        std::fs::write(
+            &mkv_json,
+            r#"{"color":{"primaries":"bt709","transfer":"srgb","matrix":"bt709","range":"limited","peak_nits":null},"start_ns":0,"duration_ns":2000000000,"truncated":false}"#,
+        )
+        .unwrap();
+
+        let png = shots_dir.join("shot-1.png");
+        let png_json = shots_dir.join("shot-1.bloop.json");
+        let hdr_png = shots_dir.join("shot-1.hdr.png");
+        std::fs::write(&png, b"fake-png").unwrap();
+        std::fs::write(
+            &png_json,
+            r#"{"width":4,"height":2,"is_hdr":true,"peak_nits":1000.0,"sdr_white_nits":203.0,"game":"Test","favorite":false}"#,
+        )
+        .unwrap();
+        std::fs::write(&hdr_png, b"fake-hdr-master").unwrap();
+
+        let store = LibraryStore::open(&layout_clean.db_path).unwrap();
+        store.ingest_clip(&mkv).unwrap();
+        store.ingest_screenshot(&png).unwrap();
+
+        let moved = migrate_clean_media_sidecars(&layout_clean, &store);
+        assert_eq!(moved, 3);
+
+        assert!(!mkv_json.exists());
+        assert!(!png_json.exists());
+        assert!(!hdr_png.exists());
+
+        let clean_mkv_json = layout_clean.sidecar_dir.as_ref().unwrap().join("clip-1.bloop.json");
+        let clean_png_json = layout_clean
+            .screenshot_sidecar_dir
+            .as_ref()
+            .unwrap()
+            .join("shot-1.bloop.json");
+        let clean_hdr_png = layout_clean.hdr_master_dir.as_ref().unwrap().join("shot-1.hdr.png");
+        assert!(clean_mkv_json.exists());
+        assert!(clean_png_json.exists());
+        assert!(clean_hdr_png.exists());
+
+        let shots = store.list_screenshots(ColorFilter::All).unwrap();
+        assert_eq!(shots.len(), 1);
+        assert_eq!(shots[0].hdr_master_path.as_deref(), Some(clean_hdr_png.as_path()));
+
+        // Running migration again is a no-op.
+        assert_eq!(migrate_clean_media_sidecars(&layout_clean, &store), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

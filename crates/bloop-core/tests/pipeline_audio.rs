@@ -714,8 +714,10 @@ fn pipeline_merges_multiple_stems_into_single_playable_mkv() {
     assert!(pcm_out.status.success());
     let samples: Vec<f32> = pcm_out
         .stdout
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     assert!(!samples.is_empty(), "decoded merged audio should not be empty");
     let mag_440 = goertzel_magnitude(&samples, 48_000.0, 440.0);

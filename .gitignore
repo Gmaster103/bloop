@@ -14,3 +14,6 @@ Cargo.lock.bak
 
 # Release artifacts
 /dist
+
+# Staged FFmpeg DLLs for Tauri NSIS bundling
+crates/bloop-app/resources/

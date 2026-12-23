@@ -258,13 +258,19 @@ fn segment_streams(
     Ok((video_params, audio))
 }
 
+/// Minimum video DTS step in nanoseconds matching Matroska's 1 ms timestamp scale.
+const MKV_TICK_NS: i64 = 1_000_000;
+
 /// Where the clip's timeline is, while packets are being copied.
 struct Timeline {
     /// Capture timestamp that the clip's zero is, taken from the first packet.
     base_ns: Option<i64>,
-    /// Decode timestamp of the last video packet written, so a missing one can
-    /// be filled in without going backwards.
+    /// Decode timestamp of the last video packet written, so consecutive
+    /// packets stay strictly monotonic at Matroska's 1 ms resolution.
     last_dts_ns: Option<i64>,
+    /// Highest video PTS emitted by any earlier segment, used to deduplicate
+    /// overlapping boundary packets without dropping reordered intra-segment B-frames.
+    prev_segment_max_video_pts_ns: Option<i64>,
     /// Last decode timestamp per audio stem stream.
     last_audio_dts_ns: Vec<Option<i64>>,
 }
@@ -274,9 +280,28 @@ impl Timeline {
         Self {
             base_ns: None,
             last_dts_ns: None,
+            prev_segment_max_video_pts_ns: None,
             last_audio_dts_ns: vec![None; audio_streams],
         }
     }
+}
+
+/// Normalize one video packet's `(pts, dts)` relative to `base_ns` so that:
+/// - `dts` strictly advances by at least `MKV_TICK_NS` (1 ms) past `last_dts_ns`,
+/// - `pts >= dts` always holds (required by Matroska / FFmpeg 8.1 muxers).
+fn normalize_video_packet_ts(
+    pts_ns: i64,
+    dts_ns: i64,
+    base_ns: i64,
+    last_dts_ns: &mut Option<i64>,
+) -> (i64, i64) {
+    let mut dts = dts_ns - base_ns;
+    if let Some(last) = *last_dts_ns {
+        dts = dts.max(last + MKV_TICK_NS);
+    }
+    *last_dts_ns = Some(dts);
+    let rel_pts = (pts_ns - base_ns).max(dts);
+    (rel_pts, dts)
 }
 
 /// Stream-copy the video and audio packets of one segment whose timestamps fall
@@ -314,6 +339,11 @@ fn copy_segment(
             if pts_ns + SEEK_TOLERANCE_NS < lo_ns || pts_ns > hi_ns + SEEK_TOLERANCE_NS {
                 continue;
             }
+            if let Some(prev_max) = timeline.prev_segment_max_video_pts_ns {
+                if pts_ns <= prev_max {
+                    continue;
+                }
+            }
             kept_video.push((packet, pts_ns));
         } else if let Some(&(out_stream, audio_tb, _)) =
             audio_map.iter().find(|entry| entry.2 == s_idx)
@@ -341,20 +371,20 @@ fn copy_segment(
         .get_or_insert_with(|| kept_video.first().map(|(_, pts)| *pts).unwrap_or(0));
 
     let mut prepared_video: Vec<(ffmpeg::Packet, i64)> = Vec::with_capacity(kept_video.len());
+    let mut seg_max_video_pts = timeline.prev_segment_max_video_pts_ns;
     for ((mut packet, pts_ns), dts_ns) in kept_video.into_iter().zip(suffix_min) {
-        let mut dts = dts_ns - base;
-        if let Some(last) = timeline.last_dts_ns {
-            dts = dts.max(last);
-        }
-        timeline.last_dts_ns = Some(dts);
+        seg_max_video_pts = Some(seg_max_video_pts.map_or(pts_ns, |m| m.max(pts_ns)));
+        let (rel_pts, dts) =
+            normalize_video_packet_ts(pts_ns, dts_ns, base, &mut timeline.last_dts_ns);
 
-        packet.set_pts(Some(pts_ns - base));
+        packet.set_pts(Some(rel_pts));
         packet.set_dts(Some(dts));
         packet.set_duration(packet.duration().rescale(time_base, NS_TIME_BASE));
         packet.set_time_base(NS_TIME_BASE);
         packet.set_stream(0);
         prepared_video.push((packet, dts));
     }
+    timeline.prev_segment_max_video_pts_ns = seg_max_video_pts;
 
     let mut prepared_audio: Vec<(ffmpeg::Packet, i64)> = Vec::with_capacity(kept_audio.len());
     for (mut packet, pts_ns, out_stream) in kept_audio {
@@ -519,4 +549,36 @@ fn color_json(color: &ColorInfo) -> String {
     format!(
         "{{\"primaries\":\"{primaries}\",\"transfer\":\"{transfer}\",\"matrix\":\"{matrix}\",\"range\":\"{range}\",\"peak_nits\":{peak}}}"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_video_packet_ts_enforces_mkv_tick_monotonicity_and_pts_ge_dts() {
+        let base = 1_000_000_000_i64;
+        let mut last_dts = None;
+
+        // First packet at base => pts=0, dts=0.
+        assert_eq!(
+            normalize_video_packet_ts(base, base, base, &mut last_dts),
+            (0, 0)
+        );
+        // Sub-millisecond duplicate DTS => forced forward by MKV_TICK_NS (1 ms).
+        assert_eq!(
+            normalize_video_packet_ts(base + 200_000, base + 100_000, base, &mut last_dts),
+            (1_000_000, 1_000_000)
+        );
+        // Reordered B-frame whose original pts < forced dts => pts clamped to dts.
+        assert_eq!(
+            normalize_video_packet_ts(base + 500_000, base + 200_000, base, &mut last_dts),
+            (2_000_000, 2_000_000)
+        );
+        // Normal later frame passes through unchanged relative to base.
+        assert_eq!(
+            normalize_video_packet_ts(base + 33_333_333, base + 16_666_666, base, &mut last_dts),
+            (33_333_333, 16_666_666)
+        );
+    }
 }

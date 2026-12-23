@@ -446,6 +446,31 @@ impl LibraryStore {
         sidecar_dir: Option<&Path>,
         prune_outside_roots: bool,
     ) -> Result<ScanReport, StoreError> {
+        let screenshot_sidecar_dir = sidecar_dir.map(|d| d.join("screenshots"));
+        let hdr_master_dir = sidecar_dir
+            .and_then(|d| d.parent())
+            .map(|p| p.join("hdr-masters"));
+        self.scan_layout_full(
+            clips_root,
+            screenshots_root,
+            sidecar_dir,
+            screenshot_sidecar_dir.as_deref(),
+            hdr_master_dir.as_deref(),
+            prune_outside_roots,
+        )
+    }
+
+    /// Scan `clips_root` and optional `screenshots_root` using explicit sidecar
+    /// and HDR master directories (with sibling fallback for legacy files).
+    pub fn scan_layout_full(
+        &self,
+        clips_root: &Path,
+        screenshots_root: Option<&Path>,
+        sidecar_dir: Option<&Path>,
+        screenshot_sidecar_dir: Option<&Path>,
+        hdr_master_dir: Option<&Path>,
+        prune_outside_roots: bool,
+    ) -> Result<ScanReport, StoreError> {
         let mut disk_mkvs = Vec::new();
         let mut disk_pngs = Vec::new();
         if clips_root.exists() {
@@ -497,11 +522,17 @@ impl LibraryStore {
             }
         }
 
-        let mut existing_shots: Vec<(i64, String)> = Vec::new();
+        let mut existing_shots: Vec<(i64, String, Option<String>)> = Vec::new();
         {
-            let mut stmt = self.conn.prepare("SELECT id, path FROM screenshots")?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, path, hdr_master_path FROM screenshots")?;
             let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?;
             for row in rows {
                 existing_shots.push(row?);
@@ -509,7 +540,7 @@ impl LibraryStore {
         }
 
         let mut existing_shot_paths = HashSet::with_capacity(existing_shots.len());
-        for (id, path_str) in existing_shots {
+        for (id, path_str, hdr_opt) in existing_shots {
             let p = Path::new(&path_str);
             let out_of_scope = prune_outside_roots
                 && screenshots_root.is_some_and(|sroot| !path_is_within(p, sroot));
@@ -518,6 +549,16 @@ impl LibraryStore {
                     .execute("DELETE FROM screenshots WHERE id = ?1", params![id])?;
                 removed += 1;
             } else {
+                // Re-ingest if a previously indexed HDR master was moved or removed.
+                if let Some(hdr_str) = hdr_opt {
+                    if !Path::new(&hdr_str).exists() {
+                        let _ = self.ingest_screenshot_with_dirs(
+                            p,
+                            screenshot_sidecar_dir,
+                            hdr_master_dir,
+                        );
+                    }
+                }
                 existing_shot_paths.insert(path_str);
             }
         }
@@ -525,7 +566,7 @@ impl LibraryStore {
         for path in disk_pngs {
             let key = path_to_string(&path);
             if !existing_shot_paths.contains(&key) {
-                self.ingest_screenshot(&path)?;
+                self.ingest_screenshot_with_dirs(&path, screenshot_sidecar_dir, hdr_master_dir)?;
                 added += 1;
             }
         }
@@ -886,6 +927,18 @@ impl LibraryStore {
     /// Read file metadata, sibling `.bloop.json` sidecar, and optional `.hdr.png`
     /// master for `png_path`, then upsert into the `screenshots` table.
     pub fn ingest_screenshot(&self, png_path: &Path) -> Result<ScreenshotRecord, StoreError> {
+        self.ingest_screenshot_with_dirs(png_path, None, None)
+    }
+
+    /// Read file metadata, `.bloop.json` sidecar (checking `screenshot_sidecar_dir`
+    /// first, then sibling), and optional `.hdr.png` master (checking
+    /// `hdr_master_dir` first, then sibling) for `png_path`.
+    pub fn ingest_screenshot_with_dirs(
+        &self,
+        png_path: &Path,
+        screenshot_sidecar_dir: Option<&Path>,
+        hdr_master_dir: Option<&Path>,
+    ) -> Result<ScreenshotRecord, StoreError> {
         let meta = fs::metadata(png_path)?;
         let bytes = meta.len();
         let created_at_s = meta
@@ -901,23 +954,53 @@ impl LibraryStore {
             .unwrap_or_else(|| "screenshot".to_string());
 
         let (ihdr_w, ihdr_h) = read_png_dimensions(png_path).unwrap_or((0, 0));
-        let sidecar_path = png_path.with_extension("bloop.json");
-        let parsed: Option<ScreenshotSidecarJson> = if sidecar_path.exists() {
-            let raw = fs::read_to_string(&sidecar_path)?;
+        let sibling_sidecar = png_path.with_extension("bloop.json");
+        let sidecar_path = if let Some(dir) = screenshot_sidecar_dir {
+            let candidate = screenshot_sidecar_path_for(png_path, Some(dir));
+            if candidate.exists() {
+                Some(candidate)
+            } else if sibling_sidecar.exists() {
+                Some(sibling_sidecar)
+            } else {
+                None
+            }
+        } else if sibling_sidecar.exists() {
+            Some(sibling_sidecar)
+        } else {
+            None
+        };
+        let parsed: Option<ScreenshotSidecarJson> = if let Some(sc_path) = sidecar_path {
+            let raw = fs::read_to_string(&sc_path)?;
             Some(
-                serde_json::from_str(&raw).map_err(|err| {
-                    StoreError::Sidecar(format!("{}: {err}", sidecar_path.display()))
-                })?,
+                serde_json::from_str(&raw)
+                    .map_err(|err| StoreError::Sidecar(format!("{}: {err}", sc_path.display())))?,
             )
         } else {
             None
         };
 
-        let mut hdr_master_path = parsed
-            .as_ref()
-            .and_then(|s| s.hdr_master_file.as_deref())
-            .and_then(|name| png_path.parent().map(|p| p.join(name)))
-            .filter(|p| p.exists());
+        let mut hdr_master_path: Option<PathBuf> = None;
+        if let Some(dir) = hdr_master_dir {
+            if let Some(name) = parsed.as_ref().and_then(|s| s.hdr_master_file.as_deref()) {
+                let candidate = dir.join(name);
+                if candidate.exists() {
+                    hdr_master_path = Some(candidate);
+                }
+            }
+            if hdr_master_path.is_none() {
+                let candidate = screenshot_hdr_master_path_for(png_path, Some(dir));
+                if candidate.exists() {
+                    hdr_master_path = Some(candidate);
+                }
+            }
+        }
+        if hdr_master_path.is_none() {
+            hdr_master_path = parsed
+                .as_ref()
+                .and_then(|s| s.hdr_master_file.as_deref())
+                .and_then(|name| png_path.parent().map(|p| p.join(name)))
+                .filter(|p| p.exists());
+        }
         if hdr_master_path.is_none() {
             let fallback_hdr = png_path.with_extension("hdr.png");
             if fallback_hdr.exists() {
@@ -1252,6 +1335,44 @@ pub fn sidecar_path_for(mkv_path: &Path, sidecar_dir: Option<&Path>) -> PathBuf 
     }
 }
 
+/// Sidecar `.bloop.json` path for a screenshot `png_path`, inside
+/// `screenshot_sidecar_dir` when Clean mode is enabled or sibling otherwise.
+pub fn screenshot_sidecar_path_for(
+    png_path: &Path,
+    screenshot_sidecar_dir: Option<&Path>,
+) -> PathBuf {
+    match screenshot_sidecar_dir {
+        Some(dir) => {
+            let stem = png_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("screenshot");
+            dir.join(format!("{stem}.bloop.json"))
+        }
+        None => png_path.with_extension("bloop.json"),
+    }
+}
+
+/// 16-bit HDR PNG master path for a screenshot `png_path`, inside
+/// `hdr_master_dir` when Clean mode is enabled or sibling otherwise.
+pub fn screenshot_hdr_master_path_for(
+    png_path: &Path,
+    hdr_master_dir: Option<&Path>,
+) -> PathBuf {
+    match hdr_master_dir {
+        Some(dir) => {
+            let stem = png_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("screenshot");
+            dir.join(format!("{stem}.hdr.png"))
+        }
+        None => png_path.with_extension("hdr.png"),
+    }
+}
+
 /// Directory for clips saved at `unix_s`: `<root>/clips/YYYY-MM-DD`.
 pub fn dated_clip_dir(root: &Path, unix_s: i64) -> PathBuf {
     let (year, month, day) = utc_date_from_unix_s(unix_s);
@@ -1329,7 +1450,7 @@ pub fn patch_clip_sidecar_metadata(
 }
 
 /// Atomically patch metadata fields (`game`, `exe_name`, `favorite`) inside a
-/// screenshot's sibling `.bloop.json` sidecar (creating a minimal one if missing).
+/// screenshot's `.bloop.json` sidecar (creating a minimal one if missing).
 pub fn patch_screenshot_sidecar_metadata(
     png_path: &Path,
     game: Option<Option<&str>>,
@@ -1337,15 +1458,42 @@ pub fn patch_screenshot_sidecar_metadata(
     favorite: Option<bool>,
     fallback_shot: &ScreenshotRecord,
 ) -> Result<(), StoreError> {
-    let sidecar_path = png_path.with_extension("bloop.json");
-    let mut obj = fs::read_to_string(&sidecar_path)
+    patch_screenshot_sidecar_metadata_with_dir(png_path, None, game, exe_name, favorite, fallback_shot)
+}
+
+/// Atomically patch metadata fields inside a screenshot's `.bloop.json` sidecar
+/// respecting `screenshot_sidecar_dir` (and also patching any sibling if present).
+pub fn patch_screenshot_sidecar_metadata_with_dir(
+    png_path: &Path,
+    screenshot_sidecar_dir: Option<&Path>,
+    game: Option<Option<&str>>,
+    exe_name: Option<Option<&str>>,
+    favorite: Option<bool>,
+    fallback_shot: &ScreenshotRecord,
+) -> Result<(), StoreError> {
+    let primary_path = screenshot_sidecar_path_for(png_path, screenshot_sidecar_dir);
+    let sibling_path = png_path.with_extension("bloop.json");
+    let seed = fs::read_to_string(&primary_path)
         .ok()
+        .or_else(|| fs::read_to_string(&sibling_path).ok());
+    let mut obj = seed
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_else(|| minimal_screenshot_sidecar_map(fallback_shot));
 
     apply_metadata_patch(&mut obj, game, exe_name, favorite);
-    write_json_atomic(&sidecar_path, &serde_json::Value::Object(obj))
+    write_json_atomic(&primary_path, &serde_json::Value::Object(obj))?;
+
+    if screenshot_sidecar_dir.is_some() && sibling_path != primary_path && sibling_path.exists() {
+        let mut sib_obj = fs::read_to_string(&sibling_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_else(|| minimal_screenshot_sidecar_map(fallback_shot));
+        apply_metadata_patch(&mut sib_obj, game, exe_name, favorite);
+        write_json_atomic(&sibling_path, &serde_json::Value::Object(sib_obj))?;
+    }
+    Ok(())
 }
 
 fn minimal_clip_sidecar_map(clip: &ClipRecord) -> serde_json::Map<String, serde_json::Value> {

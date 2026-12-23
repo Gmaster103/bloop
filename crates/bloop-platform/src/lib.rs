@@ -19,6 +19,7 @@ pub mod source;
 pub mod surface;
 pub mod system;
 pub mod trash;
+pub mod updater;
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -56,6 +57,12 @@ pub use system::{
     set_launch_at_login, AudioAppCandidate, PowerSource, RunningProcessInfo,
 };
 pub use trash::{format_explorer_select_raw_arg, normalize_shell_path, reveal_in_explorer, trash_files};
+pub use updater::{
+    compute_file_sha256, is_allowed_asset_url, is_allowed_repo_url, is_newer_version,
+    launch_installer_and_detach, open_external_url, parse_semver, parse_sha256_file,
+    verify_and_stage_installer, winhttp_download_to_file, winhttp_get_bytes,
+    GITHUB_RELEASES_API_URL, MAX_API_BYTES, MAX_INSTALLER_BYTES, MAX_SHA256_BYTES,
+};
 
 /// Why the platform layer could not do what was asked.
 #[derive(Debug)]

@@ -88,12 +88,17 @@ pub async fn set_library_root(
         };
         let new_store = LibraryStore::open(&layout.db_path)
             .map_err(|e| format!("failed to open library index: {e}"))?;
-        let _ = new_store.scan_layout(
+        let _ = new_store.scan_layout_full(
             &layout.clips_root,
             Some(&layout.scan_screenshots_root()),
             layout.sidecar_dir.as_deref(),
+            layout.screenshot_sidecar_dir.as_deref(),
+            layout.hdr_master_dir.as_deref(),
             layout.clean_mode,
         );
+        if layout.clean_mode {
+            let _ = crate::state::migrate_clean_media_sidecars(&layout, &new_store);
+        }
 
         {
             let mut root_guard = state_clone.library_root.lock().expect("root lock");
@@ -157,10 +162,12 @@ pub async fn scan_library(state: State<'_, Arc<AppState>>) -> Result<ScanReport,
         let report = {
             let store = state_clone.store.lock().expect("store lock");
             store
-                .scan_layout(
+                .scan_layout_full(
                     &layout.clips_root,
                     Some(&layout.scan_screenshots_root()),
                     layout.sidecar_dir.as_deref(),
+                    layout.screenshot_sidecar_dir.as_deref(),
+                    layout.hdr_master_dir.as_deref(),
                     layout.clean_mode,
                 )
                 .map_err(|e| e.to_string())?
@@ -548,12 +555,24 @@ fn collect_clip_cache_paths(clip: &ClipRecord) -> Vec<PathBuf> {
     paths
 }
 
-fn collect_screenshot_trash_paths(shot: &ScreenshotRecord) -> Vec<PathBuf> {
+fn collect_screenshot_trash_paths(
+    shot: &ScreenshotRecord,
+    screenshot_sidecar_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut paths = vec![shot.path.clone()];
     if let Some(hdr) = &shot.hdr_master_path {
         paths.push(hdr.clone());
     }
-    paths.push(shot.path.with_extension("bloop.json"));
+    let sibling_sc = shot.path.with_extension("bloop.json");
+    if let Some(dir) = screenshot_sidecar_dir {
+        let clean_sc = bloop_store::screenshot_sidecar_path_for(&shot.path, Some(dir));
+        paths.push(clean_sc.clone());
+        if clean_sc != sibling_sc && sibling_sc.exists() {
+            paths.push(sibling_sc);
+        }
+    } else {
+        paths.push(sibling_sc);
+    }
     paths
 }
 
@@ -1082,7 +1101,8 @@ pub async fn delete_screenshot(
         let Some(shot) = shot else {
             return Ok(());
         };
-        let trash_paths = collect_screenshot_trash_paths(&shot);
+        let sc_dir = state_clone.storage_layout().screenshot_sidecar_dir;
+        let trash_paths = collect_screenshot_trash_paths(&shot, sc_dir.as_deref());
         bloop_platform::trash_files(&trash_paths)
             .map_err(|e| format!("Failed to move files to Recycle Bin: {e}"))?;
         {
@@ -1121,9 +1141,10 @@ pub async fn delete_screenshots(
         if targets.is_empty() {
             return Ok(0);
         }
+        let sc_dir = state_clone.storage_layout().screenshot_sidecar_dir;
         let mut trash_paths = Vec::new();
         for shot in &targets {
-            trash_paths.extend(collect_screenshot_trash_paths(shot));
+            trash_paths.extend(collect_screenshot_trash_paths(shot, sc_dir.as_deref()));
         }
         bloop_platform::trash_files(&trash_paths)
             .map_err(|e| format!("Failed to move files to Recycle Bin: {e}"))?;
@@ -1394,12 +1415,20 @@ fn apply_settings_update(
             .map_err(|e| format!("failed to prepare storage directories: {e}"))?;
         let new_store = LibraryStore::open(&new_layout.db_path)
             .map_err(|e| format!("failed to open library index: {e}"))?;
-        let _ = new_store.scan_layout(
+        let _ = new_store.scan_layout_full(
             &new_layout.clips_root,
             Some(&new_layout.scan_screenshots_root()),
             new_layout.sidecar_dir.as_deref(),
+            new_layout.screenshot_sidecar_dir.as_deref(),
+            new_layout.hdr_master_dir.as_deref(),
             new_layout.clean_mode,
         );
+        if new_layout.clean_mode {
+            let moved = crate::state::migrate_clean_media_sidecars(&new_layout, &new_store);
+            if moved > 0 {
+                tracing::info!(moved, "migrated legacy sidecars/HDR masters on layout update");
+            }
+        }
         {
             let mut root_guard = state.library_root.lock().expect("root lock");
             *root_guard = new_layout.clips_root.clone();
@@ -1748,6 +1777,271 @@ pub async fn hide_toast_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpdateCheckResultDto {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub notes: String,
+    pub installer_name: Option<String>,
+    pub installer_url: Option<String>,
+    pub sha256_url: Option<String>,
+    pub installer_size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VerifiedUpdateDto {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+fn sanitize_installer_filename(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.len() > 160
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+        || !name.to_ascii_lowercase().ends_with(".exe")
+    {
+        return Err("Invalid installer filename from release metadata.".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn truncate_release_notes(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+pub fn check_for_updates_blocking() -> Result<UpdateCheckResultDto, String> {
+    let raw = bloop_platform::winhttp_get_bytes(
+        bloop_platform::GITHUB_RELEASES_API_URL,
+        Some("application/vnd.github+json"),
+        bloop_platform::MAX_API_BYTES,
+    )
+    .map_err(|e| format!("Update check failed: {e}"))?;
+
+    let payload: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid JSON from GitHub Releases API: {e}"))?;
+
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let latest_version = payload
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub release response is missing tag_name.".to_string())?
+        .to_string();
+
+    let release_url_raw = payload
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/Gmaster103/bloop/releases/latest");
+    let release_url = if bloop_platform::is_allowed_repo_url(release_url_raw) {
+        release_url_raw.to_string()
+    } else {
+        "https://github.com/Gmaster103/bloop/releases/latest".to_string()
+    };
+
+    let notes = payload
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(|b| truncate_release_notes(b, 1200))
+        .unwrap_or_default();
+
+    let mut installer_name = None;
+    let mut installer_url = None;
+    let mut sha256_url = None;
+    let mut installer_size_bytes = None;
+
+    if let Some(assets) = payload.get("assets").and_then(|v| v.as_array()) {
+        let mut chosen: Option<(&str, &str, Option<u64>)> = None;
+        for asset in assets {
+            let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(dl) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !bloop_platform::is_allowed_asset_url(dl) {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with("-setup.exe") || lower.ends_with("_setup.exe") {
+                let size = asset.get("size").and_then(|v| v.as_u64());
+                let is_win64 = lower.contains("win64") || lower.contains("x64");
+                if chosen.is_none() || is_win64 {
+                    chosen = Some((name, dl, size));
+                }
+            }
+        }
+        if let Some((name, dl, size)) = chosen {
+            let expected_sha_name = format!("{name}.sha256");
+            for asset in assets {
+                let Some(a_name) = asset.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if a_name.eq_ignore_ascii_case(&expected_sha_name) {
+                    if let Some(a_url) = asset.get("browser_download_url").and_then(|v| v.as_str())
+                    {
+                        if bloop_platform::is_allowed_asset_url(a_url) {
+                            sha256_url = Some(a_url.to_string());
+                        }
+                    }
+                    break;
+                }
+            }
+            installer_name = Some(name.to_string());
+            installer_url = Some(dl.to_string());
+            installer_size_bytes = size;
+        }
+    }
+
+    let update_available = bloop_platform::is_newer_version(&current_version, &latest_version);
+
+    Ok(UpdateCheckResultDto {
+        current_version,
+        latest_version,
+        update_available,
+        release_url,
+        notes,
+        installer_name,
+        installer_url,
+        sha256_url,
+        installer_size_bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateCheckResultDto, String> {
+    tauri::async_runtime::spawn_blocking(check_for_updates_blocking)
+        .await
+        .map_err(|e| format!("update check task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn download_and_verify_update(
+    state: State<'_, Arc<AppState>>,
+    installer_name: String,
+    installer_url: String,
+    sha256_url: String,
+) -> Result<VerifiedUpdateDto, String> {
+    let safe_name = sanitize_installer_filename(&installer_name)?;
+    if !bloop_platform::is_allowed_asset_url(&installer_url) {
+        return Err("Refusing to download installer from untrusted URL.".to_string());
+    }
+    if !bloop_platform::is_allowed_asset_url(&sha256_url) {
+        return Err("Refusing to download checksum from untrusted URL.".to_string());
+    }
+
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        // Clear any previously staged installer before starting a new verification.
+        {
+            let mut slot = state_clone
+                .staged_update_installer
+                .lock()
+                .expect("staged_update_installer lock");
+            *slot = None;
+        }
+
+        let sha_bytes = bloop_platform::winhttp_get_bytes(
+            &sha256_url,
+            None,
+            bloop_platform::MAX_SHA256_BYTES,
+        )
+        .map_err(|e| format!("Failed to fetch SHA-256 checksum: {e}"))?;
+        let sha_text = String::from_utf8_lossy(&sha_bytes);
+        let expected_sha = bloop_platform::parse_sha256_file(&sha_text)
+            .ok_or_else(|| "Release .sha256 file did not contain a valid SHA-256 digest.".to_string())?;
+
+        let stage_dir = std::env::temp_dir().join("bloop-update");
+        let temp_path = stage_dir.join(format!("{safe_name}.part"));
+        let dest_path = stage_dir.join(&safe_name);
+
+        let bytes = bloop_platform::winhttp_download_to_file(
+            &installer_url,
+            &temp_path,
+            bloop_platform::MAX_INSTALLER_BYTES,
+        )
+        .map_err(|e| format!("Failed to download installer: {e}"))?;
+
+        let verified_sha =
+            bloop_platform::verify_and_stage_installer(&temp_path, &expected_sha, &dest_path)
+                .map_err(|e| format!("Installer verification failed: {e}"))?;
+
+        {
+            let mut slot = state_clone
+                .staged_update_installer
+                .lock()
+                .expect("staged_update_installer lock");
+            *slot = Some((dest_path.clone(), verified_sha.clone()));
+        }
+
+        Ok(VerifiedUpdateDto {
+            path: dest_path.to_string_lossy().into_owned(),
+            sha256: verified_sha,
+            bytes,
+        })
+    })
+    .await
+    .map_err(|e| format!("update download task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn install_staged_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let (installer_path, expected_sha) = {
+        let slot = state
+            .staged_update_installer
+            .lock()
+            .expect("staged_update_installer lock");
+        slot.clone().ok_or_else(|| {
+            "No verified installer is staged. Download and verify an update first.".to_string()
+        })?
+    };
+
+    let actual_sha = bloop_platform::compute_file_sha256(&installer_path)
+        .map_err(|e| format!("Failed to re-verify staged installer: {e}"))?;
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        let mut slot = state
+            .staged_update_installer
+            .lock()
+            .expect("staged_update_installer lock");
+        *slot = None;
+        let _ = fs::remove_file(&installer_path);
+        return Err("Staged installer checksum changed; download cancelled for safety.".to_string());
+    }
+
+    // Stop active capture and audio meter before exiting to run the installer.
+    if let Ok(mut capture) = state.capture.lock() {
+        capture.stop();
+    }
+    state.stop_audio_meter();
+
+    bloop_platform::launch_installer_and_detach(&installer_path)
+        .map_err(|e| format!("Failed to launch verified installer: {e}"))?;
+
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    bloop_platform::open_external_url(&url).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1808,13 +2102,23 @@ mod tests {
             exe_name: None,
             favorite: false,
         };
-        let shot_trash = collect_screenshot_trash_paths(&shot);
+        let shot_trash = collect_screenshot_trash_paths(&shot, None);
         assert_eq!(
             shot_trash,
             vec![
                 shot_path.clone(),
-                hdr_path,
+                hdr_path.clone(),
                 shot_path.with_extension("bloop.json")
+            ]
+        );
+        let clean_sc_dir = PathBuf::from(r"E:\bloop-data\metadata\screenshots");
+        let clean_shot_trash = collect_screenshot_trash_paths(&shot, Some(&clean_sc_dir));
+        assert_eq!(
+            clean_shot_trash,
+            vec![
+                shot_path.clone(),
+                hdr_path,
+                bloop_store::screenshot_sidecar_path_for(&shot_path, Some(&clean_sc_dir))
             ]
         );
     }

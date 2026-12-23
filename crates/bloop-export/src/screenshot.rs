@@ -1161,6 +1161,31 @@ pub fn save_screenshot_sdr_with_meta(
     tonemap_override: Option<TonemapConfig>,
     meta: Option<&ScreenshotMeta>,
 ) -> Result<(SavedScreenshot, RenderedSdrImage), ExportError> {
+    save_screenshot_sdr_in_dirs(
+        still,
+        dest_dir,
+        filename_stem,
+        region,
+        cached_full_rgb,
+        tonemap_override,
+        meta,
+        None,
+    )
+}
+
+/// Save the 8-bit sRGB PNG into `dest_dir` and its `.bloop.json` sidecar into
+/// `sidecar_dir` (when `Some`) or alongside the PNG (when `None`).
+#[allow(clippy::too_many_arguments)]
+pub fn save_screenshot_sdr_in_dirs(
+    still: &CapturedStill,
+    dest_dir: &Path,
+    filename_stem: &str,
+    region: Option<CropRect>,
+    cached_full_rgb: Option<&RenderedSdrPixels>,
+    tonemap_override: Option<TonemapConfig>,
+    meta: Option<&ScreenshotMeta>,
+    sidecar_dir: Option<&Path>,
+) -> Result<(SavedScreenshot, RenderedSdrImage), ExportError> {
     still
         .validate()
         .map_err(|e| ExportError::Unsupported(e.to_string()))?;
@@ -1213,7 +1238,13 @@ pub fn save_screenshot_sdr_with_meta(
     write_atomic_bytes(&sdr_path, &rendered.png_bytes)?;
 
     let saved_region = region.map(ScreenshotRegion::from);
-    let sidecar_path = sdr_path.with_extension("bloop.json");
+    let sidecar_path = match sidecar_dir {
+        Some(dir) => {
+            fs::create_dir_all(dir)?;
+            dir.join(format!("{filename_stem}.bloop.json"))
+        }
+        None => sdr_path.with_extension("bloop.json"),
+    };
     write_sidecar_file(
         &sidecar_path,
         crop,
@@ -1248,6 +1279,19 @@ pub fn save_screenshot_hdr_master(
     filename_stem: &str,
     region: Option<CropRect>,
 ) -> Result<(PathBuf, u64), ExportError> {
+    save_screenshot_hdr_master_in_dirs(still, dest_dir, filename_stem, region, None, None)
+}
+
+/// Encode and write `<filename_stem>.hdr.png` into `hdr_master_dir` (or `dest_dir`
+/// when `None`), updating the `.bloop.json` sidecar in `sidecar_dir` (or `dest_dir`).
+pub fn save_screenshot_hdr_master_in_dirs(
+    still: &CapturedStill,
+    dest_dir: &Path,
+    filename_stem: &str,
+    region: Option<CropRect>,
+    sidecar_dir: Option<&Path>,
+    hdr_master_dir: Option<&Path>,
+) -> Result<(PathBuf, u64), ExportError> {
     still
         .validate()
         .map_err(|e| ExportError::Unsupported(e.to_string()))?;
@@ -1269,12 +1313,20 @@ pub fn save_screenshot_hdr_master(
     }
 
     let file_name = format!("{filename_stem}.hdr.png");
-    let master_path = dest_dir.join(&file_name);
+    let master_dir = hdr_master_dir.unwrap_or(dest_dir);
+    fs::create_dir_all(master_dir)?;
+    let master_path = master_dir.join(&file_name);
     write_atomic_bytes(&master_path, &hdr_png)?;
     let hdr_bytes = hdr_png.len() as u64;
 
     if sdr_path.exists() {
-        let sidecar_path = sdr_path.with_extension("bloop.json");
+        let sidecar_path = match sidecar_dir {
+            Some(dir) => {
+                fs::create_dir_all(dir)?;
+                dir.join(format!("{filename_stem}.bloop.json"))
+            }
+            None => sdr_path.with_extension("bloop.json"),
+        };
         let existing_meta = read_existing_screenshot_meta(&sidecar_path);
         let saved_region = region.map(ScreenshotRegion::from);
         write_sidecar_file(
@@ -1759,6 +1811,60 @@ mod tests {
         assert!(hdr_bytes > 0);
         let sidecar_raw = fs::read_to_string(&sdr_saved.sidecar_path).unwrap();
         assert!(sidecar_raw.contains("split-shot.hdr.png"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_screenshot_dirs_keep_sdr_folder_png_only() {
+        let dir = std::env::temp_dir().join(format!("bloop-clean-shot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let shot_dir = dir.join("screenshots");
+        let sc_dir = dir.join("data").join("metadata").join("screenshots");
+        let hdr_dir = dir.join("data").join("hdr-masters");
+
+        let still = make_hdr_still(16, 16, &vec![[0.5, 0.5, 0.5]; 16 * 16]);
+        let meta = ScreenshotMeta {
+            game: Some("Elden Ring".to_string()),
+            exe_name: Some("eldenring.exe".to_string()),
+            favorite: false,
+        };
+        let (saved, _) = save_screenshot_sdr_in_dirs(
+            &still,
+            &shot_dir,
+            "clean-shot",
+            None,
+            None,
+            None,
+            Some(&meta),
+            Some(&sc_dir),
+        )
+        .expect("save SDR in clean dirs");
+        assert_eq!(saved.sdr_path, shot_dir.join("clean-shot.png"));
+        assert_eq!(saved.sidecar_path, sc_dir.join("clean-shot.bloop.json"));
+        assert!(saved.sidecar_path.exists());
+
+        let (master_path, _) = save_screenshot_hdr_master_in_dirs(
+            &still,
+            &shot_dir,
+            "clean-shot",
+            None,
+            Some(&sc_dir),
+            Some(&hdr_dir),
+        )
+        .expect("save HDR master in clean dirs");
+        assert_eq!(master_path, hdr_dir.join("clean-shot.hdr.png"));
+        assert!(master_path.exists());
+
+        let entries: Vec<String> = fs::read_dir(&shot_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["clean-shot.png"]);
+
+        let sc_raw = fs::read_to_string(&saved.sidecar_path).unwrap();
+        assert!(sc_raw.contains("clean-shot.hdr.png"));
+        assert!(sc_raw.contains("Elden Ring"));
 
         let _ = fs::remove_dir_all(&dir);
     }

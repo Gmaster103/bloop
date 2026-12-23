@@ -144,6 +144,30 @@ pub fn run(initial_root: PathBuf) {
                 });
             }
 
+            if startup_settings.startup.check_updates_on_startup {
+                let state_upd = Arc::clone(&state);
+                std::thread::Builder::new()
+                    .name("bloop-update-check".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                        match commands::check_for_updates_blocking() {
+                            Ok(info) if info.update_available => {
+                                tracing::info!(
+                                    current = %info.current_version,
+                                    latest = %info.latest_version,
+                                    "update available"
+                                );
+                                state_upd.emit_event("update-available", info);
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::debug!("startup update check skipped/failed: {err}");
+                            }
+                        }
+                    })
+                    .ok();
+            }
+
             tracing::info!("setup complete");
 
             Ok(())
@@ -236,6 +260,10 @@ pub fn run(initial_root: PathBuf) {
             commands::generate_test_pattern_clip,
             commands::get_latest_toast,
             commands::hide_toast_window,
+            commands::check_for_updates,
+            commands::download_and_verify_update,
+            commands::install_staged_update,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
     {

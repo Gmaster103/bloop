@@ -45,6 +45,9 @@ const WGC_POOL_FRAMES: i32 = 6;
 /// Maximum converted frames queued between the capture worker and encode loop.
 const MAX_QUEUED_FRAMES: usize = 8;
 
+type StillReplySender = mpsc::Sender<Result<Option<CapturedStill>, FrameSourceError>>;
+type SessionNotifier = Arc<(Mutex<bool>, Condvar)>;
+
 struct SharedState {
     color: Mutex<ColorInfo>,
     display_info: Mutex<DisplayInfo>,
@@ -57,8 +60,8 @@ struct SharedState {
     latest_health: Mutex<Option<Vec<u8>>>,
     latest_preview: Mutex<Option<(u32, u32, Vec<u8>)>>,
     preview_requested: AtomicBool,
-    still_req: Mutex<Option<mpsc::Sender<Result<Option<CapturedStill>, FrameSourceError>>>>,
-    session_notifier: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
+    still_req: Mutex<Option<StillReplySender>>,
+    session_notifier: Mutex<Option<SessionNotifier>>,
 }
 
 /// A [`FrameSource`] backed by Windows Graphics Capture and GPU shaders/VideoProcessor.

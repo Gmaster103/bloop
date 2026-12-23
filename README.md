@@ -10,7 +10,9 @@ A small, offline-first Windows 10/11 replay buffer, screen recorder, and screens
 - **Resilient capture & safe library cleanup:** Automatic mid-buffer encoder recovery, audio device-loss silence padding and reconnect, sleep/lock suspend gap handling, stale buffer cleanup on startup, state banners, `WDA_EXCLUDEFROMCAPTURE` topmost save toasts when minimized or unfocused, and safe automatic deletion to the Windows Recycle Bin (`IFileOperation` + `FOFX_RECYCLEONDELETE`, clearing disposable cache immediately and eliminating zombie items on Rescan).
 - **Fast & Exact MKV trims:** Unified In/Out window over the 720p SDR preview proxy.
 - **HDR/SDR screenshots:** Full-display and frozen drag-a-region capture saving 8-bit sRGB PNG (also placed on the clipboard as `CF_DIB` + `PNG`) plus 16-bit PQ BT.2020 PNG (`cICP` / `cLLI`) on HDR displays.
-- **Offline & private:** Zero telemetry, zero accounts, zero network calls.
+- **Clean media folders (clips & screenshots):** Optional mode keeping only `.mkv` clips in the Clips folder and SDR `.png` files in the Screenshot folder, storing `.bloop.json` sidecars and 16-bit `.hdr.png` masters inside the Data folder with automatic cross-drive migration of existing files.
+- **Per-user installer & portable zip:** Ships as both a no-UAC per-user Windows NSIS installer (`-setup.exe`, `%LOCALAPPDATA%\bloop`) and a portable `.zip`, each bundling FFmpeg 8.1 shared libraries + `ffmpeg.exe`/`ffprobe.exe` and a `.sha256` checksum.
+- **Offline & private:** Zero telemetry, zero accounts, zero network calls by default; includes an optional opt-in GitHub Releases update check (`Settings → Startup`, off by default) using native Windows WinHTTP with strict SHA-256 verification before installing.
 - **Licence:** `GPL-3.0-or-later` (the `bloop` name and logo are not GPL-licensed; forks are asked to rename).
 
 ---
@@ -47,7 +49,7 @@ Bindings can be edited, recorded interactively, checked for conflicts, and expor
 ## Architecture
 
 - `crates/bloop-core`: Capture→encode→mux pipeline, ring buffer, save boundary, clock/counters, health monitor, audio stem encoders, still contract.
-- `crates/bloop-platform`: Win32/WinRT boundary — WGC capture, DXGI colour discovery, HLSL scRGB→PQ and 4:2:0 compute shaders, WASAPI audio (device enumeration, VU meter, `ExcludeApp` hot-switch), clipboard image (`CF_DIB` / `PNG`) and file (`CF_HDROP`) export, Recycle Bin deletion (`IFileOperation`), in-memory synthesized PCM sound cues, Windows startup (`HKCU\...\Run`), battery & disk space probes.
+- `crates/bloop-platform`: Win32/WinRT boundary — WGC capture, DXGI colour discovery, HLSL scRGB→PQ and 4:2:0 compute shaders, WASAPI audio (device enumeration, VU meter, `ExcludeApp` hot-switch), clipboard image (`CF_DIB` / `PNG`) and file (`CF_HDROP`) export, Recycle Bin deletion (`IFileOperation`), in-memory synthesized PCM sound cues, opt-in HTTPS updater (WinHTTP + SHA-256 verification), Windows startup (`HKCU\...\Run`), battery & disk space probes.
 - `crates/bloop-hotkeys`: Binding parser, canonical normalization, conflict detection, low-level hook + raw mouse listener.
 - `crates/bloop-store`: SQLite library index (`library.db`) for clips and screenshots, sidecar ingestion, proxy pruning.
 - `crates/bloop-export`: FFmpeg/FFprobe runner, HDR→SDR tonemapping, Discord upload-cap fitter, TikTok vertical filters, MKV Fast/Exact trim, 8-bit/16-bit PNG encoder, single-worker priority queue.

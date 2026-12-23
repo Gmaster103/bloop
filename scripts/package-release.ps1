@@ -1,6 +1,7 @@
 param(
-    [string]$Version = "v0.5.0",
+    [string]$Version = "v0.6.0",
     [switch]$SkipBuild,
+    [switch]$SkipInstaller,
     [string]$FfmpegBinDir = ""
 )
 
@@ -9,6 +10,9 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PrevRustFlags = $env:RUSTFLAGS
 $HasPrevRustFlags = Test-Path Env:RUSTFLAGS
+$StageParent = $null
+$FfmpegStageDir = Join-Path $RepoRoot "crates\bloop-app\resources\ffmpeg"
+$StagedFfmpegForNsis = $false
 Push-Location $RepoRoot
 try {
     if ([string]::IsNullOrWhiteSpace($FfmpegBinDir)) {
@@ -75,10 +79,40 @@ try {
             "$PrevRustFlags $AddedFlags"
         }
 
-        Write-Host "Building release binaries (bloop-app, bloop-cli) with path remapping..."
-        cargo build --release -p bloop-app -p bloop-cli
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release failed with exit code $LASTEXITCODE"
+        if (-not $SkipInstaller) {
+            Write-Host "Building release bloop-cli with path remapping..."
+            cargo build --release -p bloop-cli
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build --release -p bloop-cli failed with exit code $LASTEXITCODE"
+            }
+
+            Write-Host "Staging FFmpeg runtime files for NSIS bundle..."
+            if (Test-Path $FfmpegStageDir) {
+                Remove-Item -Recurse -Force $FfmpegStageDir
+            }
+            New-Item -ItemType Directory -Path $FfmpegStageDir -Force | Out-Null
+            $StagedFfmpegForNsis = $true
+            foreach ($file in $RequiredFfmpegFiles) {
+                Copy-Item (Join-Path $FfmpegBinDir $file) -Destination $FfmpegStageDir -Force
+            }
+
+            Write-Host "Building NSIS installer with cargo tauri build..."
+            $NsisConfigPath = Join-Path $RepoRoot "crates\bloop-app\tauri.nsis.conf.json"
+            Push-Location (Join-Path $RepoRoot "crates\bloop-app")
+            try {
+                cargo tauri build --bundles nsis --config $NsisConfigPath
+                if ($LASTEXITCODE -ne 0) {
+                    throw "cargo tauri build --bundles nsis failed with exit code $LASTEXITCODE"
+                }
+            } finally {
+                Pop-Location
+            }
+        } else {
+            Write-Host "Building release binaries (bloop-app, bloop-cli) with path remapping..."
+            cargo build --release -p bloop-app -p bloop-cli
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build --release failed with exit code $LASTEXITCODE"
+            }
         }
     }
 
@@ -155,9 +189,43 @@ try {
     Write-Host "Packaged: $ZipPath ($SizeMiB MiB)"
     Write-Host "SHA-256:  $Hash"
     Write-Host "Checksum: $ShaPath"
+
+    if (-not $SkipInstaller) {
+        $NsisOutDir = Join-Path $ReleaseDir "bundle\nsis"
+        $InstallerSrc = Get-ChildItem -Path $NsisOutDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if (-not $InstallerSrc) {
+            throw "Expected NSIS setup executable not found under $NsisOutDir"
+        }
+        $SetupName = "bloop-$Version-win64-setup.exe"
+        $SetupPath = Join-Path $DistRoot $SetupName
+        $SetupShaPath = "$SetupPath.sha256"
+        if (Test-Path $SetupPath) { Remove-Item -Force $SetupPath }
+        if (Test-Path $SetupShaPath) { Remove-Item -Force $SetupShaPath }
+        Copy-Item $InstallerSrc.FullName -Destination $SetupPath -Force
+
+        $SetupHash = (Get-FileHash -Path $SetupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$SetupHash  $SetupName" | Set-Content -Path $SetupShaPath -Encoding ascii
+
+        $SetupSizeMiB = [Math]::Round((Get-Item $SetupPath).Length / 1MB, 2)
+        Write-Host "Installer: $SetupPath ($SetupSizeMiB MiB)"
+        Write-Host "SHA-256:   $SetupHash"
+        Write-Host "Checksum:  $SetupShaPath"
+    }
 } finally {
     if ($StageParent -and (Test-Path $StageParent)) {
         Remove-Item -Recurse -Force $StageParent -ErrorAction SilentlyContinue
+    }
+    if ($StagedFfmpegForNsis -and (Test-Path $FfmpegStageDir)) {
+        Remove-Item -Recurse -Force $FfmpegStageDir -ErrorAction SilentlyContinue
+    }
+    $ResourcesParent = Split-Path -Parent $FfmpegStageDir
+    if ($StagedFfmpegForNsis -and (Test-Path $ResourcesParent)) {
+        $Remaining = Get-ChildItem -Path $ResourcesParent -Force -ErrorAction SilentlyContinue
+        if (-not $Remaining) {
+            Remove-Item -Force $ResourcesParent -ErrorAction SilentlyContinue
+        }
     }
     if ($HasPrevRustFlags) {
         $env:RUSTFLAGS = $PrevRustFlags

@@ -210,6 +210,8 @@ pub struct StorageLayout {
     pub buffer_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub sidecar_dir: Option<PathBuf>,
+    pub screenshot_sidecar_dir: Option<PathBuf>,
+    pub hdr_master_dir: Option<PathBuf>,
     pub exports_dir: Option<PathBuf>,
     pub screenshots_root: PathBuf,
     pub custom_screenshot_dir: Option<PathBuf>,
@@ -237,6 +239,8 @@ impl StorageSettings {
                 buffer_dir: clips_root.join("buffer"),
                 cache_dir: clips_root.join(".cache"),
                 sidecar_dir: None,
+                screenshot_sidecar_dir: None,
+                hdr_master_dir: None,
                 exports_dir: None,
                 screenshots_root,
                 custom_screenshot_dir,
@@ -262,6 +266,8 @@ impl StorageSettings {
             buffer_dir: data_root.join("buffer"),
             cache_dir: data_root.join("cache"),
             sidecar_dir: Some(data_root.join("metadata")),
+            screenshot_sidecar_dir: Some(data_root.join("metadata").join("screenshots")),
+            hdr_master_dir: Some(data_root.join("hdr-masters")),
             exports_dir: Some(data_root.join("exports")),
             screenshots_root,
             custom_screenshot_dir,
@@ -376,6 +382,12 @@ impl StorageLayout {
         fs::create_dir_all(&self.clips_root)?;
         fs::create_dir_all(&self.data_root)?;
         if let Some(dir) = &self.sidecar_dir {
+            fs::create_dir_all(dir)?;
+        }
+        if let Some(dir) = &self.screenshot_sidecar_dir {
+            fs::create_dir_all(dir)?;
+        }
+        if let Some(dir) = &self.hdr_master_dir {
             fs::create_dir_all(dir)?;
         }
         if let Some(dir) = &self.custom_screenshot_dir {
@@ -539,6 +551,7 @@ pub struct StartupSettings {
     pub start_buffering_on_launch: bool,
     pub start_minimized_to_tray: bool,
     pub pause_on_battery: bool,
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for StartupSettings {
@@ -548,6 +561,7 @@ impl Default for StartupSettings {
             start_buffering_on_launch: false,
             start_minimized_to_tray: false,
             pause_on_battery: true,
+            check_updates_on_startup: false,
         }
     }
 }
@@ -1002,6 +1016,18 @@ pub const SETTINGS_HELP: &[HelpEntryDto] = &[
         tooltip: "Capture an entire monitor or a single application/game window via Windows Graphics Capture. Window mode enters zero-overhead standby when closed.",
         caption: "Window capture pauses cleanly when minimized and waits at 0% GPU/disk load until the app reopens.",
     },
+    HelpEntryDto {
+        id: "clean_clip_folder",
+        label: "Clean media folders",
+        tooltip: "Keeps only .mkv clips in the Clips folder and only SDR .png files in the Screenshots folder. Moves .bloop.json sidecars to data/metadata/ and 16-bit .hdr.png masters to data/hdr-masters/ automatically.",
+        caption: "Existing clip and screenshot sidecars/HDR masters are migrated automatically when enabled.",
+    },
+    HelpEntryDto {
+        id: "check_updates_on_startup",
+        label: "Check for updates on startup",
+        tooltip: "When enabled, checks GitHub Releases once shortly after launch. Off by default so bloop makes zero network requests unless you ask.",
+        caption: "Off by default for strict offline privacy. You can always check manually in Settings → Startup.",
+    },
 ];
 
 pub fn default_settings_path(fallback_root: &Path) -> PathBuf {
@@ -1450,5 +1476,26 @@ mod tests {
                 hwnd: Some(1234),
             })
         );
+    }
+
+    #[test]
+    fn v060_clean_screenshot_dirs_and_updater_default_off() {
+        let from_empty: AppSettings = serde_json::from_str("{}").expect("empty json");
+        assert!(!from_empty.startup.check_updates_on_startup);
+
+        let clips = PathBuf::from("D:\\Clips");
+        let data = PathBuf::from("E:\\bloop-data");
+        let layout = StorageSettings {
+            clip_folder: clips,
+            clean_clip_folder: true,
+            data_folder: Some(data.clone()),
+            ..StorageSettings::default()
+        }
+        .resolve_layout();
+        assert_eq!(
+            layout.screenshot_sidecar_dir,
+            Some(data.join("metadata").join("screenshots"))
+        );
+        assert_eq!(layout.hdr_master_dir, Some(data.join("hdr-masters")));
     }
 }

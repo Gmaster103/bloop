@@ -122,6 +122,14 @@
         <button id="btn-banner-dismiss" type="button" class="btn btn-ghost btn-xs">Dismiss</button>
       </div>
 
+      <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
+        <span id="update-banner-text"></span>
+        <div class="update-banner-actions">
+          <button id="btn-update-banner-view" type="button" class="btn btn-secondary btn-xs">View Update</button>
+          <button id="btn-update-banner-dismiss" type="button" class="btn btn-ghost btn-xs">Dismiss</button>
+        </div>
+      </div>
+
       <main class="workspace">
         <section class="library-pane" aria-label="Clip library">
           <div id="library-toolbar-wrap" class="library-toolbar-wrap hidden">
@@ -1431,13 +1439,13 @@
 
                 <label
                   class="checkbox-row"
-                  data-tooltip="Keep only .mkv clips in the Clips folder and put library.db, sidecar metadata, ring buffer, cache, default screenshots, and default exports in the Support / Data folder below."
+                  data-tooltip="Keep only .mkv clips in the Clips folder and only SDR .png files in the Screenshot folder. Stores library.db, clip & screenshot sidecars, 16-bit HDR masters, ring buffer, cache, and default exports in the Support / Data folder below."
                 >
                   <input type="checkbox" id="set-clean-clip-folder" />
-                  <span>Clean clip folder (store only .mkv clips here)</span>
+                  <span>Clean media folders (clips &amp; screenshots)</span>
                 </label>
                 <p class="setting-caption">
-                  Off by default. When enabled, new clips save flat as .mkv only while support files live in the Data folder below. Existing files are not moved.
+                  Off by default. When enabled, clips save as .mkv only and screenshots save as SDR .png only, while sidecars (.bloop.json) and 16-bit HDR masters (.hdr.png) live in the Data folder below. Existing files are migrated automatically when enabled.
                 </p>
 
                 <div id="set-data-folder-wrap" class="field-col">
@@ -1448,7 +1456,7 @@
                       type="text"
                       placeholder="Default: %LOCALAPPDATA%\bloop\data"
                       spellcheck="false"
-                      data-tooltip="Holds library.db, metadata sidecars, buffer/, cache/, and default screenshots/exports when Clean clip folder is enabled."
+                      data-tooltip="Holds library.db, metadata/ (clips & screenshots sidecars), hdr-masters/, buffer/, cache/, and default screenshots/exports when Clean media folders is enabled."
                     />
                     <button id="btn-browse-data-folder" type="button" class="btn btn-secondary">Browse…</button>
                   </div>
@@ -1698,6 +1706,40 @@
                   <input type="checkbox" id="set-pause-battery" checked />
                   <span>Pause buffering on battery</span>
                 </label>
+
+                <div class="update-section">
+                  <div class="field-row">
+                    <span class="sub-heading">Updates</span>
+                    <span id="update-current-version" class="state-pill is-idle">v0.6.0</span>
+                  </div>
+                  <label class="checkbox-row" data-tooltip="Off by default. When enabled, bloop performs a single HTTPS check against GitHub Releases after startup. No telemetry is sent.">
+                    <input type="checkbox" id="set-check-updates-startup" />
+                    <span>Check for updates on startup (opt-in)</span>
+                  </label>
+                  <div class="update-check-row">
+                    <button id="btn-check-updates" type="button" class="btn btn-secondary">Check for Updates</button>
+                    <span id="update-status-text" class="update-status-text">Offline by default. No requests are sent until you check or opt in.</span>
+                  </div>
+
+                  <div id="update-details-card" class="update-details-card hidden">
+                    <div class="update-details-header">
+                      <strong id="update-latest-title">Update available</strong>
+                      <span id="update-latest-pill" class="state-pill is-buffering"></span>
+                    </div>
+                    <pre id="update-notes-box" class="update-notes-box"></pre>
+                    <div class="update-actions-row">
+                      <button id="btn-open-release" type="button" class="btn btn-secondary">Open GitHub Release</button>
+                      <button id="btn-download-update" type="button" class="btn btn-primary">Download &amp; Verify (.exe)</button>
+                    </div>
+                    <div id="update-verified-row" class="update-verified-row hidden">
+                      <div class="update-verified-info">
+                        <span class="update-verified-badge">SHA-256 Verified</span>
+                        <span id="update-verified-hash" class="update-hash"></span>
+                      </div>
+                      <button id="btn-install-update" type="button" class="btn btn-primary">Install &amp; Restart</button>
+                    </div>
+                  </div>
+                </div>
               </section>
             </div>
           </div>

@@ -33,6 +33,9 @@ const state = {
   dataFolder: "",
   defaultDataFolder: "",
   defaultExportsDir: null,
+  appVersion: "",
+  updateInfo: null,
+  verifiedUpdate: null,
   trimDurationS: 0,
   trimStartS: 0,
   trimEndS: 0,
@@ -244,6 +247,7 @@ function defaultExportPathFor(clipPath, suffix) {
 
 async function refreshAppInfo() {
   const info = await invoke("get_app_info");
+  state.appVersion = info.version || "";
   state.libraryRoot = info.library_root;
   state.cleanClipFolder = !!info.clean_clip_folder;
   state.dataFolder = info.data_folder || "";
@@ -252,12 +256,16 @@ async function refreshAppInfo() {
   state.allowWhileBuffering = info.allow_while_buffering;
   el("library-root-text").textContent = info.library_root;
   el("library-root-pill").title = info.clean_clip_folder
-    ? `${info.library_root} (Clean mode · data in ${info.data_folder})`
+    ? `${info.library_root} (Clean media mode · data in ${info.data_folder})`
     : info.library_root;
   el("library-root-pill").dataset.tooltip = info.clean_clip_folder
-    ? `Clean mode active: only .mkv clips are stored here. Support files live in ${info.data_folder}.`
+    ? `Clean media folders active: clips (.mkv) and screenshots (SDR .png) stay clean. Sidecars & HDR masters live in ${info.data_folder}.`
     : "Active library folder holding clips, library.db, and cached proxies.";
   el("chk-allow-while-buffering").checked = info.allow_while_buffering;
+  const verEl = el("update-current-version");
+  if (verEl && state.appVersion) {
+    verEl.textContent = state.appVersion.startsWith("v") ? state.appVersion : `v${state.appVersion}`;
+  }
 }
 
 async function refreshDisplays() {
@@ -3279,6 +3287,10 @@ function populateSettingsModal() {
   el("set-start-buffer").checked = !!d.startup.start_buffering_on_launch;
   el("set-start-minimized").checked = !!d.startup.start_minimized_to_tray;
   el("set-pause-battery").checked = !!d.startup.pause_on_battery;
+  el("set-check-updates-startup").checked = !!d.startup.check_updates_on_startup;
+  if (state.updateInfo) {
+    renderUpdateDetails(state.updateInfo);
+  }
   el("set-show-capture-border").checked = d.capture?.show_capture_border ?? true;
   el("set-hide-from-capture").checked = !!d.capture?.hide_from_capture;
 
@@ -4093,6 +4105,7 @@ function collectDraftSettingsFromDom() {
     start_buffering_on_launch: el("set-start-buffer").checked,
     start_minimized_to_tray: el("set-start-minimized").checked,
     pause_on_battery: el("set-pause-battery").checked,
+    check_updates_on_startup: el("set-check-updates-startup").checked,
   };
   d.capture = {
     ...(d.capture || {}),
@@ -4586,6 +4599,134 @@ function bindSettingsEvents() {
       showToast("Cannot save settings", String(err), { error: true });
     }
   });
+
+  // Opt-in updater controls
+  el("btn-update-banner-dismiss").addEventListener("click", () => {
+    el("update-banner").classList.add("hidden");
+  });
+
+  el("btn-update-banner-view").addEventListener("click", () => {
+    el("update-banner").classList.add("hidden");
+    openSettingsModal();
+    state.activeSettingsTab = "startup";
+    document.querySelectorAll(".settings-nav-btn").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.settingsTab === "startup");
+    });
+    document.querySelectorAll(".settings-pane").forEach((pane) => {
+      pane.classList.toggle("hidden", pane.id !== "settings-tab-startup");
+    });
+    syncAudioMeter();
+  });
+
+  el("btn-check-updates").addEventListener("click", async () => {
+    const btn = el("btn-check-updates");
+    const statusText = el("update-status-text");
+    btn.disabled = true;
+    statusText.textContent = "Checking GitHub Releases…";
+    state.verifiedUpdate = null;
+    el("update-verified-row").classList.add("hidden");
+    try {
+      const info = await invoke("check_for_updates");
+      state.updateInfo = info;
+      renderUpdateDetails(info);
+      if (info.update_available) {
+        statusText.textContent = `New version ${info.latest_version} available.`;
+      } else {
+        statusText.textContent = `Up to date (${info.latest_version}).`;
+      }
+    } catch (err) {
+      statusText.textContent = String(err);
+      showToast("Update check failed", String(err), { error: true });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  el("btn-open-release").addEventListener("click", async () => {
+    const url = state.updateInfo?.release_url;
+    if (!url) return;
+    try {
+      await invoke("open_external_url", { url });
+    } catch (err) {
+      showToast("Could not open release page", String(err), { error: true });
+    }
+  });
+
+  el("btn-download-update").addEventListener("click", async () => {
+    const info = state.updateInfo;
+    if (!info || !info.installer_name || !info.installer_url || !info.sha256_url) return;
+    const btn = el("btn-download-update");
+    const statusText = el("update-status-text");
+    btn.disabled = true;
+    state.verifiedUpdate = null;
+    el("update-verified-row").classList.add("hidden");
+    statusText.textContent = `Downloading & verifying ${info.installer_name}…`;
+    try {
+      const verified = await invoke("download_and_verify_update", {
+        installerName: info.installer_name,
+        installerUrl: info.installer_url,
+        sha256Url: info.sha256_url,
+      });
+      state.verifiedUpdate = verified;
+      const shortHash = verified.sha256
+        ? `${verified.sha256.slice(0, 12)}…${verified.sha256.slice(-8)}`
+        : "";
+      el("update-verified-hash").textContent = shortHash;
+      el("update-verified-hash").title = verified.sha256 || "";
+      el("update-verified-row").classList.remove("hidden");
+      const mib = verified.bytes ? ` (${(verified.bytes / (1024 * 1024)).toFixed(1)} MiB)` : "";
+      statusText.textContent = `Verified ${info.installer_name}${mib}. Ready to install.`;
+      showToast("Update verified", "SHA-256 matches the official release checksum.");
+    } catch (err) {
+      state.verifiedUpdate = null;
+      el("update-verified-row").classList.add("hidden");
+      statusText.textContent = String(err);
+      showToast("Update download failed", String(err), { error: true });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  el("btn-install-update").addEventListener("click", async () => {
+    if (!state.verifiedUpdate) return;
+    const btn = el("btn-install-update");
+    btn.disabled = true;
+    try {
+      await invoke("install_staged_update");
+    } catch (err) {
+      btn.disabled = false;
+      showToast("Failed to launch installer", String(err), { error: true });
+    }
+  });
+}
+
+function showUpdateBanner(info) {
+  if (!info || !info.update_available) return;
+  el("update-banner-text").textContent = `bloop ${info.latest_version} is available (installed: v${info.current_version}).`;
+  el("update-banner").classList.remove("hidden");
+}
+
+function renderUpdateDetails(info) {
+  const card = el("update-details-card");
+  if (!info) {
+    card.classList.add("hidden");
+    return;
+  }
+  const hasInstaller = !!(info.installer_name && info.installer_url && info.sha256_url);
+  el("update-latest-title").textContent = info.update_available
+    ? `Update available: ${info.latest_version}`
+    : `Latest release: ${info.latest_version}`;
+  const pill = el("update-latest-pill");
+  pill.className = `state-pill ${info.update_available ? "is-buffering" : "is-idle"}`;
+  pill.textContent = info.update_available ? "New" : "Current";
+  el("update-notes-box").textContent = info.notes || "No release notes provided.";
+  const dlBtn = el("btn-download-update");
+  dlBtn.classList.toggle("hidden", !info.update_available);
+  dlBtn.disabled = !hasInstaller;
+  dlBtn.title = hasInstaller
+    ? `Download ${info.installer_name} and verify SHA-256`
+    : "This release does not include a verified NSIS installer + .sha256 asset.";
+  card.classList.remove("hidden");
 }
 
 async function init() {
@@ -4702,6 +4843,12 @@ async function init() {
     img.src = `${convertFileSrc(p.path)}?seq=${p.seq}`;
     img.classList.remove("hidden");
     el("live-preview-placeholder").classList.add("hidden");
+  });
+  await listen("update-available", (event) => {
+    const info = event.payload;
+    state.updateInfo = info;
+    renderUpdateDetails(info);
+    showUpdateBanner(info);
   });
 
   await Promise.all([refreshAppInfo(), refreshDisplays(), refreshJobs()]);
