@@ -25,6 +25,7 @@ const state = {
   outputEditedManually: false,
   jobs: [],
   displays: [],
+  capturableWindows: [],
   captureStatus: null,
   allowWhileBuffering: false,
   libraryRoot: "",
@@ -277,12 +278,128 @@ async function refreshDisplays() {
   updateTransportColorPill();
 }
 
+function isTransportWindowMode() {
+  return !!el("btn-transport-mode-window")?.classList.contains("is-active");
+}
+
+function getTransportWindowTarget() {
+  const opt = el("transport-window")?.selectedOptions?.[0];
+  if (!opt || !opt.dataset.exe) return null;
+  return {
+    kind: "window",
+    exe_name: opt.dataset.exe,
+    title_hint: opt.dataset.title || null,
+    hwnd: opt.dataset.hwnd ? Number(opt.dataset.hwnd) : null,
+  };
+}
+
+function resolveTransportDisplayId() {
+  if (isTransportWindowMode()) {
+    const opt = el("transport-window")?.selectedOptions?.[0];
+    if (opt?.dataset?.displayId !== undefined && opt.dataset.displayId !== "") {
+      return Number(opt.dataset.displayId) || 0;
+    }
+  }
+  return Number(el("transport-display").value) || 0;
+}
+
+function syncTransportTargetMode(isWindow) {
+  const btnDisp = el("btn-transport-mode-display");
+  const btnWin = el("btn-transport-mode-window");
+  const selDisp = el("transport-display");
+  const wrapWin = el("transport-window-wrap");
+  if (btnDisp) btnDisp.classList.toggle("is-active", !isWindow);
+  if (btnWin) btnWin.classList.toggle("is-active", isWindow);
+  if (selDisp) selDisp.classList.toggle("hidden", isWindow);
+  if (wrapWin) wrapWin.classList.toggle("hidden", !isWindow);
+  updateTransportColorPill();
+}
+
+async function refreshTransportWindows(selectedTarget = null) {
+  try {
+    const windows = await invoke("list_capturable_windows");
+    state.capturableWindows = Array.isArray(windows) ? windows : [];
+  } catch {
+    state.capturableWindows = [];
+  }
+  const sel = el("transport-window");
+  if (!sel) return;
+  sel.innerHTML = "";
+  let matched = false;
+  for (const w of state.capturableWindows) {
+    const opt = document.createElement("option");
+    opt.value = `${w.hwnd}`;
+    opt.dataset.exe = w.exe_name;
+    opt.dataset.title = w.title;
+    opt.dataset.hwnd = String(w.hwnd);
+    opt.dataset.displayId = String(w.display_id);
+    opt.dataset.w = String(w.width);
+    opt.dataset.h = String(w.height);
+    opt.textContent = w.label;
+    if (
+      selectedTarget &&
+      selectedTarget.kind === "window" &&
+      ((selectedTarget.hwnd && selectedTarget.hwnd === w.hwnd) ||
+        (!matched &&
+          selectedTarget.exe_name &&
+          selectedTarget.exe_name.toLowerCase() === w.exe_name.toLowerCase()))
+    ) {
+      opt.selected = true;
+      matched = true;
+    }
+    sel.appendChild(opt);
+  }
+  if (selectedTarget && selectedTarget.kind === "window" && !matched && selectedTarget.exe_name) {
+    const opt = document.createElement("option");
+    opt.value = "saved";
+    opt.dataset.exe = selectedTarget.exe_name;
+    opt.dataset.title = selectedTarget.title_hint || "";
+    opt.dataset.hwnd = selectedTarget.hwnd ? String(selectedTarget.hwnd) : "";
+    opt.dataset.displayId = "";
+    opt.textContent = `${selectedTarget.exe_name} (standby)`;
+    opt.selected = true;
+    sel.insertBefore(opt, sel.firstChild);
+  }
+  if (sel.options.length === 0) {
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "No open windows";
+    sel.appendChild(empty);
+  }
+  updateTransportColorPill();
+}
+
 function updateTransportColorPill() {
   const pill = el("transport-color-pill");
   const active = state.captureStatus && state.captureStatus.state !== "idle";
   if (active) {
     pill.textContent = state.captureStatus.color_label;
     pill.classList.toggle("is-hdr", !!state.captureStatus.is_hdr);
+    return;
+  }
+  if (isTransportWindowMode()) {
+    const opt = el("transport-window")?.selectedOptions?.[0];
+    if (!opt || !opt.dataset.exe) {
+      pill.textContent = "No window";
+      pill.classList.remove("is-hdr");
+      return;
+    }
+    if (opt.dataset.displayId === undefined || opt.dataset.displayId === "") {
+      pill.textContent = "Standby";
+      pill.classList.remove("is-hdr");
+      return;
+    }
+    const winDispId = Number(opt.dataset.displayId);
+    const d = state.displays.find((item) => item.id === winDispId) || state.displays[0];
+    if (!d) {
+      pill.textContent = "Window";
+      pill.classList.remove("is-hdr");
+      return;
+    }
+    pill.textContent = d.is_hdr
+      ? `HDR · PQ · ${d.peak_nits ? `${Math.round(d.peak_nits)} nits` : "BT.2020"}`
+      : "SDR · sRGB";
+    pill.classList.toggle("is-hdr", d.is_hdr);
     return;
   }
   const chosenId = Number(el("transport-display").value);
@@ -1762,6 +1879,21 @@ function applyJobsSnapshot(jobs) {
       }
 
       top.appendChild(title);
+      if (job.status === "done" && job.used_gpu !== null && job.used_gpu !== undefined) {
+        const accelBadge = document.createElement("span");
+        accelBadge.className = `queue-accel-badge ${job.used_gpu ? "is-gpu" : "is-cpu"}`;
+        if (job.used_gpu) {
+          accelBadge.textContent = "GPU";
+          accelBadge.title = "Accelerated with GPU (Vulkan libplacebo / hardware H.264).";
+        } else if (job.fallback_reason) {
+          accelBadge.textContent = "CPU fallback";
+          accelBadge.title = `Fell back to CPU: ${job.fallback_reason}`;
+        } else {
+          accelBadge.textContent = "CPU";
+          accelBadge.title = "Rendered on CPU.";
+        }
+        top.appendChild(accelBadge);
+      }
       top.appendChild(status);
       item.appendChild(top);
 
@@ -1857,6 +1989,9 @@ function applyCaptureStatus(status) {
   } else if (status.state === "recording") {
     pill.classList.add("is-recording");
     pill.textContent = "Recording";
+  } else if (status.state === "waiting_for_window") {
+    pill.classList.add("is-waiting");
+    pill.textContent = status.waiting_exe ? `Waiting: ${status.waiting_exe}` : "Waiting for window";
   } else if (status.state === "failed") {
     pill.classList.add("is-failed");
     pill.textContent = "Error";
@@ -1865,16 +2000,22 @@ function applyCaptureStatus(status) {
     pill.textContent = "Idle";
   }
 
-  const active = status.state === "buffering" || status.state === "recording";
-  const bufferLabel = active ? "Stop Buffer" : "Start Buffer";
+  const buffering = status.state === "buffering" || status.state === "recording";
+  const waiting = status.state === "waiting_for_window";
+  const active = buffering || waiting;
+  const bufferLabel = waiting ? "Stop Waiting" : buffering ? "Stop Buffer" : "Start Buffer";
   el("btn-toggle-buffer").textContent = bufferLabel;
   el("btn-empty-buffer").textContent = bufferLabel;
-  el("btn-save-clip").disabled = !active;
-  el("btn-toggle-rec").disabled = !active;
+  el("btn-save-clip").disabled = !buffering;
+  el("btn-toggle-rec").disabled = !buffering;
   const recKey = hotkeyOrDash(currentHotkeys().toggle_recording);
   el("btn-toggle-rec").textContent =
     status.state === "recording" ? `Finish Rec (${recKey})` : `Record (${recKey})`;
   el("transport-display").disabled = active;
+  if (el("btn-transport-mode-display")) el("btn-transport-mode-display").disabled = active;
+  if (el("btn-transport-mode-window")) el("btn-transport-mode-window").disabled = active;
+  if (el("transport-window")) el("transport-window").disabled = active;
+  if (el("btn-transport-window-refresh")) el("btn-transport-window-refresh").disabled = active;
   if (active && state.displays.some((d) => d.id === status.display_id)) {
     el("transport-display").value = String(status.display_id);
   }
@@ -1898,9 +2039,13 @@ function applyCaptureStatus(status) {
   const counters = el("transport-counters");
   if (status.error) {
     counters.textContent = status.error;
-  } else if (active) {
+  } else if (waiting) {
+    counters.textContent = status.waiting_exe
+      ? `Waiting for ${status.waiting_exe}… (0% GPU/disk)`
+      : "Waiting for window…";
+  } else if (buffering) {
     const dropped = status.dropped_cap + status.dropped_stall;
-    counters.textContent = `${status.encoder || "nvenc"} · cap ${status.captured} · enc ${status.delivered} · drop ${dropped}`;
+    counters.textContent = `${status.encoder || "hw"} · cap ${status.captured} · enc ${status.delivered} · drop ${dropped}`;
   } else {
     counters.textContent = "Ready";
   }
@@ -2391,10 +2536,61 @@ function bindEvents() {
     }
   });
 
+  el("btn-transport-mode-display").addEventListener("click", async () => {
+    if (!isTransportWindowMode()) return;
+    syncTransportTargetMode(false);
+    const displayId = Number(el("transport-display").value) || 0;
+    try {
+      const snap = await invoke("set_active_capture_target", {
+        target: { kind: "display", display_id: displayId },
+      });
+      applySettingsSnapshot(snap);
+    } catch (err) {
+      showToast("Target switch failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-transport-mode-window").addEventListener("click", async () => {
+    if (isTransportWindowMode()) return;
+    const s = state.settingsSnapshot?.settings;
+    const prof = s?.profiles?.find((p) => p.id === s.active_profile_id) || s?.profiles?.[0];
+    const savedTarget =
+      prof?.capture_target && prof.capture_target.kind === "window" ? prof.capture_target : null;
+    syncTransportTargetMode(true);
+    await refreshTransportWindows(savedTarget);
+    const target = getTransportWindowTarget();
+    if (target) {
+      try {
+        const snap = await invoke("set_active_capture_target", { target });
+        applySettingsSnapshot(snap);
+      } catch (err) {
+        showToast("Target switch failed", String(err), { error: true });
+      }
+    }
+  });
+
+  el("transport-window").addEventListener("change", async () => {
+    updateTransportColorPill();
+    const target = getTransportWindowTarget();
+    if (!target) return;
+    try {
+      const snap = await invoke("set_active_capture_target", { target });
+      applySettingsSnapshot(snap);
+    } catch (err) {
+      showToast("Window switch failed", String(err), { error: true });
+    }
+  });
+
+  el("btn-transport-window-refresh").addEventListener("click", async () => {
+    await refreshTransportWindows(getTransportWindowTarget());
+  });
+
   el("btn-toggle-buffer").addEventListener("click", async () => {
     const active =
       state.captureStatus &&
-      (state.captureStatus.state === "buffering" || state.captureStatus.state === "recording");
+      (state.captureStatus.state === "buffering" ||
+        state.captureStatus.state === "recording" ||
+        state.captureStatus.state === "waiting_for_window");
     try {
       if (active) {
         const status = await invoke("capture_stop");
@@ -2402,8 +2598,32 @@ function bindEvents() {
       } else {
         const s = state.settingsSnapshot?.settings;
         const prof = s?.profiles?.find((p) => p.id === s.active_profile_id) || s?.profiles?.[0];
+        let resolvedTarget;
+        if (isTransportWindowMode()) {
+          resolvedTarget =
+            getTransportWindowTarget() ||
+            (prof?.capture_target && prof.capture_target.kind === "window"
+              ? prof.capture_target
+              : null);
+          if (!resolvedTarget) {
+            showToast(
+              "Select a window",
+              "Choose an open window before starting Window capture.",
+              { error: true }
+            );
+            return;
+          }
+        } else {
+          resolvedTarget = {
+            kind: "display",
+            display_id: Number(el("transport-display").value) || 0,
+          };
+        }
         const config = {
-          display_id: Number(el("transport-display").value) || 0,
+          display_id: resolveTransportDisplayId(),
+          capture_target: resolvedTarget,
+          resolution_scale: prof?.resolution_scale ?? 1.0,
+          encoder_load: prof?.encoder_load ?? "balanced",
           replay_s: Number(el("transport-replay-s").value) || 45,
           cap_fps: prof?.cap_fps ?? null,
           audio_system: el("transport-audio-system").checked,
@@ -2451,7 +2671,7 @@ function bindEvents() {
   });
 
   el("btn-screenshot-full").addEventListener("click", async () => {
-    const displayId = Number(el("transport-display").value) || 0;
+    const displayId = resolveTransportDisplayId();
     try {
       await invoke("take_screenshot_full", { displayId });
     } catch (err) {
@@ -2460,7 +2680,7 @@ function bindEvents() {
   });
 
   el("btn-screenshot-region").addEventListener("click", async () => {
-    const displayId = Number(el("transport-display").value) || 0;
+    const displayId = resolveTransportDisplayId();
     try {
       await invoke("start_region_screenshot", { displayId });
     } catch (err) {
@@ -2884,6 +3104,12 @@ function applySettingsSnapshot(snapshot) {
       if (state.displays.some((d) => d.id === active.display_id)) {
         el("transport-display").value = String(active.display_id);
       }
+      if (active.capture_target && active.capture_target.kind === "window") {
+        syncTransportTargetMode(true);
+        refreshTransportWindows(active.capture_target);
+      } else {
+        syncTransportTargetMode(false);
+      }
       const replaySelect = el("transport-replay-s");
       if (!Array.from(replaySelect.options).some((o) => Number(o.value) === active.replay_length_s)) {
         const opt = document.createElement("option");
@@ -3022,6 +3248,7 @@ function populateSettingsModal() {
   }
   el("set-tiktok-reframe").value = d.exports.tiktok_reframe || "centre_crop";
   el("set-tonemap-curve").value = d.exports.default_tonemap_curve || "hable";
+  el("set-export-accel").value = d.exports.export_acceleration || "auto";
   const mib = 1024 * 1024;
   el("set-cap-free").value = String(Math.round((d.exports.upload_caps.free_bytes || 10 * mib) / mib));
   el("set-cap-nitro-basic").value = String(
@@ -3067,6 +3294,116 @@ function populateSettingsModal() {
   pwrPill.textContent = pwr === "ac" ? "AC Mains" : pwr === "battery" ? "Battery" : "Unknown";
 }
 
+function calcScaledDims(srcW, srcH, scale) {
+  const ew = Math.max(2, srcW & ~1);
+  const eh = Math.max(2, srcH & ~1);
+  const s = Number.isFinite(scale) ? Math.max(0.5, Math.min(1, scale)) : 1;
+  if (Math.abs(s - 1) < 0.001) return [ew, eh];
+  const minW = Math.min(320, ew);
+  const minH = Math.min(180, eh);
+  const w = Math.max(minW, Math.min(ew, Math.round(srcW * s) & ~1));
+  const h = Math.max(minH, Math.min(eh, Math.round(srcH * s) & ~1));
+  return [w, h];
+}
+
+function updateResolutionScalePreview() {
+  const previewEl = el("prof-res-preview");
+  if (!previewEl) return;
+  const scale = Number(el("prof-res-scale").value) || 1;
+  const isWinMode = el("btn-prof-target-window").classList.contains("is-active");
+  let srcW = 0;
+  let srcH = 0;
+  if (isWinMode) {
+    const winSel = el("prof-window");
+    const opt = winSel?.selectedOptions?.[0];
+    if (opt?.dataset?.w && opt?.dataset?.h) {
+      srcW = Number(opt.dataset.w);
+      srcH = Number(opt.dataset.h);
+    }
+  } else {
+    const dispId = Number(el("prof-display").value) || 0;
+    const disp = state.displays.find((d) => d.id === dispId);
+    if (disp) {
+      srcW = disp.width;
+      srcH = disp.height;
+    }
+  }
+  if (srcW > 0 && srcH > 0) {
+    const [dw, dh] = calcScaledDims(srcW, srcH, scale);
+    previewEl.textContent =
+      scale >= 0.999 ? `Native: ${dw}×${dh}` : `${srcW}×${srcH} → ${dw}×${dh}`;
+  } else {
+    previewEl.textContent = scale >= 0.999 ? "Output matches source resolution." : `Scaled to ${Math.round(scale * 100)}%.`;
+  }
+}
+
+function syncCaptureTargetUi(isWindow) {
+  el("btn-prof-target-display").classList.toggle("is-active", !isWindow);
+  el("btn-prof-target-window").classList.toggle("is-active", isWindow);
+  el("prof-display-row").classList.toggle("hidden", isWindow);
+  el("prof-window-row").classList.toggle("hidden", !isWindow);
+  updateResolutionScalePreview();
+}
+
+async function refreshCapturableWindows(selectedTarget = null) {
+  try {
+    const windows = await invoke("list_capturable_windows");
+    state.capturableWindows = Array.isArray(windows) ? windows : [];
+  } catch {
+    state.capturableWindows = [];
+  }
+  const sel = el("prof-window");
+  if (!sel) return;
+  sel.innerHTML = "";
+  const hint = el("prof-window-hint");
+  let matched = false;
+  for (const w of state.capturableWindows) {
+    const opt = document.createElement("option");
+    opt.value = `${w.hwnd}`;
+    opt.dataset.exe = w.exe_name;
+    opt.dataset.title = w.title;
+    opt.dataset.hwnd = String(w.hwnd);
+    opt.dataset.w = String(w.width);
+    opt.dataset.h = String(w.height);
+    opt.textContent = w.label;
+    if (
+      selectedTarget &&
+      selectedTarget.kind === "window" &&
+      ((selectedTarget.hwnd && selectedTarget.hwnd === w.hwnd) ||
+        (!matched &&
+          selectedTarget.exe_name &&
+          selectedTarget.exe_name.toLowerCase() === w.exe_name.toLowerCase()))
+    ) {
+      opt.selected = true;
+      matched = true;
+    }
+    sel.appendChild(opt);
+  }
+  if (selectedTarget && selectedTarget.kind === "window" && !matched && selectedTarget.exe_name) {
+    const opt = document.createElement("option");
+    opt.value = "saved";
+    opt.dataset.exe = selectedTarget.exe_name;
+    opt.dataset.title = selectedTarget.title_hint || "";
+    opt.dataset.hwnd = selectedTarget.hwnd ? String(selectedTarget.hwnd) : "";
+    opt.textContent = `${selectedTarget.exe_name} (not currently open — standby)`;
+    opt.selected = true;
+    sel.insertBefore(opt, sel.firstChild);
+  }
+  if (sel.options.length === 0) {
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "No capturable windows found";
+    sel.appendChild(empty);
+  }
+  if (hint) {
+    hint.textContent =
+      selectedTarget && selectedTarget.kind === "window" && !matched && selectedTarget.exe_name
+        ? `Saved target "${selectedTarget.exe_name}" is closed — buffering will wait in zero-overhead standby.`
+        : "Window capture enters zero-overhead standby until the target app opens.";
+  }
+  updateResolutionScalePreview();
+}
+
 function loadEditingProfileFields() {
   const d = state.draftSettings;
   if (!d) return;
@@ -3074,6 +3411,9 @@ function loadEditingProfileFields() {
   if (!p) return;
   el("prof-name").value = p.name;
   el("prof-display").value = String(p.display_id);
+  const isWinTarget = p.capture_target && p.capture_target.kind === "window";
+  syncCaptureTargetUi(!!isWinTarget);
+  refreshCapturableWindows(p.capture_target || null);
   el("prof-replay-s").value = String(p.replay_length_s);
   el("prof-replay-val").textContent = `${p.replay_length_s}s`;
   el("prof-replay-caption").textContent = replayLatencyNote(p.replay_length_s);
@@ -3081,6 +3421,15 @@ function loadEditingProfileFields() {
   el("prof-bitrate-mbps").value = String(p.bitrate_mbps);
   el("prof-cap-fps").value = p.cap_fps ? String(p.cap_fps) : "";
   el("prof-codec").value = p.codec_preference || "auto";
+  const scaleStr =
+    p.resolution_scale !== undefined && p.resolution_scale <= 0.55
+      ? "0.5"
+      : p.resolution_scale !== undefined && p.resolution_scale <= 0.8
+        ? "0.75"
+        : "1";
+  el("prof-res-scale").value = scaleStr;
+  el("prof-encoder-load").value = p.encoder_load || "balanced";
+  updateResolutionScalePreview();
   el("prof-audio-mode").value = p.audio_mode || "simple";
   el("prof-audio-system").checked = !!p.audio_system;
   el("prof-audio-mic").checked = !!p.audio_mic;
@@ -3106,6 +3455,22 @@ function commitEditingProfileFields() {
   if (!p) return;
   p.name = el("prof-name").value.trim() || p.name;
   p.display_id = Number(el("prof-display").value) || 0;
+  const isWinTarget = el("btn-prof-target-window").classList.contains("is-active");
+  if (isWinTarget) {
+    const opt = el("prof-window")?.selectedOptions?.[0];
+    if (opt && opt.dataset.exe) {
+      p.capture_target = {
+        kind: "window",
+        exe_name: opt.dataset.exe,
+        title_hint: opt.dataset.title || null,
+        hwnd: opt.dataset.hwnd ? Number(opt.dataset.hwnd) : null,
+      };
+    }
+  } else {
+    p.capture_target = { kind: "display", display_id: p.display_id };
+  }
+  p.resolution_scale = Number(el("prof-res-scale").value) || 1.0;
+  p.encoder_load = el("prof-encoder-load").value || "balanced";
   p.replay_length_s = Number(el("prof-replay-s").value) || 45;
   p.keyframe_interval_s = Number(el("prof-keyframe-s").value) || 1;
   p.bitrate_mbps = Number(el("prof-bitrate-mbps").value) || 40;
@@ -3694,6 +4059,7 @@ function collectDraftSettingsFromDom() {
   d.exports.default_discord_plan = el("set-discord-plan").value;
   d.exports.tiktok_reframe = el("set-tiktok-reframe").value;
   d.exports.default_tonemap_curve = el("set-tonemap-curve").value;
+  d.exports.export_acceleration = el("set-export-accel").value || "auto";
   d.exports.upload_caps.free_bytes = Math.max(1, Number(el("set-cap-free").value) || 10) * mib;
   d.exports.upload_caps.nitro_basic_bytes =
     Math.max(1, Number(el("set-cap-nitro-basic").value) || 50) * mib;
@@ -4004,6 +4370,29 @@ function bindSettingsEvents() {
     state.editingProfileId = d.profiles[0].id;
     populateSettingsModal();
   });
+
+  el("btn-prof-target-display").addEventListener("click", () => {
+    syncCaptureTargetUi(false);
+  });
+  el("btn-prof-target-window").addEventListener("click", () => {
+    syncCaptureTargetUi(true);
+    refreshCapturableWindows();
+  });
+  el("btn-prof-window-refresh").addEventListener("click", () => {
+    const opt = el("prof-window")?.selectedOptions?.[0];
+    const current = opt?.dataset?.exe
+      ? {
+          kind: "window",
+          exe_name: opt.dataset.exe,
+          title_hint: opt.dataset.title || null,
+          hwnd: opt.dataset.hwnd ? Number(opt.dataset.hwnd) : null,
+        }
+      : null;
+    refreshCapturableWindows(current);
+  });
+  el("prof-window").addEventListener("change", updateResolutionScalePreview);
+  el("prof-display").addEventListener("change", updateResolutionScalePreview);
+  el("prof-res-scale").addEventListener("change", updateResolutionScalePreview);
 
   el("btn-browse-clip-folder").addEventListener("click", async () => {
     const picked = await invoke("pick_folder", {

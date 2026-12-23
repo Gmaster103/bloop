@@ -174,6 +174,7 @@ pub fn run(initial_root: PathBuf) {
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::list_displays,
+            commands::list_capturable_windows,
             commands::set_library_root,
             commands::pick_library_folder,
             commands::scan_library,
@@ -218,6 +219,7 @@ pub fn run(initial_root: PathBuf) {
             commands::save_settings,
             commands::set_active_profile,
             commands::set_active_display,
+            commands::set_active_capture_target,
             commands::prune_proxies_now,
             commands::export_hotkeys_file,
             commands::import_hotkeys_file,

@@ -8,7 +8,8 @@ use std::thread::{self, JoinHandle};
 
 use crate::preset::ExportPreset;
 use crate::runner::{
-    export_clip_range_with_progress, extract_poster, generate_proxy_with_progress, JobProgress,
+    export_clip_range_with_options, extract_poster_with_accel, generate_proxy_with_options,
+    ExportAcceleration, JobProgress,
 };
 use crate::tonemap::TonemapConfig;
 use crate::trim::{trim_clip_with_options, TrimMode, TrimRange};
@@ -99,12 +100,14 @@ struct QueueState {
     next_id: u64,
     buffer_active: bool,
     allow_while_buffering: bool,
+    acceleration: ExportAcceleration,
     stop: bool,
     running_input: Option<PathBuf>,
     exports: VecDeque<QueuedJob>,
     proxies: VecDeque<QueuedJob>,
     statuses: HashMap<JobId, JobStatus>,
     progress: HashMap<JobId, JobProgress>,
+    accel_meta: HashMap<JobId, (bool, Option<String>)>,
     on_change: Option<StatusListener>,
     on_progress: Option<ProgressListener>,
 }
@@ -123,12 +126,14 @@ impl ExportQueue {
                 next_id: 1,
                 buffer_active: false,
                 allow_while_buffering,
+                acceleration: ExportAcceleration::Auto,
                 stop: false,
                 running_input: None,
                 exports: VecDeque::new(),
                 proxies: VecDeque::new(),
                 statuses: HashMap::new(),
                 progress: HashMap::new(),
+                accel_meta: HashMap::new(),
                 on_change: None,
                 on_progress: None,
             }),
@@ -214,6 +219,27 @@ impl ExportQueue {
             (listener, updates)
         };
         notify_listener(listener.as_ref(), &updates);
+    }
+
+    /// Update the GPU/CPU acceleration mode used for newly started jobs.
+    pub fn set_acceleration(&self, acceleration: ExportAcceleration) {
+        let (lock, _) = &*self.inner;
+        let mut state = lock.lock().expect("queue lock");
+        state.acceleration = acceleration;
+    }
+
+    /// Read the currently configured GPU/CPU acceleration mode.
+    pub fn acceleration(&self) -> ExportAcceleration {
+        let (lock, _) = &*self.inner;
+        let state = lock.lock().expect("queue lock");
+        state.acceleration
+    }
+
+    /// Return `(used_gpu, fallback_reason)` recorded when `id` completed, if any.
+    pub fn job_accel_meta(&self, id: JobId) -> Option<(bool, Option<String>)> {
+        let (lock, _) = &*self.inner;
+        let state = lock.lock().expect("queue lock");
+        state.accel_meta.get(&id).cloned()
     }
 
     /// Queue a job and return its [`JobId`].
@@ -362,7 +388,7 @@ fn refresh_paused_statuses(state: &mut QueueState) -> Vec<(JobId, JobStatus)> {
 fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
     let (lock, cv) = &*shared;
     loop {
-        let (job, listener_on_start) = {
+        let (job, accel, listener_on_start) = {
             let mut state = lock.lock().expect("queue lock");
             loop {
                 if state.stop {
@@ -379,7 +405,8 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
                     state.running_input = Some(next.kind.input_path().to_path_buf());
                     state.statuses.insert(next.id, JobStatus::Running);
                     let listener = state.on_change.clone();
-                    break (next, listener);
+                    let accel = state.acceleration;
+                    break (next, accel, listener);
                 }
                 if has_work && blocked {
                     let updates = refresh_paused_statuses(&mut state);
@@ -413,13 +440,14 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
             }
         };
 
+        let mut accel_meta: Option<(bool, Option<String>)> = None;
         let outcome = match job.kind {
             ExportJobKind::Poster {
                 input,
                 output,
                 is_hdr,
                 tonemap,
-            } => extract_poster(&input, &output, is_hdr, &tonemap)
+            } => extract_poster_with_accel(&input, &output, is_hdr, &tonemap, accel)
                 .map(JobStatus::Done)
                 .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
             ExportJobKind::Proxy {
@@ -427,28 +455,36 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
                 output,
                 is_hdr,
                 tonemap,
-            } => generate_proxy_with_progress(
+            } => generate_proxy_with_options(
                 &input,
                 &output,
                 is_hdr,
                 &tonemap,
+                accel,
                 Some(&on_progress_cb),
             )
-            .map(JobStatus::Done)
+            .map(|(path, used_gpu, fallback_reason)| {
+                accel_meta = Some((used_gpu, fallback_reason));
+                JobStatus::Done(path)
+            })
             .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
             ExportJobKind::Export {
                 input,
                 output,
                 preset,
                 range,
-            } => export_clip_range_with_progress(
+            } => export_clip_range_with_options(
                 &input,
                 &output,
                 &preset,
                 range,
+                accel,
                 Some(&on_progress_cb),
             )
-            .map(|r| JobStatus::Done(r.path))
+            .map(|r| {
+                accel_meta = Some((r.used_gpu, r.fallback_reason));
+                JobStatus::Done(r.path)
+            })
             .unwrap_or_else(|e| JobStatus::Failed(e.to_string())),
             ExportJobKind::Trim {
                 input,
@@ -472,6 +508,9 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
             let mut state = lock.lock().expect("queue lock");
             state.running_input = None;
             state.progress.remove(&job_id);
+            if let Some(meta) = accel_meta {
+                state.accel_meta.insert(job.id, meta);
+            }
             state.statuses.insert(job.id, outcome.clone());
             let listener = state.on_change.clone();
             cv.notify_all();

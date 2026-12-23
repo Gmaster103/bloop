@@ -263,6 +263,7 @@ fn config(dir: PathBuf, replay_ns: i64) -> PipelineConfig {
         record_preroll: false,
         merge_audio_tracks: false,
         audio_stem_gains: Vec::new(),
+        encoder_load: bloop_core::encode::EncoderLoad::Balanced,
     }
 }
 

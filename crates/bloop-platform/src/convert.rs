@@ -19,18 +19,19 @@ use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::{RECT, TRUE};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Buffer, ID3D11ComputeShader, ID3D11Resource, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11UnorderedAccessView, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC,
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEX2D_UAV, D3D11_TEX2D_VPIV, D3D11_TEXTURE2D_DESC,
-    D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    ID3D11Buffer, ID3D11ComputeShader, ID3D11Resource, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView, ID3D11VideoContext,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
+    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+    D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_UAV, D3D11_TEX2D_VPIV,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_UAV_DIMENSION_TEXTURE2D,
+    D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -143,6 +144,28 @@ fn range(format: GpuFormat) -> Range {
     }
 }
 
+/// Compute even-aligned output dimensions for GPU `resolution_scale` (`0.5..=1.0`).
+///
+/// Never upscales above the even-aligned source size and floors at `320x180`
+/// (or the source size when the source itself is smaller).
+pub fn scaled_dimensions(src_w: u32, src_h: u32, scale: f32) -> (u32, u32) {
+    let ew = (src_w & !1).max(2);
+    let eh = (src_h & !1).max(2);
+    let s = if scale.is_finite() {
+        scale.clamp(0.5, 1.0)
+    } else {
+        1.0
+    };
+    if (s - 1.0).abs() < 0.001 {
+        return (ew, eh);
+    }
+    let min_w = 320u32.min(ew);
+    let min_h = 180u32.min(eh);
+    let w = (((src_w as f32 * s).round() as u32) & !1).clamp(min_w, ew);
+    let h = (((src_h as f32 * s).round() as u32) & !1).clamp(min_h, eh);
+    (w.max(2), h.max(2))
+}
+
 /// What the shaders are told about one conversion.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -158,7 +181,8 @@ struct Params {
     chroma_scale: f32,
     word_scale: f32,
     peak_nits: f32,
-    pad2: [f32; 2],
+    src_width: u32,
+    src_height: u32,
 }
 
 /// A converted 4:2:0 GPU surface produced by [`Converter::convert`].
@@ -204,7 +228,13 @@ struct SdrVideoProcessor {
 }
 
 impl SdrVideoProcessor {
-    fn try_create(device: &DeviceHandle, width: u32, height: u32) -> Option<Self> {
+    fn try_create(
+        device: &DeviceHandle,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+    ) -> Option<Self> {
         let video_device: ID3D11VideoDevice = device.d3d_device().cast().ok()?;
         let video_context: ID3D11VideoContext = device.context().cast().ok()?;
         let video_context1: ID3D11VideoContext1 = device.context().cast().ok()?;
@@ -212,11 +242,11 @@ impl SdrVideoProcessor {
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: Default::default(),
-            InputWidth: width,
-            InputHeight: height,
+            InputWidth: src_width,
+            InputHeight: src_height,
             OutputFrameRate: Default::default(),
-            OutputWidth: width,
-            OutputHeight: height,
+            OutputWidth: dst_width,
+            OutputHeight: dst_height,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
 
@@ -238,15 +268,21 @@ impl SdrVideoProcessor {
             );
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
-            let rect = RECT {
+            let src_rect = RECT {
                 left: 0,
                 top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                right: src_width as i32,
+                bottom: src_height as i32,
             };
-            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, TRUE, Some(&rect));
-            video_context.VideoProcessorSetStreamDestRect(&processor, 0, TRUE, Some(&rect));
-            video_context.VideoProcessorSetOutputTargetRect(&processor, TRUE, Some(&rect));
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: dst_width as i32,
+                bottom: dst_height as i32,
+            };
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, TRUE, Some(&src_rect));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, TRUE, Some(&dst_rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, TRUE, Some(&dst_rect));
 
             Some(Self {
                 video_device,
@@ -330,9 +366,12 @@ pub struct Converter {
     health_shader: ID3D11ComputeShader,
     preview_shader: ID3D11ComputeShader,
     params: ID3D11Buffer,
+    linear_sampler: ID3D11SamplerState,
     sdr_vp: Option<SdrVideoProcessor>,
     input: DxgiInput,
     format: GpuFormat,
+    src_width: u32,
+    src_height: u32,
     width: u32,
     height: u32,
     output_pool: Vec<OutputSlot>,
@@ -372,10 +411,35 @@ impl Converter {
         height: u32,
         peak_nits: f32,
     ) -> Result<Self, PlatformError> {
-        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        Self::new_scaled(device, input, format, width, height, width, height, peak_nits)
+    }
+
+    /// Build a converter that optionally downscales `(src_width, src_height)` to
+    /// `(dst_width, dst_height)` on the GPU (VideoProcessor for SDR, linear-scRGB
+    /// bilinear sampling before PQ/4:2:0 for HDR).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_scaled(
+        device: &DeviceHandle,
+        input: DxgiInput,
+        format: GpuFormat,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+        peak_nits: f32,
+    ) -> Result<Self, PlatformError> {
+        if dst_width == 0
+            || dst_height == 0
+            || src_width == 0
+            || src_height == 0
+            || !dst_width.is_multiple_of(2)
+            || !dst_height.is_multiple_of(2)
+        {
             return Err(PlatformError::ConversionUnavailable);
         }
 
+        let width = dst_width;
+        let height = dst_height;
         let d3d = device.d3d_device();
         let convert_bytecode = compile(SHADER_HLSL, "Convert", "cs_5_0")?;
         let health_bytecode = compile(SHADER_HLSL, "Health", "cs_5_0")?;
@@ -392,6 +456,25 @@ impl Converter {
             d3d.CreateComputeShader(&health_bytecode, None, Some(&mut health_shader))
                 .map_err(PlatformError::Win)?;
             d3d.CreateComputeShader(&preview_bytecode, None, Some(&mut preview_shader))
+                .map_err(PlatformError::Win)?;
+        }
+
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut linear_sampler: Option<ID3D11SamplerState> = None;
+        // SAFETY: `sampler_desc` is complete and `linear_sampler` is a valid out-parameter.
+        unsafe {
+            d3d.CreateSamplerState(&sampler_desc, Some(&mut linear_sampler))
                 .map_err(PlatformError::Win)?;
         }
 
@@ -412,7 +495,8 @@ impl Converter {
             chroma_scale: range.chroma.1,
             word_scale: range.word,
             peak_nits: safe_peak,
-            pad2: [0.0; 2],
+            src_width,
+            src_height,
         };
         let buffer_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<Params>() as u32,
@@ -436,13 +520,15 @@ impl Converter {
         }
 
         // Use the hardware VideoProcessor for SDR BGRA -> NV12 when dimensions
-        // are >= 64x64 so SDR conversion runs on the Video engine instead of 3D.
+        // are >= 64x64 so SDR conversion/scaling runs on the Video engine instead of 3D.
         let sdr_vp = if input == DxgiInput::SrgbBgra
             && format == GpuFormat::Nv12
+            && src_width >= 64
+            && src_height >= 64
             && width >= 64
             && height >= 64
         {
-            SdrVideoProcessor::try_create(device, width, height)
+            SdrVideoProcessor::try_create(device, src_width, src_height, width, height)
         } else {
             None
         };
@@ -476,9 +562,12 @@ impl Converter {
             health_shader: health_shader.ok_or(PlatformError::ConversionUnavailable)?,
             preview_shader: preview_shader.ok_or(PlatformError::ConversionUnavailable)?,
             params: constant.ok_or(PlatformError::ConversionUnavailable)?,
+            linear_sampler: linear_sampler.ok_or(PlatformError::ConversionUnavailable)?,
             sdr_vp,
             input,
             format,
+            src_width,
+            src_height,
             width,
             height,
             output_pool: vec![first_slot],
@@ -493,6 +582,11 @@ impl Converter {
             preview_write_idx: 0,
             preview_pending: [false, false],
         })
+    }
+
+    /// Output dimensions `(dst_width, dst_height)` produced by this converter.
+    pub fn output_size(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
     /// Whether this converter uses the hardware `ID3D11VideoProcessor` path.
@@ -532,6 +626,7 @@ impl Converter {
             context.CSSetShader(&self.convert, None);
             context.CSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
             context.CSSetShaderResources(0, Some(&[Some(view.clone())]));
+            context.CSSetSamplers(0, Some(&[Some(self.linear_sampler.clone())]));
             context.CSSetUnorderedAccessViews(0, 2, Some(planes.as_ptr()), None);
             context.Dispatch(
                 self.width.div_ceil(2).div_ceil(THREADS),
@@ -539,6 +634,7 @@ impl Converter {
                 1,
             );
             context.CSSetUnorderedAccessViews(0, 2, Some([None, None].as_ptr()), None);
+            context.CSSetSamplers(0, Some(&[None]));
             context.CSSetShaderResources(0, Some(&[None]));
             context.CSSetConstantBuffers(0, Some(&[None]));
             context.CSSetShader(None, None);
@@ -743,8 +839,8 @@ impl Converter {
         unsafe { source.GetDesc(&mut desc) };
 
         if desc.Format != self.input.format()
-            || desc.Width < self.width
-            || desc.Height < self.height
+            || desc.Width < self.src_width
+            || desc.Height < self.src_height
         {
             return Err(PlatformError::WrongSourceFormat);
         }
@@ -767,10 +863,12 @@ cbuffer Params : register(b0)
     float chromaScale;
     float wordScale;
     float peakNits;
-    float2 pad2;
+    uint srcWidth;
+    uint srcHeight;
 };
 
 Texture2D<float4> Source : register(t0);
+SamplerState LinearClamp : register(s0);
 RWTexture2D<float> Luma : register(u0);
 RWTexture2D<float2> Chroma : register(u1);
 RWTexture2D<float4> HealthTarget : register(u2);
@@ -826,6 +924,19 @@ float2 EncodeChromaPair(float3 rgb, float3 k)
         EncodeChroma((rgb.r - y) / (2.0 * (1.0 - k.r))));
 }
 
+float3 SampleSourcePixel(uint x, uint y)
+{
+    if (srcWidth == width && srcHeight == height)
+    {
+        return Source.Load(int3(x, y, 0)).rgb;
+    }
+    uint texW, texH;
+    Source.GetDimensions(texW, texH);
+    float2 uv = ((float2(x, y) + 0.5) / float2(width, height))
+        * (float2(srcWidth, srcHeight) / float2(max(texW, 1u), max(texH, 1u)));
+    return Source.SampleLevel(LinearClamp, uv, 0).rgb;
+}
+
 [numthreads(8, 8, 1)]
 void Convert(uint3 id : SV_DispatchThreadID)
 {
@@ -835,11 +946,12 @@ void Convert(uint3 id : SV_DispatchThreadID)
 
     float3 k = LumaWeights();
 
-    // Luma is full resolution, so each of the four pixels keeps its own value.
-    float3 p00 = Source.Load(int3(chroma.x * 2, chroma.y * 2, 0)).rgb;
-    float3 p10 = Source.Load(int3(chroma.x * 2 + 1, chroma.y * 2, 0)).rgb;
-    float3 p01 = Source.Load(int3(chroma.x * 2, chroma.y * 2 + 1, 0)).rgb;
-    float3 p11 = Source.Load(int3(chroma.x * 2 + 1, chroma.y * 2 + 1, 0)).rgb;
+    // Luma is full output resolution; when downscaling, sampling happens in
+    // linear scRGB space before PQ encoding and 4:2:0 chroma subsampling.
+    float3 p00 = SampleSourcePixel(chroma.x * 2, chroma.y * 2);
+    float3 p10 = SampleSourcePixel(chroma.x * 2 + 1, chroma.y * 2);
+    float3 p01 = SampleSourcePixel(chroma.x * 2, chroma.y * 2 + 1);
+    float3 p11 = SampleSourcePixel(chroma.x * 2 + 1, chroma.y * 2 + 1);
 
     if (hdr == 2)
     {
@@ -866,7 +978,7 @@ void Health(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= 64 || id.y >= 36)
         return;
-    uint2 at = uint2((id.x * width) / 64, (id.y * height) / 36);
+    uint2 at = uint2((id.x * srcWidth) / 64, (id.y * srcHeight) / 36);
     HealthTarget[id.xy] = float4(Source.Load(int3(at, 0)).rgb, 1.0);
 }
 
@@ -897,7 +1009,7 @@ void Preview(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= 480 || id.y >= 270)
         return;
-    uint2 at = uint2((id.x * width) / 480, (id.y * height) / 270);
+    uint2 at = uint2((id.x * srcWidth) / 480, (id.y * srcHeight) / 270);
     float3 rgb = Source.Load(int3(at, 0)).rgb;
     if (hdr == 1)
     {
@@ -1163,4 +1275,21 @@ fn try_read_bgra_nowait(
         context.Unmap(staging, 0);
     }
     Ok(Some(pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_dimensions_aligns_clamps_and_never_upscales() {
+        assert_eq!(scaled_dimensions(2560, 1440, 1.0), (2560, 1440));
+        assert_eq!(scaled_dimensions(2560, 1440, 0.75), (1920, 1080));
+        assert_eq!(scaled_dimensions(1920, 1080, 0.5), (960, 540));
+        assert_eq!(scaled_dimensions(1921, 1081, 1.0), (1920, 1080));
+        assert_eq!(scaled_dimensions(1920, 1080, 1.5), (1920, 1080));
+        assert_eq!(scaled_dimensions(1920, 1080, f32::NAN), (1920, 1080));
+        assert_eq!(scaled_dimensions(480, 270, 0.5), (320, 180));
+        assert_eq!(scaled_dimensions(200, 120, 0.5), (200, 120));
+    }
 }

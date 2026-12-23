@@ -19,7 +19,7 @@ use bloop_platform::{
     detect_active_app, free_disk_bytes, get_launch_at_login, list_displays, local_now,
     normalize_exe_name, play_sound_cue, power_source, sanitize_game_name, AudioAppCandidate,
     AudioDeviceInfo, AudioDevicesList, AudioMeter, AudioMeterLevels, DetectedApp, DisplayInfo,
-    PowerSource, RunningProcessInfo, SoundCue,
+    PowerSource, RunningProcessInfo, SoundCue, WindowInfo,
 };
 use bloop_store::{
     patch_clip_sidecar_metadata, patch_screenshot_sidecar_metadata, poster_path, proxy_path,
@@ -32,8 +32,8 @@ use crate::capture::{CaptureCallbacks, CaptureController};
 use crate::hotkeys::AppHotkeyManager;
 use crate::settings::{
     default_data_folder, default_settings_path, load_settings, save_settings, unique_media_stem,
-    AppSettings, AudioMixerMode, CodecPreference, HelpEntryDto, HotkeyConflictDto, StorageLayout,
-    SETTINGS_HELP,
+    AppSettings, AudioMixerMode, CaptureTarget, CodecPreference, EncoderLoadSetting, HelpEntryDto,
+    HotkeyConflictDto, StorageLayout, SETTINGS_HELP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,9 +75,47 @@ pub struct JobRecord {
     pub status: JobStatusDto,
     pub error: Option<String>,
     pub progress: Option<JobProgress>,
+    pub used_gpu: Option<bool>,
+    pub fallback_reason: Option<String>,
     pub created_at_s: i64,
     #[serde(skip)]
     pub export_origin: ExportOrigin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowInfoDto {
+    pub hwnd: isize,
+    pub title: String,
+    pub exe_name: String,
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub label: String,
+}
+
+impl From<&WindowInfo> for WindowInfoDto {
+    fn from(info: &WindowInfo) -> Self {
+        let short_title = if info.title.chars().count() > 48 {
+            let mut s: String = info.title.chars().take(45).collect();
+            s.push('…');
+            s
+        } else {
+            info.title.clone()
+        };
+        let label = format!(
+            "{} — {} ({}×{})",
+            short_title, info.exe_name, info.width, info.height
+        );
+        Self {
+            hwnd: info.hwnd,
+            title: info.title.clone(),
+            exe_name: info.exe_name.clone(),
+            display_id: info.display_id,
+            width: info.width,
+            height: info.height,
+            label,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +179,8 @@ pub struct CaptureStatusDto {
     pub replay_s: u64,
     pub audio_system: bool,
     pub audio_mic: bool,
+    pub waiting_exe: Option<String>,
+    pub target_label: Option<String>,
     pub error: Option<String>,
 }
 
@@ -162,6 +202,8 @@ impl Default for CaptureStatusDto {
             replay_s: 45,
             audio_system: true,
             audio_mic: false,
+            waiting_exe: None,
+            target_label: None,
             error: None,
         }
     }
@@ -187,9 +229,19 @@ fn default_gain_one() -> f32 {
     1.0
 }
 
+fn default_scale_one() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CaptureStartConfigDto {
     pub display_id: u32,
+    #[serde(default)]
+    pub capture_target: Option<CaptureTarget>,
+    #[serde(default = "default_scale_one")]
+    pub resolution_scale: f32,
+    #[serde(default)]
+    pub encoder_load: EncoderLoadSetting,
     pub replay_s: u64,
     pub cap_fps: Option<u32>,
     pub audio_system: bool,
@@ -524,12 +576,15 @@ impl AppState {
             layout.clean_mode,
         );
         let allow_while_buffering = settings.exports.allow_while_buffering;
+        let export_acceleration = settings.exports.export_acceleration;
         let root = layout.clips_root;
+        let queue = Arc::new(ExportQueue::new(allow_while_buffering));
+        queue.set_acceleration(export_acceleration);
 
         Ok(Self {
             library_root: Mutex::new(root),
             store: Mutex::new(store),
-            queue: Arc::new(ExportQueue::new(allow_while_buffering)),
+            queue,
             jobs: Arc::new(Mutex::new(Vec::new())),
             capture: Mutex::new(CaptureController::new()),
             app_handle: Mutex::new(None),
@@ -629,6 +684,11 @@ impl AppState {
                         record.output_path = path.to_string_lossy().into_owned();
                         record.error = None;
                         record.progress = None;
+                        if let Some((used_gpu, fallback_reason)) = self.queue.job_accel_meta(job_id)
+                        {
+                            record.used_gpu = Some(used_gpu);
+                            record.fallback_reason = fallback_reason;
+                        }
                     }
                     JobStatus::Failed(err) => {
                         record.status = JobStatusDto::Failed;
@@ -1127,6 +1187,8 @@ impl AppState {
             status,
             error: None,
             progress: None,
+            used_gpu: None,
+            fallback_reason: None,
             created_at_s: unix_now_s(),
             export_origin,
         };
@@ -2032,6 +2094,9 @@ impl AppState {
             let p = s.active_profile();
             CaptureStartConfigDto {
                 display_id: p.display_id,
+                capture_target: Some(p.resolved_capture_target()),
+                resolution_scale: p.resolution_scale,
+                encoder_load: p.encoder_load,
                 replay_s: p.replay_length_s,
                 cap_fps: p.cap_fps,
                 audio_system: p.audio_system,

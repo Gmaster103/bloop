@@ -8,6 +8,7 @@
 //! encoder can live on different threads without the session needing its own
 //! thread and message pump.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,13 +20,147 @@ use windows::Graphics::Capture::{
     GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+};
 
+use crate::active_app::{
+    is_ignored_class, is_ignored_process, normalize_exe_name, process_image_path,
+    window_class_name, window_title,
+};
 use crate::device::DeviceHandle;
-use crate::display::{output_desc, DisplayInfo};
+use crate::display::{display_id_for_hmonitor, find_by_hmonitor, output_desc, DisplayInfo};
 use crate::PlatformError;
+
+/// Metadata for a top-level window eligible for single-window WGC capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub exe_name: String,
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Return whether `hwnd` still refers to a live Win32 window.
+pub fn is_window_alive(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: `IsWindow` safely validates any integer handle value.
+    unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
+}
+
+/// Return whether `hwnd` is currently minimized (`IsIconic`).
+pub fn is_window_minimized(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: `IsIconic` safely queries minimized state for a window handle.
+    unsafe { IsIconic(HWND(hwnd as *mut _)).as_bool() }
+}
+
+/// Enumerate visible, non-cloaked, non-minimized top-level windows eligible for
+/// single-window WGC capture, in Z-order (most recently active first).
+pub fn list_capturable_windows() -> Vec<WindowInfo> {
+    struct Search {
+        self_pid: u32,
+        windows: Vec<WindowInfo>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to the live stack-allocated `Search` inside `list_capturable_windows`.
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        if hwnd.is_invalid() {
+            return BOOL(1);
+        }
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+                return BOOL(1);
+            }
+            let mut cloaked: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                return BOOL(1);
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return BOOL(1);
+            }
+            let width = rect.right.saturating_sub(rect.left).max(0) as u32;
+            let height = rect.bottom.saturating_sub(rect.top).max(0) as u32;
+            if width < 64 || height < 64 {
+                return BOOL(1);
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == search.self_pid {
+                return BOOL(1);
+            }
+            let class_name = window_class_name(hwnd);
+            if is_ignored_class(&class_name) {
+                return BOOL(1);
+            }
+            let title = window_title(hwnd);
+            if title.trim().is_empty() {
+                return BOOL(1);
+            }
+            let Some(image_path) = process_image_path(pid) else {
+                return BOOL(1);
+            };
+            let Some(exe_name) = Path::new(&image_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(normalize_exe_name)
+            else {
+                return BOOL(1);
+            };
+            if is_ignored_process(&exe_name) {
+                return BOOL(1);
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let display_id = display_id_for_hmonitor(monitor).unwrap_or(0);
+            search.windows.push(WindowInfo {
+                hwnd: hwnd.0 as isize,
+                title: title.trim().to_string(),
+                exe_name,
+                display_id,
+                width,
+                height,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search {
+        self_pid: std::process::id(),
+        windows: Vec::new(),
+    };
+    // SAFETY: `search` lives for the entire synchronous `EnumWindows` traversal.
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut search as *mut Search) as isize),
+        );
+    }
+    search.windows
+}
 
 /// A SystemRelativeTime tick is one hundred nanoseconds.
 const NS_PER_TICK: i64 = 100;
@@ -107,18 +242,21 @@ impl std::fmt::Debug for CapturedFrame {
     }
 }
 
-/// A live capture session on one display.
+/// A live capture session on one display or window.
 pub struct CaptureSession {
     /// Kept alive for the lifetime of the session; WGC owns it past here.
-    _item: GraphicsCaptureItem,
+    item: GraphicsCaptureItem,
     /// The device every captured texture belongs to. The session holds a clone
     /// so it can never outlive the device it hands frames out from.
     _device: ID3D11Device,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     display: DisplayInfo,
+    pool_size: (u32, u32),
     arrived: Arc<(Mutex<bool>, Condvar)>,
+    closed: Arc<AtomicBool>,
     frame_arrived_token: Option<EventRegistrationToken>,
+    item_closed_token: Option<EventRegistrationToken>,
 }
 
 impl CaptureSession {
@@ -158,6 +296,7 @@ impl CaptureSession {
         apply_border_preference(&session);
 
         let arrived = Arc::new((Mutex::new(false), Condvar::new()));
+        let closed = Arc::new(AtomicBool::new(false));
         let arrived_cb = Arc::clone(&arrived);
         let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
             move |_, _| {
@@ -169,28 +308,116 @@ impl CaptureSession {
             },
         );
         let token = pool.FrameArrived(&handler).map_err(capture_error)?;
+        let closed_token = register_closed_handler(&item, &closed, &arrived);
         if let Err(err) = session.StartCapture().map_err(capture_error) {
             let _ = pool.RemoveFrameArrived(token);
+            if let Some(ct) = closed_token {
+                let _ = item.RemoveClosed(ct);
+            }
             return Err(err);
         }
 
         Ok(Self {
-            _item: item,
+            item,
             _device: device.d3d_device().clone(),
             pool,
             session,
+            pool_size: (display.width, display.height),
             display,
             arrived,
+            closed,
             frame_arrived_token: Some(token),
+            item_closed_token: closed_token,
+        })
+    }
+
+    /// Start capturing a single window `hwnd` via WGC `CreateForWindow`.
+    pub fn start_window(
+        device: &DeviceHandle,
+        hwnd: isize,
+        pool_frames: i32,
+    ) -> Result<Self, PlatformError> {
+        if !is_window_alive(hwnd) {
+            return Err(PlatformError::WindowClosed);
+        }
+        let hwnd_val = HWND(hwnd as *mut _);
+        // SAFETY: `hwnd_val` was just verified live via `IsWindow`.
+        let monitor = unsafe { MonitorFromWindow(hwnd_val, MONITOR_DEFAULTTONEAREST) };
+        let (_, display) = find_by_hmonitor(monitor)
+            .or_else(|| crate::display::find(0))
+            .ok_or(PlatformError::NoSuchDisplay)?;
+
+        let item = capture_item_for_window(hwnd_val)?;
+        let item_size = item.Size().map_err(capture_error)?;
+        let pool_w = (item_size.Width.max(2) as u32).max(2);
+        let pool_h = (item_size.Height.max(2) as u32).max(2);
+        let size = SizeInt32 {
+            Width: pool_w as i32,
+            Height: pool_h as i32,
+        };
+
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            device.rt_device(),
+            crate::source::pool_format(&display.color),
+            pool_frames.max(2),
+            size,
+        )
+        .map_err(capture_error)?;
+
+        let session = pool.CreateCaptureSession(&item).map_err(capture_error)?;
+        apply_border_preference(&session);
+
+        let arrived = Arc::new((Mutex::new(false), Condvar::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let arrived_cb = Arc::clone(&arrived);
+        let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+            move |_, _| {
+                if let Ok(mut ready) = arrived_cb.0.lock() {
+                    *ready = true;
+                    arrived_cb.1.notify_one();
+                }
+                Ok(())
+            },
+        );
+        let token = pool.FrameArrived(&handler).map_err(capture_error)?;
+        let closed_token = register_closed_handler(&item, &closed, &arrived);
+        if let Err(err) = session.StartCapture().map_err(capture_error) {
+            let _ = pool.RemoveFrameArrived(token);
+            if let Some(ct) = closed_token {
+                let _ = item.RemoveClosed(ct);
+            }
+            return Err(err);
+        }
+
+        Ok(Self {
+            item,
+            _device: device.d3d_device().clone(),
+            pool,
+            session,
+            pool_size: (pool_w, pool_h),
+            display,
+            arrived,
+            closed,
+            frame_arrived_token: Some(token),
+            item_closed_token: closed_token,
         })
     }
 
     /// Take the newest frame if one is ready right now, without waiting.
     pub fn try_next_frame(&self) -> Result<Option<CapturedFrame>, PlatformError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PlatformError::WindowClosed);
+        }
         *self.arrived.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
         match self.pool.TryGetNextFrame() {
             Ok(frame) => self.describe(frame).map(Some),
-            Err(_) => Ok(None),
+            Err(_) => {
+                if self.closed.load(Ordering::Acquire) {
+                    Err(PlatformError::WindowClosed)
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -299,13 +526,16 @@ impl CaptureSession {
         let session = pool.CreateCaptureSession(&item).map_err(capture_error)?;
         apply_border_preference(&session);
         Ok(Self {
-            _item: item,
+            item,
             _device: device.d3d_device().clone(),
             pool,
             session,
+            pool_size: (display.width, display.height),
             display,
             arrived: Arc::new((Mutex::new(false), Condvar::new())),
+            closed: Arc::new(AtomicBool::new(false)),
             frame_arrived_token: None,
+            item_closed_token: None,
         })
     }
 
@@ -313,11 +543,11 @@ impl CaptureSession {
     fn describe(&self, frame: Direct3D11CaptureFrame) -> Result<CapturedFrame, PlatformError> {
         let time: TimeSpan = frame.SystemRelativeTime().map_err(capture_error)?;
         let pts_ns = time.Duration * NS_PER_TICK;
-        let (width, height) = crate::source::content_size(
-            (self.display.width, self.display.height),
-            frame.ContentSize().ok(),
-        )
-        .ok_or(PlatformError::ContentSize)?;
+        let (raw_w, raw_h) = crate::source::content_size(self.pool_size, frame.ContentSize().ok())
+            .ok_or(PlatformError::ContentSize)?;
+        // Crop odd window edges by 1px so 4:2:0 converters/encoders always see even dimensions.
+        let width = (raw_w & !1).max(2);
+        let height = (raw_h & !1).max(2);
 
         let surface = frame.Surface().map_err(capture_error)?;
         let access: windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess =
@@ -341,11 +571,43 @@ impl Drop for CaptureSession {
         if let Some(token) = self.frame_arrived_token.take() {
             let _ = self.pool.RemoveFrameArrived(token);
         }
+        if let Some(token) = self.item_closed_token.take() {
+            let _ = self.item.RemoveClosed(token);
+        }
         // Stop delivering frames before the pool goes away; failures here only
         // mean the session was already closing.
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
+}
+
+fn register_closed_handler(
+    item: &GraphicsCaptureItem,
+    closed: &Arc<AtomicBool>,
+    arrived: &Arc<(Mutex<bool>, Condvar)>,
+) -> Option<EventRegistrationToken> {
+    let closed_cb = Arc::clone(closed);
+    let arrived_cb = Arc::clone(arrived);
+    let handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+        closed_cb.store(true, Ordering::Release);
+        if let Ok(mut ready) = arrived_cb.0.lock() {
+            *ready = true;
+            arrived_cb.1.notify_all();
+        }
+        Ok(())
+    });
+    item.Closed(&handler).ok()
+}
+
+/// Ask the compositor for a capture item covering one window.
+fn capture_item_for_window(hwnd: HWND) -> Result<GraphicsCaptureItem, PlatformError> {
+    if hwnd.is_invalid() {
+        return Err(PlatformError::WindowClosed);
+    }
+    let interop =
+        factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(capture_error)?;
+    // SAFETY: `hwnd` was verified live by `IsWindow` in `start_window`.
+    unsafe { interop.CreateForWindow(hwnd) }.map_err(capture_error)
 }
 
 /// Ask the compositor for a capture item covering one monitor.
@@ -379,5 +641,22 @@ mod tests {
         set_capture_border_required(true);
         assert!(capture_border_required());
         set_capture_border_required(initial);
+    }
+
+    #[test]
+    fn list_capturable_windows_runs_without_panicking_and_excludes_self() {
+        let windows = list_capturable_windows();
+        let self_pid = std::process::id();
+        for win in &windows {
+            assert!(win.hwnd != 0);
+            assert!(win.width >= 64 && win.height >= 64);
+            assert!(!win.exe_name.is_empty());
+            let mut pid = 0u32;
+            // SAFETY: verifies our own PID is excluded from results.
+            unsafe {
+                GetWindowThreadProcessId(HWND(win.hwnd as *mut _), Some(&mut pid));
+            }
+            assert_ne!(pid, self_pid);
+        }
     }
 }

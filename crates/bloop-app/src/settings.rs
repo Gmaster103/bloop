@@ -6,7 +6,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use bloop_export::{DiscordPlan, TikTokReframe, TonemapCurve, UploadCapTable};
+use bloop_core::encode::EncoderLoad;
+use bloop_export::{DiscordPlan, ExportAcceleration, TikTokReframe, TonemapCurve, UploadCapTable};
 use bloop_hotkeys::{detect_conflicts, parse_bind, Action, Bind};
 use bloop_platform::{normalize_exe_name, sanitize_game_name, LocalDateTime};
 use serde::{Deserialize, Serialize};
@@ -32,14 +33,50 @@ pub enum AudioMixerMode {
     Advanced,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderLoadSetting {
+    Light,
+    #[default]
+    Balanced,
+    Quality,
+}
+
+impl EncoderLoadSetting {
+    pub fn into_core(self) -> EncoderLoad {
+        match self {
+            EncoderLoadSetting::Light => EncoderLoad::Light,
+            EncoderLoadSetting::Balanced => EncoderLoad::Balanced,
+            EncoderLoadSetting::Quality => EncoderLoad::Quality,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CaptureTarget {
+    Display {
+        display_id: u32,
+    },
+    Window {
+        exe_name: String,
+        #[serde(default)]
+        title_hint: Option<String>,
+        #[serde(default)]
+        hwnd: Option<isize>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CaptureProfile {
     pub id: String,
     pub name: String,
     pub display_id: u32,
+    pub capture_target: Option<CaptureTarget>,
     pub cap_fps: Option<u32>,
     pub resolution_scale: f32,
+    pub encoder_load: EncoderLoadSetting,
     pub live_preview: bool,
     pub live_preview_fps: u32,
     pub health_warnings: bool,
@@ -62,14 +99,28 @@ pub struct CaptureProfile {
     pub record_preroll: bool,
 }
 
+impl CaptureProfile {
+    /// Resolve the active capture target, falling back to `display_id` for v0.4.0 profiles.
+    pub fn resolved_capture_target(&self) -> CaptureTarget {
+        match &self.capture_target {
+            Some(target) => target.clone(),
+            None => CaptureTarget::Display {
+                display_id: self.display_id,
+            },
+        }
+    }
+}
+
 impl Default for CaptureProfile {
     fn default() -> Self {
         Self {
             id: "default".to_string(),
             name: "Default · 45s".to_string(),
             display_id: 0,
+            capture_target: None,
             cap_fps: None,
             resolution_scale: 1.0,
+            encoder_load: EncoderLoadSetting::Balanced,
             live_preview: false,
             live_preview_fps: 4,
             health_warnings: true,
@@ -372,6 +423,7 @@ pub struct ExportSettings {
     pub upload_caps: UploadCapTable,
     pub tiktok_reframe: TikTokReframe,
     pub default_tonemap_curve: TonemapCurve,
+    pub export_acceleration: ExportAcceleration,
     pub allow_while_buffering: bool,
     pub destinations: PresetDestinations,
 }
@@ -386,6 +438,7 @@ impl Default for ExportSettings {
             upload_caps: UploadCapTable::default(),
             tiktok_reframe: TikTokReframe::CentreCrop,
             default_tonemap_curve: TonemapCurve::Hable,
+            export_acceleration: ExportAcceleration::Auto,
             allow_while_buffering: false,
             destinations: PresetDestinations::default(),
         }
@@ -562,10 +615,20 @@ impl AppSettings {
             bitrate_mbps: 60,
             ..CaptureProfile::default()
         };
+        let p3 = CaptureProfile {
+            id: "light-75-30s".to_string(),
+            name: "Light · 75% · 30s".to_string(),
+            resolution_scale: 0.75,
+            cap_fps: Some(60),
+            encoder_load: EncoderLoadSetting::Light,
+            replay_length_s: 30,
+            bitrate_mbps: 20,
+            ..CaptureProfile::default()
+        };
         Self {
             version: SETTINGS_VERSION,
             active_profile_id: p1.id.clone(),
-            profiles: vec![p1, p2],
+            profiles: vec![p1, p2, p3],
             storage: StorageSettings {
                 clip_folder,
                 ..StorageSettings::default()
@@ -615,7 +678,33 @@ impl AppSettings {
             profile.replay_length_s = profile.replay_length_s.clamp(15, 600);
             profile.keyframe_interval_s = profile.keyframe_interval_s.clamp(1, 5);
             profile.bitrate_mbps = profile.bitrate_mbps.clamp(10, 120);
-            profile.resolution_scale = profile.resolution_scale.clamp(0.5, 1.0);
+            profile.resolution_scale = if profile.resolution_scale.is_finite() {
+                profile.resolution_scale.clamp(0.5, 1.0)
+            } else {
+                1.0
+            };
+            if let Some(target) = &mut profile.capture_target {
+                match target {
+                    CaptureTarget::Display { display_id } => {
+                        profile.display_id = *display_id;
+                    }
+                    CaptureTarget::Window {
+                        exe_name,
+                        title_hint,
+                        ..
+                    } => {
+                        if let Some(norm) = normalize_exe_name(exe_name) {
+                            *exe_name = norm;
+                        } else {
+                            *exe_name = exe_name.trim().to_string();
+                        }
+                        *title_hint = title_hint
+                            .take()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                }
+            }
             profile.live_preview_fps = profile.live_preview_fps.clamp(1, 10);
             profile.system_gain = profile.system_gain.clamp(0.0, 2.0);
             profile.mic_gain = profile.mic_gain.clamp(0.0, 2.0);
@@ -888,6 +977,30 @@ pub const SETTINGS_HELP: &[HelpEntryDto] = &[
         label: "Organize in per-game subfolders",
         tooltip: "Replaces the date subfolder with the detected game name for new clips, recordings, and screenshots.",
         caption: "Off by default. Existing files are never moved when toggling this setting.",
+    },
+    HelpEntryDto {
+        id: "export_acceleration",
+        label: "Export acceleration",
+        tooltip: "Auto (GPU) uses Vulkan libplacebo tonemapping and hardware H.264 encoding (with automatic CPU fallback). Discord tight-cap exports always encode on libx264 for accurate size fitting.",
+        caption: "Auto (GPU) speeds up HDR→SDR exports and proxies while falling back safely to CPU whenever needed.",
+    },
+    HelpEntryDto {
+        id: "encoder_load",
+        label: "Encoder load preset",
+        tooltip: "Tunes NVENC/AMF/QSV speed vs compression efficiency. Light reduces GPU encoder headroom on mid-range GPUs.",
+        caption: "Balanced is recommended; choose Light for minimal GPU impact or Quality for sharper recordings.",
+    },
+    HelpEntryDto {
+        id: "resolution_scale",
+        label: "Resolution scale",
+        tooltip: "Downscales captured frames on the GPU before encoding (VideoProcessor for SDR, linear scRGB shader for HDR).",
+        caption: "75% or 50% reduces GPU load and buffer disk usage while keeping HDR colour accuracy intact.",
+    },
+    HelpEntryDto {
+        id: "capture_target",
+        label: "Capture target",
+        tooltip: "Capture an entire monitor or a single application/game window via Windows Graphics Capture. Window mode enters zero-overhead standby when closed.",
+        caption: "Window capture pauses cleanly when minimized and waits at 0% GPU/disk load until the app reopens.",
     },
 ];
 
@@ -1279,5 +1392,63 @@ mod tests {
         assert!(json.contains("\"exclude_app\""));
         let round_tripped: AppSettings = serde_json::from_str(&json).expect("round-trip");
         assert_eq!(round_tripped, cfg);
+    }
+
+    #[test]
+    fn v050_settings_defaults_light_profile_and_backward_compat() {
+        let defaults = AppSettings::default_for_root(PathBuf::from("clips"));
+        let light = defaults
+            .profiles
+            .iter()
+            .find(|p| p.id == "light-75-30s")
+            .expect("built-in Light profile exists");
+        assert_eq!(light.name, "Light · 75% · 30s");
+        assert!((light.resolution_scale - 0.75).abs() < 1e-6);
+        assert_eq!(light.cap_fps, Some(60));
+        assert_eq!(light.encoder_load, EncoderLoadSetting::Light);
+        assert_eq!(light.replay_length_s, 30);
+        assert_eq!(light.bitrate_mbps, 20);
+        assert_eq!(defaults.exports.export_acceleration, ExportAcceleration::Auto);
+
+        // v0.4.0 JSON without capture_target, encoder_load, or export_acceleration.
+        let v040 = r#"{
+            "version": 1,
+            "active_profile_id": "default",
+            "profiles": [{"id": "default", "name": "Default", "display_id": 2}]
+        }"#;
+        let mut parsed: AppSettings =
+            serde_json::from_str(v040).expect("deserialize v0.4.0 settings");
+        let _ = parsed.validate();
+        assert_eq!(
+            parsed.active_profile().resolved_capture_target(),
+            CaptureTarget::Display { display_id: 2 }
+        );
+        assert_eq!(
+            parsed.active_profile().encoder_load,
+            EncoderLoadSetting::Balanced
+        );
+        assert_eq!(parsed.exports.export_acceleration, ExportAcceleration::Auto);
+
+        // Window target normalizes exe_name and preserves display_id sync for Display target.
+        parsed.profiles[0].capture_target = Some(CaptureTarget::Display { display_id: 1 });
+        let _ = parsed.validate();
+        assert_eq!(parsed.profiles[0].display_id, 1);
+
+        parsed.profiles[0].capture_target = Some(CaptureTarget::Window {
+            exe_name: " MyGame ".to_string(),
+            title_hint: Some("  Title  ".to_string()),
+            hwnd: Some(1234),
+        });
+        parsed.profiles[0].resolution_scale = f32::NAN;
+        let _ = parsed.validate();
+        assert!((parsed.profiles[0].resolution_scale - 1.0).abs() < 1e-6);
+        assert_eq!(
+            parsed.profiles[0].capture_target,
+            Some(CaptureTarget::Window {
+                exe_name: "mygame.exe".to_string(),
+                title_hint: Some("Title".to_string()),
+                hwnd: Some(1234),
+            })
+        );
     }
 }

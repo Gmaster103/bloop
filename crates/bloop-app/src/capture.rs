@@ -15,19 +15,22 @@ use bloop_core::encode::{
 use bloop_core::health::Health;
 use bloop_core::mux::SegmentWriter;
 use bloop_core::pipeline::{
-    AudioEvent, Pipeline, PipelineConfig, PipelineNotice, PipelineParts, SaveSnapshot, SegmentFile,
-    State, TickOutcome, DEFAULT_SEGMENT_NS,
+    AudioEvent, FrameSourceError, Pipeline, PipelineConfig, PipelineError, PipelineNotice,
+    PipelineParts, SaveSnapshot, SegmentFile, State, TickOutcome, DEFAULT_SEGMENT_NS,
 };
 use bloop_core::save::{save_clip, SaveRequest, SavedClip};
 use bloop_core::screenshot::CapturedStill;
 use bloop_export::ExportQueue;
 use bloop_platform::{
-    detect_active_app, elevate_capture_thread, free_disk_bytes, list_running_processes, local_now,
-    power_source, supports_process_loopback, CaptureSource, D3d11SurfacePool, DetectedApp,
-    DisplayInfo, ExcludeAppAudioSource, PowerSource, SoundCue, WasapiAudioSource,
+    detect_active_app, elevate_capture_thread, free_disk_bytes, is_window_alive,
+    list_capturable_windows, list_running_processes, local_now, power_source,
+    supports_process_loopback, CaptureSource, D3d11SurfacePool, DetectedApp, DisplayInfo,
+    ExcludeAppAudioSource, PowerSource, SoundCue, WasapiAudioSource, WindowInfo,
 };
 
-use crate::settings::{unique_media_stem, AudioMixerMode, CodecPreference, StorageLayout};
+use crate::settings::{
+    unique_media_stem, AudioMixerMode, CaptureTarget, CodecPreference, StorageLayout,
+};
 use crate::state::{unix_now_s, CaptureStartConfigDto, CaptureStatusDto, LivePreviewFramePayload};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
@@ -232,6 +235,63 @@ fn to_encoder_preference(pref: CodecPreference) -> EncoderPreference {
     }
 }
 
+fn resolve_target_window(
+    exe_name: &str,
+    title_hint: Option<&str>,
+    preferred_hwnd: Option<isize>,
+) -> Option<WindowInfo> {
+    let windows = list_capturable_windows();
+    if let Some(hwnd) = preferred_hwnd.filter(|h| is_window_alive(*h)) {
+        if let Some(found) = windows
+            .iter()
+            .find(|w| w.hwnd == hwnd && w.exe_name.eq_ignore_ascii_case(exe_name))
+        {
+            return Some(found.clone());
+        }
+    }
+    if let Some(hint) = title_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let hint_lc = hint.to_ascii_lowercase();
+        if let Some(found) = windows.iter().find(|w| {
+            w.exe_name.eq_ignore_ascii_case(exe_name)
+                && w.title.to_ascii_lowercase().contains(&hint_lc)
+        }) {
+            return Some(found.clone());
+        }
+    }
+    windows
+        .into_iter()
+        .find(|w| w.exe_name.eq_ignore_ascii_case(exe_name))
+}
+
+fn waiting_status_dto(config: &CaptureStartConfigDto, exe_name: &str) -> CaptureStatusDto {
+    CaptureStatusDto {
+        state: "waiting_for_window".to_string(),
+        health: "ok".to_string(),
+        display_id: config.display_id,
+        color_label: format!("Waiting for {exe_name}…"),
+        is_hdr: false,
+        peak_nits: None,
+        sdr_white_nits: 203.0,
+        encoder: None,
+        captured: 0,
+        delivered: 0,
+        dropped_cap: 0,
+        dropped_stall: 0,
+        replay_s: config.replay_s,
+        audio_system: config.audio_system,
+        audio_mic: config.audio_mic,
+        waiting_exe: Some(exe_name.to_string()),
+        target_label: Some(exe_name.to_string()),
+        error: None,
+    }
+}
+
+enum SessionOutcome {
+    Stopped,
+    WindowClosed { exe_name: String },
+    Failed(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture_thread(
     config: CaptureStartConfigDto,
@@ -245,14 +305,167 @@ fn run_capture_thread(
 ) {
     elevate_capture_thread();
 
-    let source = match CaptureSource::start(config.display_id, config.cap_fps) {
-        Ok(src) => src,
-        Err(err) => {
-            let msg = format!("capture could not start: {err}");
-            let _ = ready_tx.send(Err(msg));
-            return;
-        }
+    let mut ready_tx = Some(ready_tx);
+    let target = config
+        .capture_target
+        .clone()
+        .unwrap_or(CaptureTarget::Display {
+            display_id: config.display_id,
+        });
+
+    let mut preferred_hwnd = match &target {
+        CaptureTarget::Window { hwnd, .. } => *hwnd,
+        CaptureTarget::Display { .. } => None,
     };
+
+    'session: loop {
+        let (source, target_label, window_exe) = match &target {
+            CaptureTarget::Display { display_id } => {
+                match CaptureSource::start_with_scale(
+                    *display_id,
+                    config.cap_fps,
+                    config.resolution_scale,
+                ) {
+                    Ok(src) => (src, format!("Display {display_id}"), None),
+                    Err(err) => {
+                        let msg = format!("capture could not start: {err}");
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(msg));
+                        } else {
+                            let mut slot = status_arc.lock().expect("status lock");
+                            slot.state = "failed".to_string();
+                            slot.error = Some(msg.clone());
+                            (callbacks.on_status)(slot.clone());
+                        }
+                        return;
+                    }
+                }
+            }
+            CaptureTarget::Window {
+                exe_name,
+                title_hint,
+                ..
+            } => {
+                let mut waiting_emitted = false;
+                loop {
+                    if let Some(win) =
+                        resolve_target_window(exe_name, title_hint.as_deref(), preferred_hwnd)
+                    {
+                        preferred_hwnd = Some(win.hwnd);
+                        match CaptureSource::start_window(
+                            win.hwnd,
+                            config.cap_fps,
+                            config.resolution_scale,
+                        ) {
+                            Ok(src) => {
+                                let label = format!("{} ({})", win.exe_name, win.title);
+                                break (src, label, Some(win.exe_name));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    exe = %exe_name,
+                                    "window capture start failed ({err}); staying in standby"
+                                );
+                            }
+                        }
+                    }
+
+                    queue.set_buffer_active(false);
+                    if !waiting_emitted {
+                        let waiting = waiting_status_dto(&config, exe_name);
+                        {
+                            let mut slot = status_arc.lock().expect("status lock");
+                            *slot = waiting.clone();
+                        }
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Ok(waiting.clone()));
+                        }
+                        (callbacks.on_status)(waiting);
+                        waiting_emitted = true;
+                    }
+
+                    for _ in 0..15 {
+                        match cmd_rx.try_recv() {
+                            Ok(CaptureCmd::Stop) => {
+                                let end = CaptureStatusDto {
+                                    replay_s: config.replay_s,
+                                    audio_system: config.audio_system,
+                                    audio_mic: config.audio_mic,
+                                    ..CaptureStatusDto::default()
+                                };
+                                {
+                                    let mut slot = status_arc.lock().expect("status lock");
+                                    *slot = end.clone();
+                                }
+                                (callbacks.on_status)(end);
+                                return;
+                            }
+                            Ok(CaptureCmd::CaptureStill(reply)) => {
+                                let _ = reply.send(Err("waiting for window to open".to_string()));
+                            }
+                            Ok(CaptureCmd::PeekBuffer(reply)) => {
+                                let _ = reply.send(Err("waiting for window to open".to_string()));
+                            }
+                            Ok(_) | Err(mpsc::TryRecvError::Empty) => {}
+                            Err(mpsc::TryRecvError::Disconnected) => return,
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        };
+
+        let outcome = run_active_capture_session(
+            source,
+            target_label,
+            window_exe,
+            &config,
+            &layout,
+            &queue,
+            &cmd_rx,
+            &mut ready_tx,
+            &status_arc,
+            &display_info_arc,
+            &callbacks,
+        );
+
+        match outcome {
+            SessionOutcome::Stopped => return,
+            SessionOutcome::WindowClosed { exe_name } => {
+                preferred_hwnd = None;
+                {
+                    let mut slot = display_info_arc.lock().expect("capture display lock");
+                    *slot = None;
+                }
+                (callbacks.on_notice)(
+                    "Window closed".to_string(),
+                    format!("Waiting for {exe_name} to reopen…"),
+                    false,
+                );
+                continue 'session;
+            }
+            SessionOutcome::Failed(err) => {
+                tracing::error!("capture session ended with error: {err}");
+                return;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_active_capture_session(
+    source: CaptureSource,
+    target_label: String,
+    window_exe: Option<String>,
+    config: &CaptureStartConfigDto,
+    layout: &StorageLayout,
+    queue: &Arc<ExportQueue>,
+    cmd_rx: &mpsc::Receiver<CaptureCmd>,
+    ready_tx: &mut Option<mpsc::Sender<Result<CaptureStatusDto, String>>>,
+    status_arc: &Arc<Mutex<CaptureStatusDto>>,
+    display_info_arc: &Arc<Mutex<Option<DisplayInfo>>>,
+    callbacks: &CaptureCallbacks,
+) -> SessionOutcome {
     let display = source.display_info();
     {
         let mut slot = display_info_arc.lock().expect("capture display lock");
@@ -261,18 +474,22 @@ fn run_capture_thread(
     let color = display.color;
     let enc_pref = to_encoder_preference(config.codec_preference);
     let kind = match probe_encoder_with_preference(&color, enc_pref) {
-        Some(k) if k.is_nvenc() => k,
+        Some(k) if k.is_d3d11_hardware() => k,
         Some(k) => {
-            let _ = ready_tx.send(Err(format!(
-                "D3D11 capture path supports NVENC only; machine offered {k:?}"
-            )));
-            return;
+            let msg = format!(
+                "D3D11 capture path requires a hardware encoder; machine offered {k:?}"
+            );
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(msg.clone()));
+            }
+            return SessionOutcome::Failed(msg);
         }
         None => {
-            let _ = ready_tx.send(Err(
-                "no hardware encoder supports this display colour mode".to_string()
-            ));
-            return;
+            let msg = "no hardware encoder supports this display colour mode".to_string();
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(msg.clone()));
+            }
+            return SessionOutcome::Failed(msg);
         }
     };
 
@@ -295,8 +512,11 @@ fn run_capture_thread(
                         audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
                     }
                     Err(err) => {
-                        let _ = ready_tx.send(Err(format!("system loopback audio failed: {err}")));
-                        return;
+                        let msg = format!("system loopback audio failed: {err}");
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(msg.clone()));
+                        }
+                        return SessionOutcome::Failed(msg);
                     }
                 }
             }
@@ -346,9 +566,11 @@ fn run_capture_thread(
                                 audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
                             }
                             Err(sys_err) => {
-                                let _ = ready_tx
-                                    .send(Err(format!("system loopback audio failed: {sys_err}")));
-                                return;
+                                let msg = format!("system loopback audio failed: {sys_err}");
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Err(msg.clone()));
+                                }
+                                return SessionOutcome::Failed(msg);
                             }
                         }
                     }
@@ -365,8 +587,11 @@ fn run_capture_thread(
                         audio_stem_gains.push(config.system_gain.clamp(0.0, 2.0));
                     }
                     Err(err) => {
-                        let _ = ready_tx.send(Err(format!("system loopback audio failed: {err}")));
-                        return;
+                        let msg = format!("system loopback audio failed: {err}");
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(msg.clone()));
+                        }
+                        return SessionOutcome::Failed(msg);
                     }
                 }
             }
@@ -444,8 +669,11 @@ fn run_capture_thread(
                 audio_stem_gains.push(config.mic_gain.clamp(0.0, 2.0));
             }
             Err(err) => {
-                let _ = ready_tx.send(Err(format!("microphone audio failed: {err}")));
-                return;
+                let msg = format!("microphone audio failed: {err}");
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(msg.clone()));
+                }
+                return SessionOutcome::Failed(msg);
             }
         }
     }
@@ -459,7 +687,7 @@ fn run_capture_thread(
             move |cfg| {
                 let kind = probe_encoder_with_preference(&cfg.color, enc_pref)
                     .ok_or(EncodeError::NoEncoder)?;
-                if !kind.is_nvenc() {
+                if !kind.is_d3d11_hardware() {
                     return Err(EncodeError::UnsupportedEncoder(kind));
                 }
                 let pool = D3d11SurfacePool::new(
@@ -503,13 +731,17 @@ fn run_capture_thread(
             record_preroll: config.record_preroll,
             merge_audio_tracks: config.merge_audio_tracks,
             audio_stem_gains,
+            encoder_load: config.encoder_load.into_core(),
         },
         parts,
     ) {
         Ok(p) => p,
         Err(err) => {
-            let _ = ready_tx.send(Err(format!("pipeline could not start: {err}")));
-            return;
+            let msg = format!("pipeline could not start: {err}");
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(msg.clone()));
+            }
+            return SessionOutcome::Failed(msg);
         }
     };
 
@@ -557,6 +789,8 @@ fn run_capture_thread(
         replay_s: config.replay_s,
         audio_system: config.audio_system,
         audio_mic: config.audio_mic,
+        waiting_exe: None,
+        target_label: Some(target_label.clone()),
         error: None,
     };
 
@@ -565,7 +799,9 @@ fn run_capture_thread(
         *slot = initial_status.clone();
     }
     queue.set_buffer_active(true);
-    let _ = ready_tx.send(Ok(initial_status.clone()));
+    if let Some(tx) = ready_tx.take() {
+        let _ = tx.send(Ok(initial_status.clone()));
+    }
     (callbacks.on_status)(initial_status);
     for (title, msg, is_error) in deferred_notices {
         (callbacks.on_notice)(title, msg, is_error);
@@ -629,6 +865,7 @@ fn run_capture_thread(
     let mut last_state = String::from("buffering");
     let mut last_health = String::from("ok");
     let mut final_error: Option<String> = None;
+    let mut window_closed_exit = false;
     let mut recording_detected: Option<DetectedApp> = None;
 
     let mut stats_window_start = Instant::now();
@@ -640,6 +877,12 @@ fn run_capture_thread(
         let tick_started = Instant::now();
         let tick_outcome = match pipeline.tick() {
             Ok(outcome) => outcome,
+            Err(PipelineError::Source(FrameSourceError::WindowClosed))
+                if window_exe.is_some() =>
+            {
+                window_closed_exit = true;
+                break 'capture;
+            }
             Err(err) => {
                 final_error = Some(err.to_string());
                 (callbacks.on_notice)("Capture stopped".to_string(), err.to_string(), true);
@@ -864,6 +1107,8 @@ fn run_capture_thread(
                 replay_s: config.replay_s,
                 audio_system: config.audio_system,
                 audio_mic: config.audio_mic,
+                waiting_exe: None,
+                target_label: Some(target_label.clone()),
                 error: final_error.clone(),
             };
             {
@@ -912,6 +1157,12 @@ fn run_capture_thread(
     drop(pipeline);
     queue.set_buffer_active(false);
 
+    if window_closed_exit {
+        if let Some(exe_name) = window_exe {
+            return SessionOutcome::WindowClosed { exe_name };
+        }
+    }
+
     if let Some(ref err) = final_error {
         tracing::error!("capture stopped with error: {err}");
     } else {
@@ -942,13 +1193,19 @@ fn run_capture_thread(
         replay_s: config.replay_s,
         audio_system: config.audio_system,
         audio_mic: config.audio_mic,
-        error: final_error,
+        waiting_exe: None,
+        target_label: None,
+        error: final_error.clone(),
     };
     {
         let mut slot = status_arc.lock().expect("status lock");
         *slot = end_status.clone();
     }
     (callbacks.on_status)(end_status);
+    match final_error {
+        Some(err) => SessionOutcome::Failed(err),
+        None => SessionOutcome::Stopped,
+    }
 }
 
 fn format_color_label(color: &ColorInfo) -> String {

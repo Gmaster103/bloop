@@ -2,21 +2,21 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use bloop_core::save::save_clip;
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, extract_comparison_frame, extract_poster, generate_hdr_test_pattern,
+    compute_fit, extract_comparison_frame_with_accel, extract_poster, generate_hdr_test_pattern,
     generate_proxy, probe_media, AudioMixOptions, DiscordPlan, ExportPreset, FitEstimate,
     MediaProbe, ScreenshotRegion, TonemapConfig, TonemapCurve, TrimRange, UploadCapTable,
 };
 use bloop_platform::{
     copy_files_to_clipboard, copy_image_to_clipboard, list_audio_app_candidates,
-    list_audio_devices as platform_list_audio_devices, list_displays as platform_list_displays,
-    list_running_processes, normalize_exe_name, play_sound_cue, set_launch_at_login,
-    supports_process_loopback, SoundCue,
+    list_audio_devices as platform_list_audio_devices,
+    list_capturable_windows as platform_list_capturable_windows,
+    list_displays as platform_list_displays, list_running_processes, normalize_exe_name,
+    play_sound_cue, set_launch_at_login, supports_process_loopback, SoundCue,
 };
 use bloop_store::{
     poster_path, sidecar_path_for, ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport,
@@ -27,12 +27,13 @@ use tauri::{AppHandle, Manager, State};
 use crate::capture::CaptureCallbacks;
 use crate::settings::{
     export_hotkeys_json, import_hotkeys_json, save_settings as persist_settings, AppSettings,
+    CaptureTarget,
 };
 use crate::state::{
     unix_now_s, AppInfoDto, AppState, AudioAppCandidateDto, AudioDevicesDto, AudioProcessesDto,
     CaptureStartConfigDto, CaptureStatusDto, DisplayDto, ExportOrigin, ExportPresetKindDto,
     ExportRequestDto, JobRecord, RegionFreezeDto, RunningProcessDto, ScreenshotSavedPayload,
-    SettingsSnapshotDto, TonemapCompareDto, TopmostToastPayload, TrimRequestDto,
+    SettingsSnapshotDto, TonemapCompareDto, TopmostToastPayload, TrimRequestDto, WindowInfoDto,
 };
 
 #[tauri::command]
@@ -50,6 +51,18 @@ pub async fn list_displays() -> Result<Vec<DisplayDto>, String> {
     })
     .await
     .map_err(|e| format!("display probe task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn list_capturable_windows() -> Result<Vec<WindowInfoDto>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        platform_list_capturable_windows()
+            .iter()
+            .map(WindowInfoDto::from)
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("window enumeration task failed: {e}"))
 }
 
 #[tauri::command]
@@ -759,14 +772,11 @@ pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
     if !target.exists() {
         return Err(format!("file does not exist: {}", target.display()));
     }
-    #[cfg(windows)]
-    {
-        Command::new("explorer.exe")
-            .arg(format!("/select,{}", target.display()))
-            .spawn()
-            .map_err(|e| format!("failed to launch Explorer: {e}"))?;
-    }
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        bloop_platform::reveal_in_explorer(&target).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("reveal task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1194,11 +1204,34 @@ pub async fn set_active_display(
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut next = state_clone.settings.lock().expect("settings lock").clone();
-        next.active_profile_mut().display_id = display_id;
+        let prof = next.active_profile_mut();
+        prof.display_id = display_id;
+        prof.capture_target = Some(CaptureTarget::Display { display_id });
         apply_settings_update(&app_clone, &state_clone, next)
     })
     .await
     .map_err(|e| format!("switch display task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_active_capture_target(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    target: CaptureTarget,
+) -> Result<SettingsSnapshotDto, String> {
+    let state_clone = Arc::clone(&state);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut next = state_clone.settings.lock().expect("settings lock").clone();
+        let prof = next.active_profile_mut();
+        if let CaptureTarget::Display { display_id } = &target {
+            prof.display_id = *display_id;
+        }
+        prof.capture_target = Some(target);
+        apply_settings_update(&app_clone, &state_clone, next)
+    })
+    .await
+    .map_err(|e| format!("switch capture target task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1350,6 +1383,9 @@ fn apply_settings_update(
     state
         .queue
         .set_allow_while_buffering(next.exports.allow_while_buffering);
+    state
+        .queue
+        .set_acceleration(next.exports.export_acceleration);
 
     let mut layout_changed = false;
     if new_layout != old_layout {
@@ -1549,10 +1585,31 @@ pub async fn render_tonemap_compare(
             curve: right_curve,
         };
 
-        extract_comparison_frame(&clip.path, &left_path, time_s, clip.is_hdr, &left_tm)
-            .map_err(|e| e.to_string())?;
-        extract_comparison_frame(&clip.path, &right_path, time_s, clip.is_hdr, &right_tm)
-            .map_err(|e| e.to_string())?;
+        let accel = state_clone
+            .settings
+            .lock()
+            .expect("settings lock")
+            .exports
+            .export_acceleration;
+
+        extract_comparison_frame_with_accel(
+            &clip.path,
+            &left_path,
+            time_s,
+            clip.is_hdr,
+            &left_tm,
+            accel,
+        )
+        .map_err(|e| e.to_string())?;
+        extract_comparison_frame_with_accel(
+            &clip.path,
+            &right_path,
+            time_s,
+            clip.is_hdr,
+            &right_tm,
+            accel,
+        )
+        .map_err(|e| e.to_string())?;
 
         Ok(TonemapCompareDto {
             left_path: left_path.to_string_lossy().into_owned(),

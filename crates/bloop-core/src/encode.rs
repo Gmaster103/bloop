@@ -47,12 +47,30 @@ pub enum EncoderKind {
     HevcQsv,
     /// NVIDIA AV1, hardware.
     Av1Nvenc,
+    /// AMD AV1, hardware.
+    Av1Amf,
+    /// Intel AV1, hardware.
+    Av1Qsv,
     /// NVIDIA H.264, hardware, 8-bit only.
     H264Nvenc,
     /// AMD H.264, hardware, 8-bit only.
     H264Amf,
+    /// Intel H.264, hardware, 8-bit only.
+    H264Qsv,
     /// Software H.264, the last resort for SDR sessions.
     H264X264Sdr,
+}
+
+/// Hardware encoder quality/latency trade-off preset mapped per vendor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncoderLoad {
+    /// Lowest GPU encoder load / fastest preset.
+    Light,
+    /// Balanced speed and compression quality (default).
+    #[default]
+    Balanced,
+    /// Highest quality hardware preset.
+    Quality,
 }
 
 impl EncoderKind {
@@ -63,8 +81,11 @@ impl EncoderKind {
             EncoderKind::HevcAmf => "hevc_amf",
             EncoderKind::HevcQsv => "hevc_qsv",
             EncoderKind::Av1Nvenc => "av1_nvenc",
+            EncoderKind::Av1Amf => "av1_amf",
+            EncoderKind::Av1Qsv => "av1_qsv",
             EncoderKind::H264Nvenc => "h264_nvenc",
             EncoderKind::H264Amf => "h264_amf",
+            EncoderKind::H264Qsv => "h264_qsv",
             EncoderKind::H264X264Sdr => "libx264",
         }
     }
@@ -75,10 +96,13 @@ impl EncoderKind {
             EncoderKind::HevcNvenc | EncoderKind::HevcAmf | EncoderKind::HevcQsv => {
                 ffmpeg::codec::Id::HEVC
             }
-            EncoderKind::Av1Nvenc => ffmpeg::codec::Id::AV1,
-            EncoderKind::H264Nvenc | EncoderKind::H264Amf | EncoderKind::H264X264Sdr => {
-                ffmpeg::codec::Id::H264
+            EncoderKind::Av1Nvenc | EncoderKind::Av1Amf | EncoderKind::Av1Qsv => {
+                ffmpeg::codec::Id::AV1
             }
+            EncoderKind::H264Nvenc
+            | EncoderKind::H264Amf
+            | EncoderKind::H264Qsv
+            | EncoderKind::H264X264Sdr => ffmpeg::codec::Id::H264,
         }
     }
 
@@ -98,15 +122,38 @@ impl EncoderKind {
                 | EncoderKind::HevcAmf
                 | EncoderKind::HevcQsv
                 | EncoderKind::Av1Nvenc
+                | EncoderKind::Av1Amf
+                | EncoderKind::Av1Qsv
         )
     }
 
-    /// Whether this is one of the NVIDIA encoders the D3D11 path drives.
+    /// Whether this is one of the NVIDIA encoders.
     pub fn is_nvenc(self) -> bool {
         matches!(
             self,
             EncoderKind::HevcNvenc | EncoderKind::H264Nvenc | EncoderKind::Av1Nvenc
         )
+    }
+
+    /// Whether this is one of the AMD AMF encoders.
+    pub fn is_amf(self) -> bool {
+        matches!(
+            self,
+            EncoderKind::HevcAmf | EncoderKind::Av1Amf | EncoderKind::H264Amf
+        )
+    }
+
+    /// Whether this is one of the Intel QSV encoders.
+    pub fn is_qsv(self) -> bool {
+        matches!(
+            self,
+            EncoderKind::HevcQsv | EncoderKind::Av1Qsv | EncoderKind::H264Qsv
+        )
+    }
+
+    /// Whether this encoder runs on the zero-copy D3D11 hardware path.
+    pub fn is_d3d11_hardware(self) -> bool {
+        !self.is_software()
     }
 }
 
@@ -126,6 +173,8 @@ pub struct EncoderConfig {
     pub cap_fps: Option<u32>,
     /// Display refresh rate fallback when `cap_fps` is `None`; `0` falls back to 60.
     pub source_fps: u32,
+    /// Per-vendor hardware encoder load/quality preset.
+    pub load: EncoderLoad,
 }
 
 /// The GPU surface layout a frame carries into the encoder.
@@ -434,6 +483,8 @@ fn candidates_for(color: &ColorInfo, pref: EncoderPreference) -> Vec<EncoderKind
         EncoderKind::HevcAmf,
         EncoderKind::HevcQsv,
         EncoderKind::Av1Nvenc,
+        EncoderKind::Av1Amf,
+        EncoderKind::Av1Qsv,
     ];
     // SDR prefers the same hardware encoders, then adds 8-bit and software ones.
     const SDR_AUTO: &[EncoderKind] = &[
@@ -441,8 +492,11 @@ fn candidates_for(color: &ColorInfo, pref: EncoderPreference) -> Vec<EncoderKind
         EncoderKind::HevcAmf,
         EncoderKind::HevcQsv,
         EncoderKind::Av1Nvenc,
+        EncoderKind::Av1Amf,
+        EncoderKind::Av1Qsv,
         EncoderKind::H264Nvenc,
         EncoderKind::H264Amf,
+        EncoderKind::H264Qsv,
         EncoderKind::H264X264Sdr,
     ];
 
@@ -454,12 +508,17 @@ fn candidates_for(color: &ColorInfo, pref: EncoderPreference) -> Vec<EncoderKind
             EncoderKind::HevcAmf,
             EncoderKind::HevcQsv,
         ],
-        (_, EncoderPreference::Av1) => &[EncoderKind::Av1Nvenc],
+        (_, EncoderPreference::Av1) => &[
+            EncoderKind::Av1Nvenc,
+            EncoderKind::Av1Amf,
+            EncoderKind::Av1Qsv,
+        ],
         // HDR refuses 8-bit H.264 even if preferred by the profile.
         (true, EncoderPreference::H264) => return base.to_vec(),
         (false, EncoderPreference::H264) => &[
             EncoderKind::H264Nvenc,
             EncoderKind::H264Amf,
+            EncoderKind::H264Qsv,
             EncoderKind::H264X264Sdr,
         ],
     };
@@ -518,9 +577,13 @@ fn can_open(kind: EncoderKind, color: &ColorInfo) -> bool {
 fn pixel_format(kind: EncoderKind, color: &ColorInfo) -> Pixel {
     match (kind, color.is_hdr()) {
         // 10-bit hardware paths take P010; 8-bit paths take NV12.
-        (EncoderKind::H264Nvenc | EncoderKind::H264Amf | EncoderKind::H264X264Sdr, _) => {
-            Pixel::NV12
-        }
+        (
+            EncoderKind::H264Nvenc
+            | EncoderKind::H264Amf
+            | EncoderKind::H264Qsv
+            | EncoderKind::H264X264Sdr,
+            _,
+        ) => Pixel::NV12,
         (_, true) => Pixel::P010LE,
         (_, false) => Pixel::NV12,
     }
@@ -538,10 +601,13 @@ fn profile(kind: EncoderKind, color: &ColorInfo) -> i32 {
                 ffi::AV_PROFILE_HEVC_MAIN
             }
         }
-        EncoderKind::Av1Nvenc => ffi::AV_PROFILE_AV1_MAIN,
-        EncoderKind::H264Nvenc | EncoderKind::H264Amf | EncoderKind::H264X264Sdr => {
-            ffi::AV_PROFILE_H264_HIGH
+        EncoderKind::Av1Nvenc | EncoderKind::Av1Amf | EncoderKind::Av1Qsv => {
+            ffi::AV_PROFILE_AV1_MAIN
         }
+        EncoderKind::H264Nvenc
+        | EncoderKind::H264Amf
+        | EncoderKind::H264Qsv
+        | EncoderKind::H264X264Sdr => ffi::AV_PROFILE_H264_HIGH,
     }
 }
 
@@ -598,5 +664,36 @@ mod tests {
         let h264_sdr = candidates_for(&sdr, EncoderPreference::H264);
         assert_eq!(h264_sdr[0], EncoderKind::H264Nvenc);
         assert_eq!(h264_sdr[1], EncoderKind::H264Amf);
+        assert_eq!(h264_sdr[2], EncoderKind::H264Qsv);
+    }
+
+    #[test]
+    fn amf_and_qsv_encoders_report_hdr_and_hardware_capabilities() {
+        assert_eq!(EncoderKind::Av1Amf.codec_name(), "av1_amf");
+        assert_eq!(EncoderKind::Av1Qsv.codec_name(), "av1_qsv");
+        assert_eq!(EncoderKind::H264Qsv.codec_name(), "h264_qsv");
+
+        assert!(EncoderKind::Av1Amf.supports_hdr());
+        assert!(EncoderKind::Av1Qsv.supports_hdr());
+        assert!(!EncoderKind::H264Qsv.supports_hdr());
+
+        assert!(EncoderKind::Av1Amf.is_d3d11_hardware());
+        assert!(EncoderKind::Av1Qsv.is_d3d11_hardware());
+        assert!(EncoderKind::H264Qsv.is_d3d11_hardware());
+        assert!(!EncoderKind::H264X264Sdr.is_d3d11_hardware());
+
+        assert!(EncoderKind::Av1Amf.is_amf());
+        assert!(EncoderKind::Av1Qsv.is_qsv());
+        assert!(EncoderKind::H264Qsv.is_qsv());
+
+        let av1_hdr = candidates_for(&ColorInfo::hdr_pq_2020(1000.0), EncoderPreference::Av1);
+        assert_eq!(
+            &av1_hdr[..3],
+            &[
+                EncoderKind::Av1Nvenc,
+                EncoderKind::Av1Amf,
+                EncoderKind::Av1Qsv
+            ]
+        );
     }
 }

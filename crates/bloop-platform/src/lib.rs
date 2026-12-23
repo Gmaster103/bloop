@@ -33,10 +33,13 @@ pub use audio_capture::{
 };
 
 pub use capture::{
-    capture_border_required, set_capture_border_required, CaptureSession, CapturedFrame,
+    capture_border_required, is_window_alive, is_window_minimized, list_capturable_windows,
+    set_capture_border_required, CaptureSession, CapturedFrame, WindowInfo,
 };
 pub use clipboard::{copy_files_to_clipboard, copy_image_to_clipboard};
-pub use convert::{ConvertedSurface, Converter, DxgiInput, PREVIEW_HEIGHT, PREVIEW_WIDTH};
+pub use convert::{
+    scaled_dimensions, ConvertedSurface, Converter, DxgiInput, PREVIEW_HEIGHT, PREVIEW_WIDTH,
+};
 pub use device::{share_texture, DeviceHandle, DeviceLease};
 pub use display::{color_of_display, list_displays, DisplayInfo};
 pub use hdr::HdrTransform;
@@ -52,7 +55,7 @@ pub use system::{
     get_launch_at_login, list_audio_app_candidates, list_running_processes, power_source,
     set_launch_at_login, AudioAppCandidate, PowerSource, RunningProcessInfo,
 };
-pub use trash::{normalize_shell_path, trash_files};
+pub use trash::{format_explorer_select_raw_arg, normalize_shell_path, reveal_in_explorer, trash_files};
 
 /// Why the platform layer could not do what was asked.
 #[derive(Debug)]
@@ -71,6 +74,8 @@ pub enum PlatformError {
     WrongSourceFormat,
     /// The frame's reported content size is empty or larger than the capture pool.
     ContentSize,
+    /// The captured window was closed by the user or application.
+    WindowClosed,
     /// Caller supplied an invalid path or empty input list.
     InvalidInput(String),
     /// Moving files to the Windows Recycle Bin failed or was aborted.
@@ -101,6 +106,7 @@ impl fmt::Display for PlatformError {
             PlatformError::ContentSize => {
                 formatter.write_str("captured content size is invalid for the capture pool")
             }
+            PlatformError::WindowClosed => formatter.write_str("the captured window was closed"),
             PlatformError::InvalidInput(message) => write!(formatter, "invalid input: {message}"),
             PlatformError::TrashFailed(message) => {
                 write!(formatter, "recycle bin failed: {message}")

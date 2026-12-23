@@ -33,8 +33,8 @@ use ffmpeg::{Packet, Rational};
 use ffmpeg_next as ffmpeg;
 
 use super::{
-    profile, DeviceLease, EncodeError, EncoderConfig, EncoderKind, Frame, FrameHandle, GpuFormat,
-    SurfacePool, VideoEncoder,
+    profile, DeviceLease, EncodeError, EncoderConfig, EncoderKind, EncoderLoad, Frame, FrameHandle,
+    GpuFormat, SurfacePool, VideoEncoder,
 };
 use crate::mux::raw_color;
 
@@ -43,11 +43,16 @@ const NS_TIME_BASE: Rational = Rational(1, 1_000_000_000);
 /// Default frame rate when the display does not cap it.
 const DEFAULT_FPS: u32 = 60;
 
-/// A D3D11 NVENC encoder.
+/// A D3D11 hardware encoder (NVENC, AMF, or QSV via derived device context).
 pub struct D3d11Encoder {
     ctx: *mut ffi::AVCodecContext,
     frames: *mut ffi::AVBufferRef,
     device: *mut ffi::AVBufferRef,
+    /// Derived QSV hardware device context when driving `*_qsv` encoders.
+    qsv_device: *mut ffi::AVBufferRef,
+    /// Derived QSV hardware frames context when driving `*_qsv` encoders.
+    qsv_frames: *mut ffi::AVBufferRef,
+    is_qsv: bool,
     /// The device pointer, kept because the lease gives its reference away.
     device_raw: *mut c_void,
     params: ffmpeg::codec::Parameters,
@@ -78,7 +83,7 @@ impl D3d11Encoder {
         kind: EncoderKind,
         cfg: &EncoderConfig,
     ) -> Result<Self, EncodeError> {
-        if !kind.is_nvenc() {
+        if !kind.is_d3d11_hardware() {
             return Err(EncodeError::UnsupportedEncoder(kind));
         }
         if cfg.color.is_hdr() && !kind.supports_hdr() {
@@ -107,6 +112,8 @@ struct Module {
     ctx: *mut ffi::AVCodecContext,
     frames: *mut ffi::AVBufferRef,
     device: *mut ffi::AVBufferRef,
+    qsv_device: *mut ffi::AVBufferRef,
+    qsv_frames: *mut ffi::AVBufferRef,
     device_raw: *mut c_void,
     format: GpuFormat,
 }
@@ -194,6 +201,8 @@ impl Module {
             ctx: ptr::null_mut(),
             frames: frames_ref,
             device: device_ref,
+            qsv_device: ptr::null_mut(),
+            qsv_frames: ptr::null_mut(),
             device_raw,
             format,
         })
@@ -225,8 +234,46 @@ impl Module {
             return Err(EncodeError::Ffmpeg(ffmpeg::Error::Unknown));
         }
 
+        let is_qsv = kind.is_qsv();
+        if is_qsv {
+            // SAFETY: `self.device` and `self.frames` are initialized D3D11VA contexts;
+            // FFmpeg populates the derived QSV contexts on success.
+            let dev_rc = unsafe {
+                ffi::av_hwdevice_ctx_create_derived(
+                    &mut self.qsv_device,
+                    ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_QSV,
+                    self.device,
+                    0,
+                )
+            };
+            if dev_rc < 0 {
+                // SAFETY: `ctx` owns one reference.
+                unsafe { ffi::avcodec_free_context(&mut ctx) };
+                return Err(EncodeError::Ffmpeg(ffmpeg::Error::from(dev_rc)));
+            }
+            let frames_rc = unsafe {
+                ffi::av_hwframe_ctx_create_derived(
+                    &mut self.qsv_frames,
+                    ffi::AVPixelFormat::AV_PIX_FMT_QSV,
+                    self.qsv_device,
+                    self.frames,
+                    0,
+                )
+            };
+            if frames_rc < 0 {
+                // SAFETY: `ctx` owns one reference.
+                unsafe { ffi::avcodec_free_context(&mut ctx) };
+                return Err(EncodeError::Ffmpeg(ffmpeg::Error::from(frames_rc)));
+            }
+        }
+
         let (primaries, transfer, space, range) = raw_color(&cfg.color);
-        // SAFETY: `ctx` is live, and `frames` is a live hardware frame context.
+        let (pix_fmt, hw_frames_src) = if is_qsv {
+            (ffi::AVPixelFormat::AV_PIX_FMT_QSV, self.qsv_frames)
+        } else {
+            (ffi::AVPixelFormat::AV_PIX_FMT_D3D11, self.frames)
+        };
+        // SAFETY: `ctx` is live, and `hw_frames_src` is a live hardware frame context.
         unsafe {
             let context = &mut *ctx;
             context.width = cfg.width as i32;
@@ -239,8 +286,8 @@ impl Module {
                 num: fps as i32,
                 den: 1,
             };
-            context.pix_fmt = ffi::AVPixelFormat::AV_PIX_FMT_D3D11;
-            context.hw_frames_ctx = ffi::av_buffer_ref(self.frames);
+            context.pix_fmt = pix_fmt;
+            context.hw_frames_ctx = ffi::av_buffer_ref(hw_frames_src);
             context.bit_rate = cfg.bitrate_bps as i64;
             context.rc_max_rate = (cfg.bitrate_bps as i64).saturating_mul(3) / 2;
             context.rc_buffer_size = cfg.bitrate_bps.min(i32::MAX as u64) as i32;
@@ -255,12 +302,9 @@ impl Module {
         }
 
         let mut options: *mut ffi::AVDictionary = ptr::null_mut();
-        set_option(&mut options, "forced-idr", "1");
-        set_option(&mut options, "preset", "p4");
-        set_option(&mut options, "tune", "ll");
-        set_option(&mut options, "multipass", "disabled");
-        set_option(&mut options, "rc", "vbr");
-        set_option(&mut options, "surfaces", "12");
+        for (key, value) in vendor_options(kind, cfg.load) {
+            set_option(&mut options, key, value);
+        }
         // SAFETY: the codec is the encoder found above and `ctx` was allocated
         // for it; the dictionary is freed right after.
         let opened = unsafe { ffi::avcodec_open2(ctx, codec, &mut options) };
@@ -298,11 +342,16 @@ impl Module {
         let ctx = std::mem::replace(&mut self.ctx, ptr::null_mut());
         let frames = std::mem::replace(&mut self.frames, ptr::null_mut());
         let device = std::mem::replace(&mut self.device, ptr::null_mut());
+        let qsv_device = std::mem::replace(&mut self.qsv_device, ptr::null_mut());
+        let qsv_frames = std::mem::replace(&mut self.qsv_frames, ptr::null_mut());
 
         Ok(D3d11Encoder {
             ctx,
             frames,
             device,
+            qsv_device,
+            qsv_frames,
+            is_qsv,
             device_raw: self.device_raw,
             params,
             format: self.format,
@@ -323,6 +372,12 @@ impl Drop for Module {
         unsafe {
             if !self.ctx.is_null() {
                 ffi::avcodec_free_context(&mut self.ctx);
+            }
+            if !self.qsv_frames.is_null() {
+                ffi::av_buffer_unref(&mut self.qsv_frames);
+            }
+            if !self.qsv_device.is_null() {
+                ffi::av_buffer_unref(&mut self.qsv_device);
             }
             if !self.frames.is_null() {
                 ffi::av_buffer_unref(&mut self.frames);
@@ -414,10 +469,50 @@ impl VideoEncoder for D3d11Encoder {
             }
         }
 
+        // For QSV encoders, map the D3D11 frame into the derived QSV frames context.
+        let mut send_frame = av_frame;
+        let mut qsv_frame: *mut ffi::AVFrame = ptr::null_mut();
+        if self.is_qsv {
+            // SAFETY: `self.qsv_frames` is live and `av_frame` holds a valid D3D11 surface.
+            qsv_frame = unsafe { ffi::av_frame_alloc() };
+            if qsv_frame.is_null() {
+                unsafe { ffi::av_frame_free(&mut av_frame) };
+                self.pool.release(&staged);
+                return Err(EncodeError::Ffmpeg(ffmpeg::Error::Unknown));
+            }
+            let map_rc = unsafe {
+                let raw_qsv = &mut *qsv_frame;
+                raw_qsv.format = ffi::AVPixelFormat::AV_PIX_FMT_QSV as i32;
+                raw_qsv.hw_frames_ctx = ffi::av_buffer_ref(self.qsv_frames);
+                ffi::av_hwframe_map(
+                    qsv_frame,
+                    av_frame,
+                    ffi::AV_HWFRAME_MAP_READ as i32,
+                )
+            };
+            if map_rc < 0 {
+                unsafe {
+                    ffi::av_frame_free(&mut qsv_frame);
+                    ffi::av_frame_free(&mut av_frame);
+                }
+                self.pool.release(&staged);
+                return Err(EncodeError::Ffmpeg(ffmpeg::Error::from(map_rc)));
+            }
+            unsafe {
+                let raw_qsv = &mut *qsv_frame;
+                raw_qsv.pts = frame.pts_ns;
+                if force {
+                    raw_qsv.pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
+                    raw_qsv.flags |= ffi::AV_FRAME_FLAG_KEY;
+                }
+            }
+            send_frame = qsv_frame;
+        }
+
         // SAFETY: the frame is complete; send does not take ownership of it, and
         // an EAGAIN leaves it untouched for the retry below.
         let result = loop {
-            let sent = unsafe { ffi::avcodec_send_frame(self.ctx, av_frame) };
+            let sent = unsafe { ffi::avcodec_send_frame(self.ctx, send_frame) };
             if sent >= 0 {
                 break Ok(());
             }
@@ -435,9 +530,14 @@ impl VideoEncoder for D3d11Encoder {
             }
         };
 
-        // SAFETY: the frame was allocated above and is still owned here. Release
+        // SAFETY: the frames were allocated above and are still owned here. Release
         // also runs `free_owner`, dropping the surface owner.
-        unsafe { ffi::av_frame_free(&mut av_frame) };
+        unsafe {
+            if !qsv_frame.is_null() {
+                ffi::av_frame_free(&mut qsv_frame);
+            }
+            ffi::av_frame_free(&mut av_frame);
+        }
         match result {
             // The surface stays in flight until this frame comes out as a packet.
             Ok(()) => {
@@ -642,6 +742,48 @@ fn set_option(options: &mut *mut ffi::AVDictionary, key: &str, value: &str) {
     }
 }
 
+/// Vendor-specific private encoder options parameterized by [`EncoderLoad`].
+pub(crate) fn vendor_options(
+    kind: EncoderKind,
+    load: EncoderLoad,
+) -> Vec<(&'static str, &'static str)> {
+    if kind.is_nvenc() {
+        let mut opts = vec![("forced-idr", "1"), ("rc", "vbr"), ("surfaces", "12")];
+        match load {
+            EncoderLoad::Light => {
+                opts.extend([("preset", "p1"), ("tune", "ull"), ("multipass", "disabled")]);
+            }
+            EncoderLoad::Balanced => {
+                opts.extend([("preset", "p4"), ("tune", "ll"), ("multipass", "disabled")]);
+            }
+            EncoderLoad::Quality => {
+                opts.extend([("preset", "p6"), ("tune", "hq"), ("multipass", "qres")]);
+            }
+        }
+        opts
+    } else if kind.is_amf() {
+        let mut opts = vec![("usage", "lowlatency"), ("rc", "vbr_latency")];
+        let quality = match load {
+            EncoderLoad::Light => "speed",
+            EncoderLoad::Balanced => "balanced",
+            EncoderLoad::Quality => "quality",
+        };
+        opts.push(("quality", quality));
+        opts
+    } else if kind.is_qsv() {
+        let mut opts = vec![("async_depth", "2"), ("forced_idr", "1")];
+        let preset = match load {
+            EncoderLoad::Light => "veryfast",
+            EncoderLoad::Balanced => "balanced",
+            EncoderLoad::Quality => "slow",
+        };
+        opts.push(("preset", preset));
+        opts
+    } else {
+        Vec::new()
+    }
+}
+
 impl Drop for D3d11Encoder {
     fn drop(&mut self) {
         // SAFETY: each pointer either is null or owns the reference it holds.
@@ -650,6 +792,12 @@ impl Drop for D3d11Encoder {
             if !self.ctx.is_null() {
                 ffi::avcodec_free_context(&mut self.ctx);
             }
+            if !self.qsv_frames.is_null() {
+                ffi::av_buffer_unref(&mut self.qsv_frames);
+            }
+            if !self.qsv_device.is_null() {
+                ffi::av_buffer_unref(&mut self.qsv_device);
+            }
             if !self.frames.is_null() {
                 ffi::av_buffer_unref(&mut self.frames);
             }
@@ -657,5 +805,46 @@ impl Drop for D3d11Encoder {
                 ffi::av_buffer_unref(&mut self.device);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vendor_options_map_load_presets_for_nvenc_amf_and_qsv() {
+        let nv_light = vendor_options(EncoderKind::HevcNvenc, EncoderLoad::Light);
+        assert!(nv_light.contains(&("preset", "p1")));
+        assert!(nv_light.contains(&("tune", "ull")));
+
+        let nv_bal = vendor_options(EncoderKind::Av1Nvenc, EncoderLoad::Balanced);
+        assert!(nv_bal.contains(&("preset", "p4")));
+        assert!(nv_bal.contains(&("tune", "ll")));
+
+        let nv_q = vendor_options(EncoderKind::H264Nvenc, EncoderLoad::Quality);
+        assert!(nv_q.contains(&("preset", "p6")));
+        assert!(nv_q.contains(&("multipass", "qres")));
+
+        let amf_light = vendor_options(EncoderKind::Av1Amf, EncoderLoad::Light);
+        assert!(amf_light.contains(&("usage", "lowlatency")));
+        assert!(amf_light.contains(&("quality", "speed")));
+
+        let amf_bal = vendor_options(EncoderKind::HevcAmf, EncoderLoad::Balanced);
+        assert!(amf_bal.contains(&("quality", "balanced")));
+
+        let amf_q = vendor_options(EncoderKind::H264Amf, EncoderLoad::Quality);
+        assert!(amf_q.contains(&("quality", "quality")));
+
+        let qsv_light = vendor_options(EncoderKind::H264Qsv, EncoderLoad::Light);
+        assert!(qsv_light.contains(&("preset", "veryfast")));
+
+        let qsv_bal = vendor_options(EncoderKind::HevcQsv, EncoderLoad::Balanced);
+        assert!(qsv_bal.contains(&("preset", "balanced")));
+
+        let qsv_q = vendor_options(EncoderKind::Av1Qsv, EncoderLoad::Quality);
+        assert!(qsv_q.contains(&("preset", "slow")));
+
+        assert!(vendor_options(EncoderKind::H264X264Sdr, EncoderLoad::Balanced).is_empty());
     }
 }

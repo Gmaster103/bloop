@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
 };
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 
 use bloop_core::clock::FramePacer;
 use bloop_core::color::ColorInfo;
@@ -67,20 +69,82 @@ pub struct CaptureSource {
     worker: Option<JoinHandle<()>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureTargetKind {
+    Display(u32),
+    Window { hwnd: isize },
+}
+
 impl CaptureSource {
-    /// Start capturing `display_id` on a dedicated high-priority worker thread,
-    /// optionally dropping frames faster than `cap_fps` before GPU conversion.
+    /// Start capturing `display_id` at full resolution (`scale = 1.0`).
     pub fn start(display_id: u32, cap_fps: Option<u32>) -> Result<Self, PlatformError> {
-        let device = DeviceHandle::for_display(display_id)?;
+        Self::start_with_scale(display_id, cap_fps, 1.0)
+    }
+
+    /// Start capturing `display_id` on a dedicated high-priority worker thread,
+    /// optionally scaling output on the GPU (`resolution_scale` in `0.5..=1.0`).
+    pub fn start_with_scale(
+        display_id: u32,
+        cap_fps: Option<u32>,
+        resolution_scale: f32,
+    ) -> Result<Self, PlatformError> {
+        Self::start_target(
+            CaptureTargetKind::Display(display_id),
+            display_id,
+            cap_fps,
+            resolution_scale,
+        )
+    }
+
+    /// Start capturing a single window `hwnd` via WGC `CreateForWindow`,
+    /// optionally scaling output on the GPU (`resolution_scale` in `0.5..=1.0`).
+    pub fn start_window(
+        hwnd: isize,
+        cap_fps: Option<u32>,
+        resolution_scale: f32,
+    ) -> Result<Self, PlatformError> {
+        if !crate::capture::is_window_alive(hwnd) {
+            return Err(PlatformError::WindowClosed);
+        }
+        // SAFETY: `hwnd` was verified live above.
+        let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) };
+        let display_id = crate::display::display_id_for_hmonitor(monitor).unwrap_or(0);
+        Self::start_target(
+            CaptureTargetKind::Window { hwnd },
+            display_id,
+            cap_fps,
+            resolution_scale,
+        )
+    }
+
+    fn start_target(
+        target: CaptureTargetKind,
+        device_display_id: u32,
+        cap_fps: Option<u32>,
+        resolution_scale: f32,
+    ) -> Result<Self, PlatformError> {
+        let device = DeviceHandle::for_display(device_display_id)?;
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Arc<SharedState>, PlatformError>>(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let safe_scale = if resolution_scale.is_finite() {
+            resolution_scale.clamp(0.5, 1.0)
+        } else {
+            1.0
+        };
 
         let worker_device = device.clone();
         let worker_stop = Arc::clone(&stop);
         let worker = thread::Builder::new()
             .name("bloop-wgc-capture".to_string())
             .spawn(move || {
-                run_capture_worker(worker_device, display_id, cap_fps, worker_stop, ready_tx);
+                run_capture_worker(
+                    worker_device,
+                    target,
+                    cap_fps,
+                    safe_scale,
+                    worker_stop,
+                    ready_tx,
+                );
             })
             .map_err(|_| PlatformError::CaptureUnavailable)?;
 
@@ -214,6 +278,8 @@ impl FrameSource for CaptureSource {
 }
 
 struct WorkerState {
+    target: CaptureTargetKind,
+    resolution_scale: f32,
     session: CaptureSession,
     color: ColorInfo,
     sdr_white_nits: Option<f32>,
@@ -230,16 +296,31 @@ struct WorkerState {
     readback_staging: StagingCache,
 }
 
+fn open_session(
+    device: &DeviceHandle,
+    target: CaptureTargetKind,
+) -> Result<CaptureSession, PlatformError> {
+    match target {
+        CaptureTargetKind::Display(display_id) => {
+            CaptureSession::start(device, display_id, WGC_POOL_FRAMES)
+        }
+        CaptureTargetKind::Window { hwnd } => {
+            CaptureSession::start_window(device, hwnd, WGC_POOL_FRAMES)
+        }
+    }
+}
+
 fn run_capture_worker(
     device: DeviceHandle,
-    display_id: u32,
+    target: CaptureTargetKind,
     cap_fps: Option<u32>,
+    resolution_scale: f32,
     stop: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<Result<Arc<SharedState>, PlatformError>>,
 ) {
     crate::system::elevate_capture_thread();
 
-    let session = match CaptureSession::start(&device, display_id, WGC_POOL_FRAMES) {
+    let session = match open_session(&device, target) {
         Ok(s) => s,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
@@ -277,6 +358,8 @@ fn run_capture_worker(
     let dxgi_factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().ok() };
     let now = Instant::now();
     let mut state = WorkerState {
+        target,
+        resolution_scale,
         session,
         color,
         sdr_white_nits,
@@ -294,7 +377,18 @@ fn run_capture_worker(
     };
 
     while !stop.load(Ordering::Acquire) {
-        poll_display_changes(&device, display_id, &mut state, &shared);
+        if let CaptureTargetKind::Window { hwnd } = state.target {
+            if !crate::capture::is_window_alive(hwnd) {
+                *shared.error.lock().expect("error lock") = Some(FrameSourceError::WindowClosed);
+                shared.frame_ready.notify_all();
+                return;
+            }
+            if crate::capture::is_window_minimized(hwnd) {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        }
+        poll_display_changes(&device, &mut state, &shared);
         handle_pending_still(&device, &mut state, &shared);
 
         let mut drained_any = false;
@@ -315,7 +409,7 @@ fn run_capture_worker(
                 }
                 Ok(None) => break,
                 Err(PlatformError::ContentSize) => {
-                    if let Err(err) = restart_session(&device, display_id, &mut state, &shared) {
+                    if let Err(err) = restart_session(&device, &mut state, &shared) {
                         *shared.error.lock().expect("error lock") = Some(source_error(err));
                         shared.frame_ready.notify_all();
                         return;
@@ -395,13 +489,14 @@ fn process_captured_frame(
         }
     }
 
+    let out_size = converter.output_size();
     let frame = Frame {
         pts_ns,
         handle: FrameHandle {
             raw: converted.as_raw(),
             device: device.pointer(),
-            width: frame_size.0,
-            height: frame_size.1,
+            width: out_size.0,
+            height: out_size.1,
             format,
             owner: Some(converted.into_owner()),
         },
@@ -421,7 +516,6 @@ fn process_captured_frame(
 
 fn poll_display_changes(
     device: &DeviceHandle,
-    display_id: u32,
     state: &mut WorkerState,
     shared: &SharedState,
 ) {
@@ -434,15 +528,34 @@ fn poll_display_changes(
         .dxgi_factory
         .as_ref()
         .is_some_and(|f| unsafe { f.IsCurrent().as_bool() });
-    if factory_current && state.last_full_color_check.elapsed() < FULL_COLOR_POLL_INTERVAL {
+    if factory_current
+        && state.last_full_color_check.elapsed() < FULL_COLOR_POLL_INTERVAL
+        && matches!(state.target, CaptureTargetKind::Display(_))
+    {
         return;
     }
     // SAFETY: refreshes the DXGI factory for subsequent `IsCurrent()` checks.
     state.dxgi_factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().ok() };
     state.last_full_color_check = Instant::now();
-    if let Some((new_color, new_size)) = crate::display::color_and_size(display_id) {
-        if new_color != state.color || new_size != state.display_size {
-            let _ = restart_session(device, display_id, state, shared);
+    match state.target {
+        CaptureTargetKind::Display(display_id) => {
+            if let Some((new_color, new_size)) = crate::display::color_and_size(display_id) {
+                if new_color != state.color || new_size != state.display_size {
+                    let _ = restart_session(device, state, shared);
+                }
+            }
+        }
+        CaptureTargetKind::Window { hwnd } => {
+            if !crate::capture::is_window_alive(hwnd) {
+                return;
+            }
+            // SAFETY: `hwnd` was verified live above.
+            let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) };
+            if let Some((_, info)) = crate::display::find_by_hmonitor(monitor) {
+                if info.color != state.color {
+                    let _ = restart_session(device, state, shared);
+                }
+            }
         }
     }
 }
@@ -481,14 +594,13 @@ fn wake_session(shared: &SharedState) {
     }
 }
 
-/// Restart the WGC capture session after a display mode or colour change.
+/// Restart the WGC capture session after a display mode, resize, or colour change.
 fn restart_session(
     device: &DeviceHandle,
-    display_id: u32,
     state: &mut WorkerState,
     shared: &SharedState,
 ) -> Result<(), PlatformError> {
-    let new_session = CaptureSession::start(device, display_id, WGC_POOL_FRAMES)?;
+    let new_session = open_session(device, state.target)?;
     let display = new_session.display().clone();
     let notifier = new_session.notifier();
 
@@ -517,7 +629,7 @@ fn restart_session(
     Ok(())
 }
 
-/// Build or rebuild the GPU converter for `color` and `frame_size`.
+/// Build or rebuild the GPU converter for `color`, `frame_size`, and `resolution_scale`.
 fn rebuild_converter(
     device: &DeviceHandle,
     state: &mut WorkerState,
@@ -525,12 +637,16 @@ fn rebuild_converter(
     frame_size: (u32, u32),
 ) -> Result<(), PlatformError> {
     let peak_nits = color.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
-    state.converter = Some(Converter::new_with_peak_nits(
+    let dst_size =
+        crate::convert::scaled_dimensions(frame_size.0, frame_size.1, state.resolution_scale);
+    state.converter = Some(Converter::new_scaled(
         device,
         converter_input(&color),
         GpuFormat::for_color(&color),
         frame_size.0,
         frame_size.1,
+        dst_size.0,
+        dst_size.1,
         peak_nits,
     )?);
     state.size = Some(frame_size);
@@ -576,6 +692,7 @@ pub(crate) fn converter_input(color: &ColorInfo) -> DxgiInput {
 /// Map platform errors across the `FrameSource` boundary.
 fn source_error(error: PlatformError) -> FrameSourceError {
     match error {
+        PlatformError::WindowClosed => FrameSourceError::WindowClosed,
         PlatformError::Win(win)
             if win.code() == DXGI_ERROR_DEVICE_REMOVED || win.code() == DXGI_ERROR_DEVICE_RESET =>
         {

@@ -758,6 +758,8 @@
                     data-tooltip="Roll-off curve for compressing bright HDR highlights into SDR BT.709."
                   >
                     <option value="hable">Hable (filmic)</option>
+                    <option value="bt2390">BT.2390 (GPU)</option>
+                    <option value="spline">Spline (GPU)</option>
                     <option value="mobius">Mobius</option>
                     <option value="reinhard">Reinhard</option>
                     <option value="clip">Clip</option>
@@ -968,12 +970,43 @@
         <div class="transport-left">
           <span id="capture-state-pill" class="state-pill is-idle">Idle</span>
 
+          <div class="transport-target-toggle" role="group" aria-label="Capture source type">
+            <button
+              id="btn-transport-mode-display"
+              type="button"
+              class="transport-mode-btn is-active"
+              data-tooltip="Capture an entire monitor."
+            >Display</button>
+            <button
+              id="btn-transport-mode-window"
+              type="button"
+              class="transport-mode-btn"
+              data-tooltip="Capture a single window via Windows Graphics Capture (zero-overhead standby when closed)."
+            >Window</button>
+          </div>
+
           <select
             id="transport-display"
             class="compact-select"
             aria-label="Capture display"
             data-tooltip="Select which monitor to capture. Colour space and peak nits come directly from DXGI."
           ></select>
+
+          <div id="transport-window-wrap" class="transport-window-wrap hidden">
+            <select
+              id="transport-window"
+              class="compact-select"
+              aria-label="Capture window"
+              data-tooltip="Select an open window to capture. Enters zero-overhead standby when closed."
+            ></select>
+            <button
+              id="btn-transport-window-refresh"
+              type="button"
+              class="btn-icon-xs"
+              aria-label="Refresh open windows"
+              data-tooltip="Refresh list of open windows."
+            >↻</button>
+          </div>
 
           <span
             id="transport-color-pill"
@@ -1107,9 +1140,26 @@
                     <input id="prof-name" type="text" data-tooltip="Friendly name shown in the topbar and system tray." />
                   </div>
                   <div class="field-col">
-                    <label for="prof-display">Capture Display</label>
-                    <select id="prof-display" data-tooltip="Monitor captured by this profile; colour space comes from DXGI."></select>
+                    <label>Capture Target</label>
+                    <div class="target-toggle" role="group" aria-label="Capture target mode">
+                      <button id="btn-prof-target-display" type="button" class="btn btn-secondary btn-xs is-active">Display</button>
+                      <button id="btn-prof-target-window" type="button" class="btn btn-secondary btn-xs">Window</button>
+                    </div>
                   </div>
+                </div>
+
+                <div id="prof-display-row" class="field-col">
+                  <label for="prof-display">Capture Display</label>
+                  <select id="prof-display" data-tooltip="Monitor captured by this profile; colour space comes from DXGI."></select>
+                </div>
+
+                <div id="prof-window-row" class="field-col hidden">
+                  <label for="prof-window">Capture Window</label>
+                  <div class="input-with-btn">
+                    <select id="prof-window" data-tooltip="Select an open window to capture via Windows Graphics Capture. When closed, bloop waits in zero-overhead standby."></select>
+                    <button id="btn-prof-window-refresh" type="button" class="btn btn-secondary btn-xs">Refresh</button>
+                  </div>
+                  <p id="prof-window-hint" class="setting-caption">Window capture enters zero-overhead standby until the target app opens.</p>
                 </div>
 
                 <div class="field-col">
@@ -1150,6 +1200,26 @@
                       <option value="hevc">HEVC Main10</option>
                       <option value="av1">AV1 10-bit</option>
                       <option value="h264">H.264 SDR fallback</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field-grid-2">
+                  <div class="field-col">
+                    <label for="prof-res-scale">Resolution Scale</label>
+                    <select id="prof-res-scale" data-tooltip="Downscale frames on the GPU before encoding to reduce load and buffer size.">
+                      <option value="1">100% (Native)</option>
+                      <option value="0.75">75%</option>
+                      <option value="0.5">50%</option>
+                    </select>
+                    <p id="prof-res-preview" class="setting-caption">Output matches source resolution.</p>
+                  </div>
+                  <div class="field-col">
+                    <label for="prof-encoder-load">Encoder Load</label>
+                    <select id="prof-encoder-load" data-tooltip="Tunes NVENC/AMF/QSV speed vs compression efficiency.">
+                      <option value="light">Light (Lowest GPU impact)</option>
+                      <option value="balanced">Balanced</option>
+                      <option value="quality">Quality</option>
                     </select>
                   </div>
                 </div>
@@ -1483,26 +1553,39 @@
                     <label for="set-tonemap-curve">Default Tonemap Curve</label>
                     <select id="set-tonemap-curve" data-tooltip="Default HDR→SDR highlight roll-off curve.">
                       <option value="hable">Hable (filmic)</option>
+                      <option value="bt2390">BT.2390 (GPU)</option>
+                      <option value="spline">Spline (GPU)</option>
                       <option value="mobius">Mobius</option>
                       <option value="reinhard">Reinhard</option>
                       <option value="clip">Clip</option>
                     </select>
                   </div>
                   <div class="field-col">
-                    <label for="set-cap-free">Free Cap (MiB)</label>
-                    <input id="set-cap-free" type="number" min="1" max="2048" value="10" data-tooltip="Overridable Discord Free upload limit in MiB." />
+                    <label for="set-export-accel">Export Acceleration</label>
+                    <select id="set-export-accel" data-tooltip="Auto (GPU) uses Vulkan libplacebo tonemapping and hardware H.264 encoding with automatic CPU fallback.">
+                      <option value="auto">Auto (GPU + fallback)</option>
+                      <option value="cpu_only">CPU Only</option>
+                    </select>
                   </div>
                 </div>
 
                 <div class="field-grid-2">
                   <div class="field-col">
+                    <label for="set-cap-free">Free Cap (MiB)</label>
+                    <input id="set-cap-free" type="number" min="1" max="2048" value="10" data-tooltip="Overridable Discord Free upload limit in MiB." />
+                  </div>
+                  <div class="field-col">
                     <label for="set-cap-nitro-basic">Nitro Basic Cap (MiB)</label>
                     <input id="set-cap-nitro-basic" type="number" min="1" max="4096" value="50" data-tooltip="Overridable Nitro Basic upload limit in MiB." />
                   </div>
+                </div>
+
+                <div class="field-grid-2">
                   <div class="field-col">
                     <label for="set-cap-nitro">Nitro Cap (MiB)</label>
                     <input id="set-cap-nitro" type="number" min="1" max="4096" value="500" data-tooltip="Overridable Nitro upload limit in MiB." />
                   </div>
+                  <div class="field-col"></div>
                 </div>
 
                 <div class="sub-heading">Default Preset Destinations</div>
@@ -1660,6 +1743,8 @@
                   <select id="compare-left-curve">
                     <option value="clip">Clip (reference)</option>
                     <option value="hable">Hable (filmic)</option>
+                    <option value="bt2390">BT.2390 (GPU)</option>
+                    <option value="spline">Spline (GPU)</option>
                     <option value="mobius">Mobius</option>
                     <option value="reinhard">Reinhard</option>
                   </select>
@@ -1677,6 +1762,8 @@
                   <label for="compare-right-curve">Right Curve</label>
                   <select id="compare-right-curve">
                     <option value="hable" selected>Hable (filmic)</option>
+                    <option value="bt2390">BT.2390 (GPU)</option>
+                    <option value="spline">Spline (GPU)</option>
                     <option value="mobius">Mobius</option>
                     <option value="reinhard">Reinhard</option>
                     <option value="clip">Clip</option>

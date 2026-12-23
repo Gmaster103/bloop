@@ -1620,6 +1620,74 @@ input[type="text"] {
   max-width: 240px;
 }
 
+.transport-target-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.transport-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1.2;
+}
+
+.transport-mode-btn:hover:not(:disabled) {
+  color: var(--text-0, var(--text-1));
+}
+
+.transport-mode-btn.is-active {
+  background: var(--accent, #3b82f6);
+  color: #fff;
+}
+
+.transport-mode-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.transport-window-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.btn-icon-xs {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-1);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.btn-icon-xs:hover:not(:disabled) {
+  background: var(--bg-3, var(--bg-1));
+  color: var(--text-0, #fff);
+}
+
+.btn-icon-xs:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .state-pill,
 .health-pill,
 .color-pill {
@@ -1642,6 +1710,58 @@ input[type="text"] {
   background: rgba(255, 77, 90, 0.2);
   color: #ff858e;
   border-color: rgba(255, 77, 90, 0.5);
+}
+
+.state-pill.is-waiting {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.queue-accel-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-left: auto;
+  margin-right: 6px;
+}
+
+.queue-accel-badge.is-gpu {
+  background: rgba(16, 185, 129, 0.15);
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.queue-accel-badge.is-cpu {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.target-toggle {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.target-toggle .btn.is-active {
+  background: var(--accent, #3b82f6);
+  color: #fff;
+  border-color: transparent;
+}
+
+.input-with-btn {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.input-with-btn select {
+  flex: 1;
+  min-width: 0;
 }
 
 .state-pill.is-failed,

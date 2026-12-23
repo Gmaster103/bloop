@@ -8,16 +8,35 @@ use serde::{Deserialize, Serialize};
 pub enum TonemapCurve {
     #[default]
     Hable,
+    Bt2390,
+    Spline,
     Mobius,
     Reinhard,
     Clip,
 }
 
 impl TonemapCurve {
-    /// FFmpeg `tonemap=` filter operator name.
+    /// FFmpeg CPU `tonemap=` filter operator name (`Bt2390`/`Spline` degrade to `hable`).
     pub fn as_ffmpeg_str(self) -> &'static str {
+        self.cpu_zscale_name()
+    }
+
+    /// FFmpeg CPU `zscale + tonemap` operator name (`Bt2390` and `Spline` degrade to `hable`).
+    pub fn cpu_zscale_name(self) -> &'static str {
+        match self {
+            TonemapCurve::Hable | TonemapCurve::Bt2390 | TonemapCurve::Spline => "hable",
+            TonemapCurve::Mobius => "mobius",
+            TonemapCurve::Reinhard => "reinhard",
+            TonemapCurve::Clip => "clip",
+        }
+    }
+
+    /// FFmpeg GPU `libplacebo=tonemapping=` operator name.
+    pub fn libplacebo_name(self) -> &'static str {
         match self {
             TonemapCurve::Hable => "hable",
+            TonemapCurve::Bt2390 => "bt.2390",
+            TonemapCurve::Spline => "spline",
             TonemapCurve::Mobius => "mobius",
             TonemapCurve::Reinhard => "reinhard",
             TonemapCurve::Clip => "clip",
@@ -64,7 +83,47 @@ pub fn build_hdr_to_sdr_filter(cfg: &TonemapConfig, max_height: Option<u32>) -> 
          zscale=t=linear:npl={npl:.2},format=gbrpf32le,zscale=p=bt709,\
          tonemap=tonemap={curve}:desat={desat:.2}:peak={peak:.2},\
          zscale=t=bt709:m=bt709:r=tv{scale},format=yuv420p",
-        curve = cfg.curve.as_ffmpeg_str()
+        curve = cfg.curve.cpu_zscale_name()
+    )
+}
+
+/// Build an FFmpeg GPU Vulkan `libplacebo` filter chain converting 10-bit PQ BT.2020
+/// HDR input to 8-bit `output_pix_fmt` (`nv12` or `yuv420p`) BT.709 limited-range SDR,
+/// optionally capping output height while keeping even dimensions.
+pub fn build_hdr_to_sdr_libplacebo_filter(
+    cfg: &TonemapConfig,
+    max_height: Option<u32>,
+    output_pix_fmt: &str,
+) -> String {
+    let scale_opts = max_height
+        .map(|h| format!("w='trunc(iw*min(1,{h}/ih)/2)*2':h='trunc(min(ih,{h})/2)*2':"))
+        .unwrap_or_default();
+    let curve = cfg.curve.libplacebo_name();
+    format!(
+        "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv,\
+         hwupload,libplacebo={scale_opts}tonemapping={curve}:peak_detect=false:contrast_recovery=0:\
+         gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:\
+         format={output_pix_fmt},hwdownload,format={output_pix_fmt}"
+    )
+}
+
+/// Build an FFmpeg GPU `libplacebo` + 1080×1920 centre-crop SDR BT.709 filter chain.
+pub fn build_tiktok_centre_crop_libplacebo_filter(cfg: &TonemapConfig) -> String {
+    let hdr_base = build_hdr_to_sdr_libplacebo_filter(cfg, None, "yuv420p");
+    let crop_chain =
+        "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1,format=yuv420p";
+    format!("{hdr_base},{crop_chain}")
+}
+
+/// Build an FFmpeg `-filter_complex` segment using Vulkan `libplacebo` for HDR→SDR
+/// and CPU `split/boxblur/overlay` for 1080×1920 blurred-bars TikTok reframing.
+pub fn build_tiktok_blurred_bars_libplacebo_complex(cfg: &TonemapConfig) -> String {
+    let hdr_base = build_hdr_to_sdr_libplacebo_filter(cfg, None, "yuv420p");
+    format!(
+        "[0:v:0]{hdr_base},split=2[bg0][fg0];\
+         [bg0]scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,boxblur=25:5[bg];\
+         [fg0]scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[fg];\
+         [bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]"
     )
 }
 
@@ -144,5 +203,66 @@ mod tests {
         let bb_sdr = build_tiktok_blurred_bars_complex(false, &TonemapConfig::default());
         assert!(bb_sdr.starts_with("[0:v:0]split=2"));
         assert!(bb_sdr.ends_with("[vout]"));
+    }
+
+    #[test]
+    fn libplacebo_filters_support_all_six_curves_and_cpu_degradation() {
+        let cases = [
+            (TonemapCurve::Hable, "hable", "hable"),
+            (TonemapCurve::Bt2390, "bt.2390", "hable"),
+            (TonemapCurve::Spline, "spline", "hable"),
+            (TonemapCurve::Mobius, "mobius", "mobius"),
+            (TonemapCurve::Reinhard, "reinhard", "reinhard"),
+            (TonemapCurve::Clip, "clip", "clip"),
+        ];
+        for (curve, gpu_name, cpu_name) in cases {
+            assert_eq!(curve.libplacebo_name(), gpu_name);
+            assert_eq!(curve.cpu_zscale_name(), cpu_name);
+            let cfg = TonemapConfig {
+                curve,
+                ..TonemapConfig::default()
+            };
+            let gpu_vf = build_hdr_to_sdr_libplacebo_filter(&cfg, Some(720), "nv12");
+            assert!(gpu_vf.contains("hwupload,libplacebo="));
+            assert!(gpu_vf.contains(&format!("tonemapping={gpu_name}")));
+            assert!(gpu_vf.contains("peak_detect=false"));
+            assert!(gpu_vf.contains("gamut_mode=perceptual"));
+            assert!(gpu_vf.contains("hwdownload,format=nv12"));
+            assert!(gpu_vf.contains("min(ih,720)"));
+
+            let cpu_vf = build_hdr_to_sdr_filter(&cfg, None);
+            assert!(cpu_vf.contains(&format!("tonemap=tonemap={cpu_name}")));
+        }
+
+        let cfg = TonemapConfig {
+            curve: TonemapCurve::Bt2390,
+            ..TonemapConfig::default()
+        };
+        let cc = build_tiktok_centre_crop_libplacebo_filter(&cfg);
+        assert!(cc.contains("tonemapping=bt.2390"));
+        assert!(cc.contains("hwdownload,format=yuv420p,scale=1080:1920"));
+        assert!(cc.ends_with(",format=yuv420p"));
+
+        let bb = build_tiktok_blurred_bars_libplacebo_complex(&cfg);
+        assert!(bb.starts_with("[0:v:0]"));
+        assert!(bb.contains("tonemapping=bt.2390"));
+        assert!(bb.contains("hwdownload,format=yuv420p,split=2[bg0][fg0]"));
+        assert!(bb.ends_with("[vout]"));
+    }
+
+    #[test]
+    fn tonemap_curve_serde_handles_bt2390_and_spline() {
+        let j1 = serde_json::to_string(&TonemapCurve::Bt2390).unwrap();
+        assert_eq!(j1, "\"bt2390\"");
+        assert_eq!(
+            serde_json::from_str::<TonemapCurve>(&j1).unwrap(),
+            TonemapCurve::Bt2390
+        );
+        let j2 = serde_json::to_string(&TonemapCurve::Spline).unwrap();
+        assert_eq!(j2, "\"spline\"");
+        assert_eq!(
+            serde_json::from_str::<TonemapCurve>(&j2).unwrap(),
+            TonemapCurve::Spline
+        );
     }
 }

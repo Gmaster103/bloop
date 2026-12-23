@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIOutput6, DXGI_ERROR_NOT_FOUND,
     DXGI_OUTPUT_DESC1,
 };
-use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, HMONITOR};
 
 use crate::PlatformError;
 
@@ -96,6 +96,30 @@ pub(crate) fn output_desc(id: u32) -> Option<DXGI_OUTPUT_DESC1> {
 /// cannot be described; [`output_desc`] tells the two apart.
 pub(crate) fn find(id: u32) -> Option<(DXGI_OUTPUT_DESC1, DisplayInfo)> {
     let desc = output_desc(id)?;
+    let color = color_of(desc.ColorSpace, desc.MaxLuminance)?;
+    let info = describe(id, &desc, color)?;
+    Some((desc, info))
+}
+
+/// Resolve the bloop `display_id` owning `hmonitor`, if attached.
+pub(crate) fn display_id_for_hmonitor(hmonitor: HMONITOR) -> Option<u32> {
+    if hmonitor.is_invalid() {
+        return None;
+    }
+    outputs()
+        .into_iter()
+        .find(|(_, desc)| desc.Monitor == hmonitor)
+        .map(|(id, _)| id)
+}
+
+/// Resolve the DXGI description and [`DisplayInfo`] for the monitor handle `hmonitor`.
+pub(crate) fn find_by_hmonitor(hmonitor: HMONITOR) -> Option<(DXGI_OUTPUT_DESC1, DisplayInfo)> {
+    if hmonitor.is_invalid() {
+        return None;
+    }
+    let (id, desc) = outputs()
+        .into_iter()
+        .find(|(_, desc)| desc.Monitor == hmonitor)?;
     let color = color_of(desc.ColorSpace, desc.MaxLuminance)?;
     let info = describe(id, &desc, color)?;
     Some((desc, info))

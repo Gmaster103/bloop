@@ -314,6 +314,7 @@ fn pipeline_muxes_multiple_stems_rotates_and_saves_playable_mkv() {
             record_preroll: false,
             merge_audio_tracks: false,
             audio_stem_gains: Vec::new(),
+        encoder_load: bloop_core::encode::EncoderLoad::Balanced,
         },
         parts,
     )
@@ -471,6 +472,7 @@ fn device_loss_pads_silence_and_restores_without_stopping_capture() {
             record_preroll: false,
             merge_audio_tracks: false,
             audio_stem_gains: Vec::new(),
+        encoder_load: bloop_core::encode::EncoderLoad::Balanced,
         },
         parts,
     )
@@ -628,6 +630,7 @@ fn pipeline_merges_multiple_stems_into_single_playable_mkv() {
             record_preroll: false,
             merge_audio_tracks: true,
             audio_stem_gains: vec![1.0, 1.0],
+            encoder_load: bloop_core::encode::EncoderLoad::Balanced,
         },
         parts,
     )
@@ -824,6 +827,7 @@ fn merged_audio_survives_single_stem_device_loss() {
             record_preroll: false,
             merge_audio_tracks: true,
             audio_stem_gains: vec![1.0, 1.0],
+            encoder_load: bloop_core::encode::EncoderLoad::Balanced,
         },
         parts,
     )

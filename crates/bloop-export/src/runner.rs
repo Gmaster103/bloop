@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Instant;
 
@@ -14,10 +15,246 @@ use serde::{Deserialize, Serialize};
 use crate::fit::{compute_fit, FitEstimate, DEFAULT_AUDIO_BPS};
 use crate::preset::{AudioMixOptions, ExportPreset, TikTokReframe};
 use crate::tonemap::{
-    build_hdr_to_sdr_filter, build_sdr_scale_filter, build_tiktok_blurred_bars_complex,
-    build_tiktok_centre_crop_filter, TonemapConfig,
+    build_hdr_to_sdr_filter, build_hdr_to_sdr_libplacebo_filter, build_sdr_scale_filter,
+    build_tiktok_blurred_bars_complex, build_tiktok_blurred_bars_libplacebo_complex,
+    build_tiktok_centre_crop_filter, build_tiktok_centre_crop_libplacebo_filter, TonemapConfig,
 };
 use crate::trim::TrimRange;
+
+/// User-selectable export acceleration policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportAcceleration {
+    #[default]
+    Auto,
+    CpuOnly,
+}
+
+/// Hardware H.264 encoder available to FFmpeg exports and proxies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportHwEncoder {
+    Nvenc,
+    Amf,
+    Qsv,
+}
+
+impl ExportHwEncoder {
+    /// FFmpeg encoder name.
+    pub fn codec_name(self) -> &'static str {
+        match self {
+            ExportHwEncoder::Nvenc => "h264_nvenc",
+            ExportHwEncoder::Amf => "h264_amf",
+            ExportHwEncoder::Qsv => "h264_qsv",
+        }
+    }
+}
+
+/// Session-cached GPU export capabilities probed from the active FFmpeg binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExportCapabilities {
+    pub vulkan_libplacebo: bool,
+    pub hw_h264: Option<ExportHwEncoder>,
+}
+
+/// Probe Vulkan `libplacebo` and hardware H.264 encoder availability once per process.
+pub fn probe_export_capabilities() -> ExportCapabilities {
+    static CAPS: OnceLock<ExportCapabilities> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let vulkan_libplacebo = probe_vulkan_libplacebo();
+        let hw_h264 = [
+            ExportHwEncoder::Nvenc,
+            ExportHwEncoder::Amf,
+            ExportHwEncoder::Qsv,
+        ]
+        .into_iter()
+        .find(|enc| probe_hw_h264_encoder(*enc));
+        ExportCapabilities {
+            vulkan_libplacebo,
+            hw_h264,
+        }
+    })
+}
+
+fn probe_vulkan_libplacebo() -> bool {
+    let mut cmd = tool_command(ffmpeg_bin());
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-init_hw_device",
+        "vulkan=vk",
+        "-filter_hw_device",
+        "vk",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=160x90:d=0.05,format=p010le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+        "-vf",
+        "hwupload,libplacebo=tonemapping=bt.2390:peak_detect=false:contrast_recovery=0:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,hwdownload,format=nv12",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]);
+    cmd.output().is_ok_and(|out| out.status.success())
+}
+
+fn probe_hw_h264_encoder(enc: ExportHwEncoder) -> bool {
+    let mut cmd = tool_command(ffmpeg_bin());
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=160x90:d=0.05,format=nv12",
+        "-frames:v",
+        "1",
+        "-c:v",
+        enc.codec_name(),
+        "-f",
+        "null",
+        "-",
+    ]);
+    cmd.output().is_ok_and(|out| out.status.success())
+}
+
+fn short_fallback_reason(err: &ExportError) -> String {
+    let msg = err.to_string();
+    let line = msg
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("GPU export failed")
+        .trim();
+    if line.chars().count() > 160 {
+        let mut s: String = line.chars().take(157).collect();
+        s.push_str("...");
+        s
+    } else {
+        line.to_string()
+    }
+}
+
+/// MP4 video codec tag for HDR stream-copy passthrough (`hevc` -> `hvc1`, `av1` -> `av01`).
+pub fn passthrough_video_tag(video_codec: &str) -> Option<&'static str> {
+    if video_codec.eq_ignore_ascii_case("hevc") {
+        Some("hvc1")
+    } else if video_codec.eq_ignore_ascii_case("av1") {
+        Some("av01")
+    } else {
+        None
+    }
+}
+
+enum HwH264Mode {
+    Proxy,
+    Bitrate {
+        target_bps: u64,
+        max_bps: u64,
+        buf_bps: u64,
+    },
+}
+
+fn append_hw_h264_args(cmd: &mut Command, enc: ExportHwEncoder, mode: HwH264Mode) {
+    cmd.args(["-c:v", enc.codec_name()]);
+    match (enc, mode) {
+        (ExportHwEncoder::Nvenc, HwH264Mode::Proxy) => {
+            cmd.args(["-preset", "p1", "-rc", "vbr", "-cq", "26", "-b:v", "0"]);
+        }
+        (ExportHwEncoder::Amf, HwH264Mode::Proxy) => {
+            cmd.args(["-quality", "speed", "-rc", "cqp", "-qp_i", "26", "-qp_p", "26"]);
+        }
+        (ExportHwEncoder::Qsv, HwH264Mode::Proxy) => {
+            cmd.args(["-preset", "veryfast", "-global_quality", "26"]);
+        }
+        (
+            ExportHwEncoder::Nvenc,
+            HwH264Mode::Bitrate {
+                target_bps,
+                max_bps,
+                buf_bps,
+            },
+        ) => {
+            cmd.args([
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-b:v",
+                &format!("{}k", (target_bps / 1000).max(300)),
+                "-maxrate",
+                &format!("{}k", (max_bps / 1000).max(450)),
+                "-bufsize",
+                &format!("{}k", (buf_bps / 1000).max(600)),
+            ]);
+        }
+        (
+            ExportHwEncoder::Amf,
+            HwH264Mode::Bitrate {
+                target_bps,
+                max_bps,
+                buf_bps,
+            },
+        ) => {
+            cmd.args([
+                "-quality",
+                "balanced",
+                "-rc",
+                "vbr_latency",
+                "-b:v",
+                &format!("{}k", (target_bps / 1000).max(300)),
+                "-maxrate",
+                &format!("{}k", (max_bps / 1000).max(450)),
+                "-bufsize",
+                &format!("{}k", (buf_bps / 1000).max(600)),
+            ]);
+        }
+        (
+            ExportHwEncoder::Qsv,
+            HwH264Mode::Bitrate {
+                target_bps,
+                max_bps,
+                buf_bps,
+            },
+        ) => {
+            cmd.args([
+                "-preset",
+                "medium",
+                "-b:v",
+                &format!("{}k", (target_bps / 1000).max(300)),
+                "-maxrate",
+                &format!("{}k", (max_bps / 1000).max(450)),
+                "-bufsize",
+                &format!("{}k", (buf_bps / 1000).max(600)),
+            ]);
+        }
+    }
+    cmd.args([
+        "-pix_fmt",
+        "nv12",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-color_range",
+        "tv",
+        "-movflags",
+        "+faststart",
+    ]);
+}
+
+fn append_vulkan_hw_args(cmd: &mut Command) {
+    cmd.args([
+        "-init_hw_device",
+        "vulkan=vk",
+        "-filter_hw_device",
+        "vk",
+    ]);
+}
 
 /// Probed properties of an MKV master or MP4 clip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,6 +483,8 @@ pub struct ExportResult {
     pub bytes: u64,
     pub duration_s: f64,
     pub fit: Option<FitEstimate>,
+    pub used_gpu: bool,
+    pub fallback_reason: Option<String>,
 }
 
 /// Errors returned while probing or exporting clips.
@@ -449,16 +688,51 @@ pub fn extract_poster(
     is_hdr: bool,
     tonemap: &TonemapConfig,
 ) -> Result<PathBuf, ExportError> {
+    extract_poster_with_accel(input, output, is_hdr, tonemap, ExportAcceleration::Auto)
+}
+
+/// Extract a single SDR thumbnail from the first keyframe (`<= 360p`) honoring `accel`.
+pub fn extract_poster_with_accel(
+    input: &Path,
+    output: &Path,
+    is_hdr: bool,
+    tonemap: &TonemapConfig,
+    accel: ExportAcceleration,
+) -> Result<PathBuf, ExportError> {
     ensure_parent_dir(output)?;
+    let use_gpu = is_hdr
+        && accel == ExportAcceleration::Auto
+        && probe_export_capabilities().vulkan_libplacebo;
+    if use_gpu && try_extract_poster(input, output, is_hdr, tonemap, true).is_ok() {
+        return Ok(output.to_path_buf());
+    }
+    try_extract_poster(input, output, is_hdr, tonemap, false)
+}
+
+fn try_extract_poster(
+    input: &Path,
+    output: &Path,
+    is_hdr: bool,
+    tonemap: &TonemapConfig,
+    use_vulkan: bool,
+) -> Result<PathBuf, ExportError> {
     let temp = temp_sibling(output);
     let vf = if is_hdr {
-        build_hdr_to_sdr_filter(tonemap, Some(360))
+        if use_vulkan {
+            build_hdr_to_sdr_libplacebo_filter(tonemap, Some(360), "yuv420p")
+        } else {
+            build_hdr_to_sdr_filter(tonemap, Some(360))
+        }
     } else {
         build_sdr_scale_filter(Some(360))
     };
 
     let mut cmd = tool_command(ffmpeg_bin());
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if use_vulkan && is_hdr {
+        append_vulkan_hw_args(&mut cmd);
+    }
+    cmd.arg("-i")
         .arg(input)
         .args(["-frames:v", "1", "-vf", &vf, "-an"]);
     if output.extension().and_then(|e| e.to_str()) == Some("jpg") {
@@ -478,7 +752,44 @@ pub fn extract_comparison_frame(
     is_hdr: bool,
     tonemap: &TonemapConfig,
 ) -> Result<PathBuf, ExportError> {
+    extract_comparison_frame_with_accel(
+        input,
+        output,
+        time_s,
+        is_hdr,
+        tonemap,
+        ExportAcceleration::Auto,
+    )
+}
+
+/// Extract a single 720p SDR comparison PNG at `time_s` honoring `accel`.
+pub fn extract_comparison_frame_with_accel(
+    input: &Path,
+    output: &Path,
+    time_s: f64,
+    is_hdr: bool,
+    tonemap: &TonemapConfig,
+    accel: ExportAcceleration,
+) -> Result<PathBuf, ExportError> {
     ensure_parent_dir(output)?;
+    let use_gpu = is_hdr
+        && accel == ExportAcceleration::Auto
+        && probe_export_capabilities().vulkan_libplacebo;
+    if use_gpu && try_extract_comparison_frame(input, output, time_s, is_hdr, tonemap, true).is_ok()
+    {
+        return Ok(output.to_path_buf());
+    }
+    try_extract_comparison_frame(input, output, time_s, is_hdr, tonemap, false)
+}
+
+fn try_extract_comparison_frame(
+    input: &Path,
+    output: &Path,
+    time_s: f64,
+    is_hdr: bool,
+    tonemap: &TonemapConfig,
+    use_vulkan: bool,
+) -> Result<PathBuf, ExportError> {
     let temp = temp_sibling(output);
     let clamped_s = if time_s.is_finite() {
         time_s.max(0.0)
@@ -486,24 +797,24 @@ pub fn extract_comparison_frame(
         0.0
     };
     let vf = if is_hdr {
-        build_hdr_to_sdr_filter(tonemap, Some(720))
+        if use_vulkan {
+            build_hdr_to_sdr_libplacebo_filter(tonemap, Some(720), "yuv420p")
+        } else {
+            build_hdr_to_sdr_filter(tonemap, Some(720))
+        }
     } else {
         build_sdr_scale_filter(Some(720))
     };
 
     let mut cmd = tool_command(ffmpeg_bin());
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-ss",
-        &format!("{clamped_s:.3}"),
-        "-i",
-    ])
-    .arg(input)
-    .args(["-frames:v", "1", "-vf", &vf, "-an"])
-    .arg(&temp);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if use_vulkan && is_hdr {
+        append_vulkan_hw_args(&mut cmd);
+    }
+    cmd.args(["-ss", &format!("{clamped_s:.3}"), "-i"])
+        .arg(input)
+        .args(["-frames:v", "1", "-vf", &vf, "-an"])
+        .arg(&temp);
 
     run_atomic_ffmpeg(cmd, &temp, output)?;
     Ok(output.to_path_buf())
@@ -564,48 +875,145 @@ pub fn generate_proxy_with_progress(
     tonemap: &TonemapConfig,
     on_progress: Option<ProgressFn<'_>>,
 ) -> Result<PathBuf, ExportError> {
+    generate_proxy_with_options(
+        input,
+        output,
+        is_hdr,
+        tonemap,
+        ExportAcceleration::Auto,
+        on_progress,
+    )
+    .map(|(path, _, _)| path)
+}
+
+/// Generate a 720p 8-bit SDR H.264/AAC MP4 preview proxy with GPU acceleration and CPU fallback.
+/// Returns `(output_path, used_gpu, fallback_reason)`.
+pub fn generate_proxy_with_options(
+    input: &Path,
+    output: &Path,
+    is_hdr: bool,
+    tonemap: &TonemapConfig,
+    accel: ExportAcceleration,
+    on_progress: Option<ProgressFn<'_>>,
+) -> Result<(PathBuf, bool, Option<String>), ExportError> {
     ensure_parent_dir(output)?;
     let probe = probe_media(input)?;
+    let effective_hdr = is_hdr || probe.is_hdr;
+    let caps = if accel == ExportAcceleration::Auto {
+        probe_export_capabilities()
+    } else {
+        ExportCapabilities::default()
+    };
+    let use_vulkan = effective_hdr && caps.vulkan_libplacebo;
+    let hw_enc = caps.hw_h264;
+    let attempt_gpu = use_vulkan || hw_enc.is_some();
+
+    if attempt_gpu {
+        match try_generate_proxy(
+            input,
+            output,
+            &probe,
+            effective_hdr,
+            tonemap,
+            use_vulkan,
+            hw_enc,
+            on_progress,
+        ) {
+            Ok(()) => return Ok((output.to_path_buf(), true, None)),
+            Err(err) => {
+                let reason = short_fallback_reason(&err);
+                try_generate_proxy(
+                    input,
+                    output,
+                    &probe,
+                    effective_hdr,
+                    tonemap,
+                    false,
+                    None,
+                    on_progress,
+                )?;
+                return Ok((output.to_path_buf(), false, Some(reason)));
+            }
+        }
+    }
+
+    try_generate_proxy(
+        input,
+        output,
+        &probe,
+        effective_hdr,
+        tonemap,
+        false,
+        None,
+        on_progress,
+    )?;
+    Ok((output.to_path_buf(), false, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_generate_proxy(
+    input: &Path,
+    output: &Path,
+    probe: &MediaProbe,
+    is_hdr: bool,
+    tonemap: &TonemapConfig,
+    use_vulkan: bool,
+    hw_enc: Option<ExportHwEncoder>,
+    on_progress: Option<ProgressFn<'_>>,
+) -> Result<(), ExportError> {
     let temp = temp_sibling(output);
-    let vf = if is_hdr || probe.is_hdr {
-        build_hdr_to_sdr_filter(tonemap, Some(720))
+    let out_fmt = if hw_enc.is_some() { "nv12" } else { "yuv420p" };
+    let vf = if is_hdr {
+        if use_vulkan {
+            build_hdr_to_sdr_libplacebo_filter(tonemap, Some(720), out_fmt)
+        } else {
+            build_hdr_to_sdr_filter(tonemap, Some(720))
+        }
+    } else if hw_enc.is_some() {
+        "scale=-2:'min(ih,720)':flags=lanczos,format=nv12".to_string()
     } else {
         build_sdr_scale_filter(Some(720))
     };
     let audio_opts = AudioMixOptions::default();
 
     let mut cmd = tool_command(ffmpeg_bin());
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(input);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if use_vulkan {
+        append_vulkan_hw_args(&mut cmd);
+    }
+    cmd.arg("-i").arg(input);
     apply_filters_and_audio(
         &mut cmd,
         VideoFilterSpec::Simple(&vf),
         probe.audio_streams,
         &audio_opts,
     );
-    cmd.args([
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "24",
-        "-pix_fmt",
-        "yuv420p",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-colorspace",
-        "bt709",
-        "-color_range",
-        "tv",
-        "-movflags",
-        "+faststart",
-    ]);
+    if let Some(enc) = hw_enc {
+        append_hw_h264_args(&mut cmd, enc, HwH264Mode::Proxy);
+    } else {
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-movflags",
+            "+faststart",
+        ]);
+    }
 
-    run_atomic_ffmpeg_with_progress(cmd, &temp, output, probe.duration_s, on_progress)?;
-    Ok(output.to_path_buf())
+    run_atomic_ffmpeg_with_progress(cmd, &temp, output, probe.duration_s, on_progress)
 }
 
 /// Export `input` to `output` according to `preset`, mixing audio stems and
@@ -636,6 +1044,26 @@ pub fn export_clip_range_with_progress(
     range: Option<TrimRange>,
     on_progress: Option<ProgressFn<'_>>,
 ) -> Result<ExportResult, ExportError> {
+    export_clip_range_with_options(
+        input,
+        output,
+        preset,
+        range,
+        ExportAcceleration::Auto,
+        on_progress,
+    )
+}
+
+/// Export `input` (or an optional `[start_s, end_s]` window) honoring `accel` with
+/// transparent CPU fallback when GPU tonemapping or hardware encoding fails.
+pub fn export_clip_range_with_options(
+    input: &Path,
+    output: &Path,
+    preset: &ExportPreset,
+    range: Option<TrimRange>,
+    accel: ExportAcceleration,
+    on_progress: Option<ProgressFn<'_>>,
+) -> Result<ExportResult, ExportError> {
     ensure_parent_dir(output)?;
     let probe = probe_media(input)?;
     let clamped_range = match range {
@@ -643,10 +1071,127 @@ pub fn export_clip_range_with_progress(
         None => None,
     };
     let effective_duration_s = clamped_range.map_or(probe.duration_s, |r| r.duration_s());
-    let temp = temp_sibling(output);
 
+    let caps = if accel == ExportAcceleration::Auto {
+        probe_export_capabilities()
+    } else {
+        ExportCapabilities::default()
+    };
+
+    let (use_vulkan, hw_enc) = match preset {
+        // Discord tight-cap fitting always encodes on libx264 for accurate bitrate control,
+        // while still using Vulkan libplacebo for HDR->SDR tonemapping when available.
+        ExportPreset::Discord { .. } => (probe.is_hdr && caps.vulkan_libplacebo, None),
+        ExportPreset::YouTube {
+            passthrough_hdr, ..
+        } => {
+            let is_copy = *passthrough_hdr
+                && probe.is_hdr
+                && passthrough_video_tag(&probe.video_codec).is_some();
+            if is_copy {
+                (false, None)
+            } else {
+                (probe.is_hdr && caps.vulkan_libplacebo, caps.hw_h264)
+            }
+        }
+        ExportPreset::TikTok { .. } => {
+            // TikTok reframe graph runs CPU crop/blur/overlay after tonemapping; keep
+            // libplacebo for HDR->SDR and HW H.264 for final encode when available.
+            (probe.is_hdr && caps.vulkan_libplacebo, caps.hw_h264)
+        }
+        ExportPreset::Custom {
+            hdr_passthrough, ..
+        } => {
+            let is_copy = *hdr_passthrough
+                && probe.is_hdr
+                && passthrough_video_tag(&probe.video_codec).is_some();
+            if is_copy {
+                (false, None)
+            } else {
+                (probe.is_hdr && caps.vulkan_libplacebo, caps.hw_h264)
+            }
+        }
+    };
+
+    let attempt_gpu = use_vulkan || hw_enc.is_some();
+    let (fit, used_gpu, fallback_reason) = if attempt_gpu {
+        match try_export_clip(
+            input,
+            output,
+            &probe,
+            preset,
+            clamped_range,
+            effective_duration_s,
+            use_vulkan,
+            hw_enc,
+            on_progress,
+        ) {
+            Ok(fit) => (fit, true, None),
+            Err(ExportError::ExceedsUploadCap(e)) => return Err(ExportError::ExceedsUploadCap(e)),
+            Err(ExportError::Unsupported(e)) => return Err(ExportError::Unsupported(e)),
+            Err(err) => {
+                let reason = short_fallback_reason(&err);
+                let fit = try_export_clip(
+                    input,
+                    output,
+                    &probe,
+                    preset,
+                    clamped_range,
+                    effective_duration_s,
+                    false,
+                    None,
+                    on_progress,
+                )?;
+                (fit, false, Some(reason))
+            }
+        }
+    } else {
+        let fit = try_export_clip(
+            input,
+            output,
+            &probe,
+            preset,
+            clamped_range,
+            effective_duration_s,
+            false,
+            None,
+            on_progress,
+        )?;
+        (fit, false, None)
+    };
+
+    let bytes = fs::metadata(output)?.len();
+    let final_probe = probe_media(output).ok();
+    let duration_s = final_probe.map_or(effective_duration_s, |p| p.duration_s);
+
+    Ok(ExportResult {
+        path: output.to_path_buf(),
+        bytes,
+        duration_s,
+        fit,
+        used_gpu,
+        fallback_reason,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_export_clip(
+    input: &Path,
+    output: &Path,
+    probe: &MediaProbe,
+    preset: &ExportPreset,
+    clamped_range: Option<TrimRange>,
+    effective_duration_s: f64,
+    use_vulkan: bool,
+    hw_enc: Option<ExportHwEncoder>,
+    on_progress: Option<ProgressFn<'_>>,
+) -> Result<Option<FitEstimate>, ExportError> {
+    let temp = temp_sibling(output);
     let mut cmd = tool_command(ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if use_vulkan {
+        append_vulkan_hw_args(&mut cmd);
+    }
     if let Some(r) = clamped_range {
         cmd.args(["-ss", &format!("{:.6}", r.start_s)]);
     }
@@ -676,7 +1221,11 @@ pub fn export_clip_range_with_progress(
             }
             let height = Some(estimate.recommended_height);
             let vf = if probe.is_hdr {
-                build_hdr_to_sdr_filter(tonemap, height)
+                if use_vulkan {
+                    build_hdr_to_sdr_libplacebo_filter(tonemap, height, "yuv420p")
+                } else {
+                    build_hdr_to_sdr_filter(tonemap, height)
+                }
             } else {
                 build_sdr_scale_filter(height)
             };
@@ -721,44 +1270,73 @@ pub fn export_clip_range_with_progress(
             tonemap,
             audio,
         } => {
-            if *passthrough_hdr && probe.is_hdr && probe.video_codec == "hevc" {
+            if let Some(tag) = (*passthrough_hdr && probe.is_hdr)
+                .then(|| passthrough_video_tag(&probe.video_codec))
+                .flatten()
+            {
                 apply_filters_and_audio(&mut cmd, VideoFilterSpec::None, probe.audio_streams, audio);
-                cmd.args(["-c:v", "copy", "-tag:v", "hvc1", "-movflags", "+faststart"]);
+                cmd.args(["-c:v", "copy", "-tag:v", tag, "-movflags", "+faststart"]);
                 if clamped_range.is_some() {
                     cmd.args(["-avoid_negative_ts", "make_zero"]);
                 }
             } else {
+                let out_fmt = if hw_enc.is_some() { "nv12" } else { "yuv420p" };
                 let vf = if probe.is_hdr {
-                    build_hdr_to_sdr_filter(tonemap, None)
+                    if use_vulkan {
+                        build_hdr_to_sdr_libplacebo_filter(tonemap, None, out_fmt)
+                    } else {
+                        build_hdr_to_sdr_filter(tonemap, None)
+                    }
+                } else if hw_enc.is_some() {
+                    "format=nv12".to_string()
                 } else {
                     build_sdr_scale_filter(None)
                 };
                 apply_filters_and_audio(
-                &mut cmd,
-                VideoFilterSpec::Simple(&vf),
-                probe.audio_streams,
-                audio,
-            );
-                cmd.args([
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "medium",
-                    "-crf",
-                    "18",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-color_primaries",
-                    "bt709",
-                    "-color_trc",
-                    "bt709",
-                    "-colorspace",
-                    "bt709",
-                    "-color_range",
-                    "tv",
-                    "-movflags",
-                    "+faststart",
-                ]);
+                    &mut cmd,
+                    VideoFilterSpec::Simple(&vf),
+                    probe.audio_streams,
+                    audio,
+                );
+                if let Some(enc) = hw_enc {
+                    let target_bps = if probe.height >= 2160 {
+                        35_000_000
+                    } else if probe.height >= 1440 {
+                        20_000_000
+                    } else {
+                        12_000_000
+                    };
+                    append_hw_h264_args(
+                        &mut cmd,
+                        enc,
+                        HwH264Mode::Bitrate {
+                            target_bps,
+                            max_bps: target_bps * 3 / 2,
+                            buf_bps: target_bps * 2,
+                        },
+                    );
+                } else {
+                    cmd.args([
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "medium",
+                        "-crf",
+                        "18",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-color_primaries",
+                        "bt709",
+                        "-color_trc",
+                        "bt709",
+                        "-colorspace",
+                        "bt709",
+                        "-color_range",
+                        "tv",
+                        "-movflags",
+                        "+faststart",
+                    ]);
+                }
             }
             None
         }
@@ -770,75 +1348,41 @@ pub fn export_clip_range_with_progress(
             let owned_filter;
             let spec = match reframe {
                 TikTokReframe::CentreCrop => {
-                    owned_filter = build_tiktok_centre_crop_filter(probe.is_hdr, tonemap);
+                    owned_filter = if probe.is_hdr && use_vulkan {
+                        build_tiktok_centre_crop_libplacebo_filter(tonemap)
+                    } else {
+                        build_tiktok_centre_crop_filter(probe.is_hdr, tonemap)
+                    };
                     VideoFilterSpec::Simple(&owned_filter)
                 }
                 TikTokReframe::BlurredBars => {
-                    owned_filter = build_tiktok_blurred_bars_complex(probe.is_hdr, tonemap);
+                    owned_filter = if probe.is_hdr && use_vulkan {
+                        build_tiktok_blurred_bars_libplacebo_complex(tonemap)
+                    } else {
+                        build_tiktok_blurred_bars_complex(probe.is_hdr, tonemap)
+                    };
                     VideoFilterSpec::Complex(&owned_filter)
                 }
             };
             apply_filters_and_audio(&mut cmd, spec, probe.audio_streams, audio);
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                "19",
-                "-pix_fmt",
-                "yuv420p",
-                "-color_primaries",
-                "bt709",
-                "-color_trc",
-                "bt709",
-                "-colorspace",
-                "bt709",
-                "-color_range",
-                "tv",
-                "-movflags",
-                "+faststart",
-            ]);
-            None
-        }
-        ExportPreset::Custom {
-            max_height,
-            video_bitrate_bps,
-            hdr_passthrough,
-            tonemap,
-            audio,
-        } => {
-            if *hdr_passthrough && probe.is_hdr && probe.video_codec == "hevc" {
-                if max_height.is_some() {
-                    return Err(ExportError::Unsupported(
-                        "custom HDR passthrough cannot resize without re-encoding".to_string(),
-                    ));
-                }
-                apply_filters_and_audio(&mut cmd, VideoFilterSpec::None, probe.audio_streams, audio);
-                cmd.args(["-c:v", "copy", "-tag:v", "hvc1", "-movflags", "+faststart"]);
-                if clamped_range.is_some() {
-                    cmd.args(["-avoid_negative_ts", "make_zero"]);
-                }
+            if let Some(enc) = hw_enc {
+                append_hw_h264_args(
+                    &mut cmd,
+                    enc,
+                    HwH264Mode::Bitrate {
+                        target_bps: 10_000_000,
+                        max_bps: 15_000_000,
+                        buf_bps: 20_000_000,
+                    },
+                );
             } else {
-                let vf = if probe.is_hdr {
-                    build_hdr_to_sdr_filter(tonemap, *max_height)
-                } else {
-                    build_sdr_scale_filter(*max_height)
-                };
-                apply_filters_and_audio(
-                &mut cmd,
-                VideoFilterSpec::Simple(&vf),
-                probe.audio_streams,
-                audio,
-            );
-                let vb = (*video_bitrate_bps).max(300_000).to_string();
                 cmd.args([
                     "-c:v",
                     "libx264",
                     "-preset",
                     "medium",
-                    "-b:v",
-                    &vb,
+                    "-crf",
+                    "19",
                     "-pix_fmt",
                     "yuv420p",
                     "-color_primaries",
@@ -855,20 +1399,90 @@ pub fn export_clip_range_with_progress(
             }
             None
         }
+        ExportPreset::Custom {
+            max_height,
+            video_bitrate_bps,
+            hdr_passthrough,
+            tonemap,
+            audio,
+        } => {
+            if let Some(tag) = (*hdr_passthrough && probe.is_hdr)
+                .then(|| passthrough_video_tag(&probe.video_codec))
+                .flatten()
+            {
+                if max_height.is_some() {
+                    return Err(ExportError::Unsupported(
+                        "custom HDR passthrough cannot resize without re-encoding".to_string(),
+                    ));
+                }
+                apply_filters_and_audio(&mut cmd, VideoFilterSpec::None, probe.audio_streams, audio);
+                cmd.args(["-c:v", "copy", "-tag:v", tag, "-movflags", "+faststart"]);
+                if clamped_range.is_some() {
+                    cmd.args(["-avoid_negative_ts", "make_zero"]);
+                }
+            } else {
+                let out_fmt = if hw_enc.is_some() { "nv12" } else { "yuv420p" };
+                let vf = if probe.is_hdr {
+                    if use_vulkan {
+                        build_hdr_to_sdr_libplacebo_filter(tonemap, *max_height, out_fmt)
+                    } else {
+                        build_hdr_to_sdr_filter(tonemap, *max_height)
+                    }
+                } else if hw_enc.is_some() {
+                    match max_height {
+                        Some(h) => format!("scale=-2:'min(ih,{h})':flags=lanczos,format=nv12"),
+                        None => "format=nv12".to_string(),
+                    }
+                } else {
+                    build_sdr_scale_filter(*max_height)
+                };
+                apply_filters_and_audio(
+                    &mut cmd,
+                    VideoFilterSpec::Simple(&vf),
+                    probe.audio_streams,
+                    audio,
+                );
+                let target_bps = (*video_bitrate_bps).max(300_000);
+                if let Some(enc) = hw_enc {
+                    append_hw_h264_args(
+                        &mut cmd,
+                        enc,
+                        HwH264Mode::Bitrate {
+                            target_bps,
+                            max_bps: target_bps * 3 / 2,
+                            buf_bps: target_bps * 2,
+                        },
+                    );
+                } else {
+                    let vb = target_bps.to_string();
+                    cmd.args([
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "medium",
+                        "-b:v",
+                        &vb,
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-color_primaries",
+                        "bt709",
+                        "-color_trc",
+                        "bt709",
+                        "-colorspace",
+                        "bt709",
+                        "-color_range",
+                        "tv",
+                        "-movflags",
+                        "+faststart",
+                    ]);
+                }
+            }
+            None
+        }
     };
 
     run_atomic_ffmpeg_with_progress(cmd, &temp, output, effective_duration_s, on_progress)?;
-
-    let bytes = fs::metadata(output)?.len();
-    let final_probe = probe_media(output).ok();
-    let duration_s = final_probe.map_or(effective_duration_s, |p| p.duration_s);
-
-    Ok(ExportResult {
-        path: output.to_path_buf(),
-        bytes,
-        duration_s,
-        fit,
-    })
+    Ok(fit)
 }
 
 enum VideoFilterSpec<'a> {
@@ -1257,5 +1871,31 @@ mod tests {
         let done = est.update_at(20.0, Some(2.5), 1.05, true).expect("end emit");
         assert_eq!(done.percent, 100.0);
         assert_eq!(done.eta_seconds, Some(0.0));
+    }
+
+    #[test]
+    fn passthrough_video_tag_supports_hevc_and_av1() {
+        assert_eq!(passthrough_video_tag("hevc"), Some("hvc1"));
+        assert_eq!(passthrough_video_tag("HEVC"), Some("hvc1"));
+        assert_eq!(passthrough_video_tag("av1"), Some("av01"));
+        assert_eq!(passthrough_video_tag("AV1"), Some("av01"));
+        assert_eq!(passthrough_video_tag("h264"), None);
+    }
+
+    #[test]
+    fn export_acceleration_serde_round_trips() {
+        assert_eq!(ExportAcceleration::default(), ExportAcceleration::Auto);
+        assert_eq!(
+            serde_json::to_string(&ExportAcceleration::Auto).unwrap(),
+            "\"auto\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ExportAcceleration::CpuOnly).unwrap(),
+            "\"cpu_only\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ExportAcceleration>("\"cpu_only\"").unwrap(),
+            ExportAcceleration::CpuOnly
+        );
     }
 }

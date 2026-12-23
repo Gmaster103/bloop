@@ -26,7 +26,7 @@ use ffmpeg_next as ffmpeg;
 use crate::audio::{AudioMixEncoder, AudioSource, AudioSourceError, AudioStemEncoder, StemKind};
 use crate::clock::{Counters, FrameClock, Verdict};
 use crate::color::ColorInfo;
-use crate::encode::{EncodeError, EncoderConfig, Frame, VideoEncoder};
+use crate::encode::{EncodeError, EncoderConfig, EncoderLoad, Frame, VideoEncoder};
 use crate::health::{Health, HealthMonitor};
 use crate::mux::{AudioStreamConfig, MuxConfig, MuxError, SegmentWriter};
 use crate::ring::{ClipPlan, RingIndex, Segment};
@@ -157,6 +157,8 @@ pub enum FrameSourceError {
     DeviceLost,
     /// The frame size or format does not match the running capture session.
     FormatChanged,
+    /// The captured target window was closed by the user or application.
+    WindowClosed,
 }
 
 impl StdError for FrameSourceError {}
@@ -168,6 +170,7 @@ impl fmt::Display for FrameSourceError {
             FrameSourceError::DeviceLost => formatter.write_str("the capture device was lost"),
             FrameSourceError::FormatChanged => formatter
                 .write_str("the frame size or format is not the one the session was built for"),
+            FrameSourceError::WindowClosed => formatter.write_str("the captured window was closed"),
         }
     }
 }
@@ -382,6 +385,8 @@ pub struct PipelineConfig {
     pub merge_audio_tracks: bool,
     /// Linear gain multiplier per audio source when `merge_audio_tracks` is enabled.
     pub audio_stem_gains: Vec<f32>,
+    /// Per-vendor hardware encoder load/quality preset.
+    pub encoder_load: EncoderLoad,
 }
 
 enum SessionAudio {
@@ -1333,6 +1338,7 @@ impl Pipeline {
             keyframe_interval_s: self.cfg.keyframe_interval_s,
             cap_fps: self.cfg.cap_fps,
             source_fps: self.source.display_refresh_hz(),
+            load: self.cfg.encoder_load,
         };
         let encoder = (self.encoder_factory)(&config).map_err(PipelineError::Encoder)?;
 

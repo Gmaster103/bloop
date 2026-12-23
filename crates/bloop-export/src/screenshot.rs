@@ -196,7 +196,7 @@ impl PreparedTonemap {
         let sig = rgb[0].max(rgb[1]).max(rgb[2]);
         if sig > 0.0 {
             let mapped = match self.curve {
-                TonemapCurve::Hable => {
+                TonemapCurve::Hable | TonemapCurve::Bt2390 | TonemapCurve::Spline => {
                     if self.hable_inv_denom > 0.0 {
                         hable_curve(sig) * self.hable_inv_denom
                     } else {

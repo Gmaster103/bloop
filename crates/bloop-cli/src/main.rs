@@ -216,9 +216,9 @@ fn run(args: Args) -> Result<(), ExitCode> {
 
     let kind = probe_encoder(&color);
     match kind {
-        Some(kind) if kind.is_nvenc() => {}
+        Some(kind) if kind.is_d3d11_hardware() => {}
         Some(kind) => {
-            eprintln!("the D3D11 capture path supports NVENC only; this machine offered {kind:?}");
+            eprintln!("the D3D11 capture path requires a hardware encoder; this machine offered {kind:?}");
             return Err(ExitCode::from(1));
         }
         None => {
@@ -250,7 +250,7 @@ fn run(args: Args) -> Result<(), ExitCode> {
             let device = device.clone();
             move |cfg| {
                 let kind = probe_encoder(&cfg.color).ok_or(EncodeError::NoEncoder)?;
-                if !kind.is_nvenc() {
+                if !kind.is_d3d11_hardware() {
                     return Err(EncodeError::UnsupportedEncoder(kind));
                 }
                 let pool = D3d11SurfacePool::new(
@@ -294,6 +294,7 @@ fn run(args: Args) -> Result<(), ExitCode> {
             record_preroll: false,
             merge_audio_tracks: false,
             audio_stem_gains: Vec::new(),
+            encoder_load: bloop_core::encode::EncoderLoad::Balanced,
         },
         parts,
     )

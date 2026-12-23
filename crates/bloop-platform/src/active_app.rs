@@ -360,7 +360,7 @@ pub(crate) fn is_ignored_process(exe_lower: &str) -> bool {
     )
 }
 
-fn is_ignored_class(class_name: &str) -> bool {
+pub(crate) fn is_ignored_class(class_name: &str) -> bool {
     matches!(
         class_name,
         "Progman"
@@ -372,7 +372,7 @@ fn is_ignored_class(class_name: &str) -> bool {
     )
 }
 
-fn window_class_name(hwnd: HWND) -> String {
+pub(crate) fn window_class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     // SAFETY: `buf` is a writable stack buffer of length `buf.len()`.
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -382,7 +382,7 @@ fn window_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-fn window_title(hwnd: HWND) -> String {
+pub(crate) fn window_title(hwnd: HWND) -> String {
     // SAFETY: queries title length for a valid window handle.
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {

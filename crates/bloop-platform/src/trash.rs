@@ -14,8 +14,9 @@ use windows::Win32::System::Com::{
     COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::UI::Shell::{
-    FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE,
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FileOperation, IFileOperation, ILCreateFromPathW, ILFree, IShellItem,
+    SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
 };
 
 use crate::PlatformError;
@@ -31,14 +32,101 @@ pub fn normalize_shell_path(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| path.to_path_buf())
     };
 
-    let raw = abs.to_string_lossy();
+    let raw = abs.to_string_lossy().replace('/', "\\");
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{unc}"))
     } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
         PathBuf::from(rest)
     } else {
-        abs
+        PathBuf::from(raw)
     }
+}
+
+/// Format an `explorer.exe` raw `/select,"<path>"` argument so quotes appear
+/// strictly after `/select,` (avoiding Explorer's fallback to Documents when
+/// paths contain spaces or commas).
+pub fn format_explorer_select_raw_arg(path: &Path) -> String {
+    let norm = normalize_shell_path(path);
+    let sanitized = norm.to_string_lossy().replace('"', "");
+    format!("/select,\"{sanitized}\"")
+}
+
+/// Reveal `path` in Windows File Explorer with the item selected.
+///
+/// Uses the native `SHOpenFolderAndSelectItems` Shell API on a dedicated STA
+/// thread (immune to spaces, commas, Unicode, and quote parsing quirks) and
+/// falls back to `explorer.exe /select,"<path>"` if the Shell call fails.
+pub fn reveal_in_explorer(path: &Path) -> Result<(), PlatformError> {
+    if path.as_os_str().is_empty() || !path.exists() {
+        return Err(PlatformError::InvalidInput(format!(
+            "file does not exist: {}",
+            path.display()
+        )));
+    }
+
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let norm = normalize_shell_path(&resolved);
+    let norm_for_shell = norm.clone();
+
+    let shell_res = thread::Builder::new()
+        .name("bloop-reveal".to_string())
+        .spawn(move || reveal_in_explorer_sta(&norm_for_shell))
+        .map_err(|e| PlatformError::InvalidInput(format!("failed to spawn shell thread: {e}")))
+        .and_then(|handle| {
+            handle.join().map_err(|_| {
+                PlatformError::InvalidInput("Explorer reveal shell thread panicked".to_string())
+            })?
+        });
+
+    if shell_res.is_ok() {
+        return Ok(());
+    }
+
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format_explorer_select_raw_arg(&norm))
+        .spawn()
+        .map_err(|e| PlatformError::InvalidInput(format!("failed to launch Explorer: {e}")))?;
+    Ok(())
+}
+
+fn reveal_in_explorer_sta(path: &Path) -> Result<(), PlatformError> {
+    // SAFETY: initializes COM STA on this dedicated thread; balanced with CoUninitialize.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let com_owned = hr.is_ok();
+    if hr.is_err() {
+        return Err(PlatformError::InvalidInput(format!(
+            "COM STA initialization failed: {hr:?}"
+        )));
+    }
+
+    let result = (|| -> Result<(), PlatformError> {
+        let mut wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .collect();
+        wide.push(0);
+        // SAFETY: `wide` is NUL-terminated UTF-16 pointing to a normalized existing path.
+        let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
+        if pidl.is_null() {
+            return Err(PlatformError::InvalidInput(format!(
+                "ILCreateFromPathW returned null for '{}'",
+                path.display()
+            )));
+        }
+        // SAFETY: `pidl` is a valid absolute item ID list; freed unconditionally right after.
+        let open_res = unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) };
+        unsafe { ILFree(Some(pidl)) };
+        open_res.map_err(PlatformError::Win)
+    })();
+
+    if com_owned {
+        // SAFETY: balanced with `CoInitializeEx` on this exact thread.
+        unsafe { CoUninitialize() };
+    }
+
+    result
 }
 
 /// Filter `paths` down to normalized, unique entries that currently exist on disk.
@@ -171,6 +259,24 @@ mod tests {
         assert_eq!(
             normalize_shell_path(Path::new(r"\\?\UNC\server\share\test.mkv")),
             PathBuf::from(r"\\server\share\test.mkv")
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(r"D:/Videos/My Clips/test.mkv")),
+            PathBuf::from(r"D:\Videos\My Clips\test.mkv")
+        );
+    }
+
+    #[test]
+    fn format_explorer_select_raw_arg_quotes_only_path() {
+        assert_eq!(
+            format_explorer_select_raw_arg(Path::new(
+                r"\\?\D:\My Clips\Elden Ring, Shadow 2026-12-19 18-30-12.mkv"
+            )),
+            r#"/select,"D:\My Clips\Elden Ring, Shadow 2026-12-19 18-30-12.mkv""#
+        );
+        assert_eq!(
+            format_explorer_select_raw_arg(Path::new(r"D:/Clips/Test Clip.mkv")),
+            r#"/select,"D:\Clips\Test Clip.mkv""#
         );
     }
 
