@@ -13,7 +13,7 @@ use bloop_export::{
     JobId, JobPriority, JobProgress, JobStatus, RenderedSdrPixels, ScreenshotMeta, TikTokReframe,
     TonemapConfig, TonemapCurve, TrimMode, TrimRange,
 };
-use bloop_hotkeys::Action;
+use bloop_hotkeys::{Action, ActionEvent};
 use bloop_platform::{
     capture_one_shot_still_with_display, copy_files_to_clipboard, copy_image_to_clipboard,
     detect_active_app, free_disk_bytes, get_launch_at_login, list_displays, local_now,
@@ -24,7 +24,7 @@ use bloop_platform::{
 use bloop_store::{
     patch_clip_sidecar_metadata, patch_screenshot_sidecar_metadata_with_dir, poster_path,
     proxy_path, screenshot_hdr_master_path_for, screenshot_sidecar_path_for, sidecar_path_for,
-    ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScreenshotRecord,
+    waveform_path, ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScreenshotRecord,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -34,7 +34,7 @@ use crate::hotkeys::AppHotkeyManager;
 use crate::settings::{
     default_data_folder, default_settings_path, load_settings, save_settings, unique_media_stem,
     AppSettings, AudioMixerMode, CaptureTarget, CodecPreference, EncoderLoadSetting, HelpEntryDto,
-    HotkeyConflictDto, StorageLayout, SETTINGS_HELP,
+    HotkeyConflictDto, MicControlMode, StorageLayout, SETTINGS_HELP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +180,8 @@ pub struct CaptureStatusDto {
     pub replay_s: u64,
     pub audio_system: bool,
     pub audio_mic: bool,
+    pub mic_muted: bool,
+    pub mic_control_mode: String,
     pub waiting_exe: Option<String>,
     pub target_label: Option<String>,
     pub error: Option<String>,
@@ -203,6 +205,8 @@ impl Default for CaptureStatusDto {
             replay_s: 45,
             audio_system: true,
             audio_mic: false,
+            mic_muted: false,
+            mic_control_mode: "open_mic".to_string(),
             waiting_exe: None,
             target_label: None,
             error: None,
@@ -232,6 +236,18 @@ fn default_gain_one() -> f32 {
 
 fn default_scale_one() -> f32 {
     1.0
+}
+
+fn default_gate_threshold_db() -> f32 {
+    -40.0
+}
+
+fn default_gate_hold_ms() -> u32 {
+    180
+}
+
+fn default_gate_release_ms() -> u32 {
+    150
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -275,6 +291,18 @@ pub struct CaptureStartConfigDto {
     pub system_gain: f32,
     #[serde(default = "default_gain_one")]
     pub mic_gain: f32,
+    #[serde(default)]
+    pub mic_control_mode: MicControlMode,
+    #[serde(default)]
+    pub mic_high_pass: bool,
+    #[serde(default)]
+    pub mic_noise_gate_enabled: bool,
+    #[serde(default = "default_gate_threshold_db")]
+    pub mic_gate_threshold_db: f32,
+    #[serde(default = "default_gate_hold_ms")]
+    pub mic_gate_hold_ms: u32,
+    #[serde(default = "default_gate_release_ms")]
+    pub mic_gate_release_ms: u32,
     #[serde(default)]
     pub record_preroll: bool,
     #[serde(default)]
@@ -524,6 +552,25 @@ pub struct TonemapCompareDto {
     pub right_path: String,
     pub is_hdr: bool,
     pub time_s: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageQuotaStatusDto {
+    pub quota_gib: Option<u32>,
+    pub quota_bytes: Option<u64>,
+    pub total_clip_bytes: u64,
+    pub protected_favorite_bytes: u64,
+    pub prunable_clip_bytes: u64,
+    pub total_clips: usize,
+    pub favorite_clips: usize,
+    pub would_prune_count: usize,
+    pub would_prune_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuotaPruneReportDto {
+    pub pruned_count: usize,
+    pub freed_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1258,6 +1305,131 @@ impl AppState {
         self.emit_event("library-updated", ());
         self.show_topmost_toast(toast_title, format!("{title_for_toast} ({hdr_tag})"), false);
         self.maybe_enqueue_auto_discord(&record_for_auto, sdr_white_nits);
+        if let Err(err) = self.prune_clips_to_quota(Some(record_for_auto.id)) {
+            tracing::warn!("quota auto-prune after save failed: {err}");
+        }
+    }
+
+    pub fn storage_quota_status(&self) -> Result<StorageQuotaStatusDto, String> {
+        let quota_gib = self.settings.lock().expect("settings lock").storage.clip_quota_gib;
+        let quota_bytes = quota_gib.map(|g| u64::from(g) * 1024 * 1024 * 1024);
+        let store = self.store.lock().expect("store lock");
+        let usage = store.clip_quota_usage().map_err(|e| e.to_string())?;
+        let (would_prune_count, would_prune_bytes) = if let Some(limit) = quota_bytes {
+            let candidates = store
+                .select_clips_to_prune_for_quota(limit, None)
+                .map_err(|e| e.to_string())?;
+            let bytes: u64 = candidates.iter().map(|c| c.bytes).sum();
+            (candidates.len(), bytes)
+        } else {
+            (0, 0)
+        };
+        Ok(StorageQuotaStatusDto {
+            quota_gib,
+            quota_bytes,
+            total_clip_bytes: usage.total_clip_bytes,
+            protected_favorite_bytes: usage.protected_favorite_bytes,
+            prunable_clip_bytes: usage.prunable_clip_bytes,
+            total_clips: usage.total_clips,
+            favorite_clips: usage.favorite_clips,
+            would_prune_count,
+            would_prune_bytes,
+        })
+    }
+
+    /// Move oldest non-favorite clips to the Windows Recycle Bin until total
+    /// clip size fits within `clip_quota_gib`. Protects favorites and `protect_clip_id`.
+    pub fn prune_clips_to_quota(
+        &self,
+        protect_clip_id: Option<i64>,
+    ) -> Result<QuotaPruneReportDto, String> {
+        let quota_gib = self.settings.lock().expect("settings lock").storage.clip_quota_gib;
+        let Some(gib) = quota_gib else {
+            return Ok(QuotaPruneReportDto {
+                pruned_count: 0,
+                freed_bytes: 0,
+            });
+        };
+        let quota_bytes = u64::from(gib) * 1024 * 1024 * 1024;
+        self.prune_clips_to_quota_bytes(quota_bytes, protect_clip_id, |paths| {
+            bloop_platform::trash_files(paths).map_err(|e| e.to_string())
+        })
+    }
+
+    fn prune_clips_to_quota_bytes<F>(
+        &self,
+        quota_bytes: u64,
+        protect_clip_id: Option<i64>,
+        trash_fn: F,
+    ) -> Result<QuotaPruneReportDto, String>
+    where
+        F: Fn(&[PathBuf]) -> Result<(), String>,
+    {
+        let candidates = {
+            let store = self.store.lock().expect("store lock");
+            store
+                .select_clips_to_prune_for_quota(quota_bytes, protect_clip_id)
+                .map_err(|e| e.to_string())?
+        };
+        if candidates.is_empty() {
+            return Ok(QuotaPruneReportDto {
+                pruned_count: 0,
+                freed_bytes: 0,
+            });
+        }
+
+        let layout = self.storage_layout();
+        let cache_dir = self.cache_dir();
+        let sidecar_dir = layout.sidecar_dir.as_deref();
+        let mut trash_paths = Vec::new();
+        let mut cache_paths = Vec::new();
+        let mut ids = Vec::with_capacity(candidates.len());
+        let mut freed_bytes = 0u64;
+
+        for clip in &candidates {
+            ids.push(clip.id);
+            freed_bytes = freed_bytes.saturating_add(clip.bytes);
+            trash_paths.push(clip.path.clone());
+            let sibling_sc = clip.path.with_extension("bloop.json");
+            if let Some(dir) = sidecar_dir {
+                let clean_sc = sidecar_path_for(&clip.path, Some(dir));
+                trash_paths.push(clean_sc.clone());
+                if clean_sc != sibling_sc && sibling_sc.exists() {
+                    trash_paths.push(sibling_sc);
+                }
+            } else {
+                trash_paths.push(sibling_sc);
+            }
+            if let Some(poster) = &clip.poster_path {
+                cache_paths.push(poster.clone());
+            }
+            if let Some(proxy) = &clip.proxy_path {
+                cache_paths.push(proxy.clone());
+            }
+            cache_paths.push(waveform_path(&cache_dir, clip.id));
+        }
+
+        trash_fn(&trash_paths)?;
+        for path in &cache_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        {
+            let store = self.store.lock().expect("store lock");
+            store.delete_clips(&ids).map_err(|e| e.to_string())?;
+        }
+
+        let pruned_count = ids.len();
+        self.emit_event("library-updated", ());
+        let freed_gib = freed_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        self.show_topmost_toast(
+            "Quota auto-prune",
+            format!("Moved {pruned_count} clip(s) ({freed_gib:.2} GiB) to Recycle Bin"),
+            false,
+        );
+        Ok(QuotaPruneReportDto {
+            pruned_count,
+            freed_bytes,
+        })
     }
 
     pub fn detect_app_for_display(&self, display_id: u32) -> Option<DetectedApp> {
@@ -1963,6 +2135,27 @@ impl AppState {
         }
     }
 
+    pub fn dispatch_hotkey_event(self: &Arc<Self>, event: ActionEvent) {
+        if event.action == Action::MicControl {
+            let changed = {
+                let capture = self.capture.lock().expect("capture lock");
+                capture.handle_mic_hotkey(event.pressed)
+            };
+            if let Some((status, muted)) = changed {
+                self.play_cue_if_enabled(if muted {
+                    SoundCue::MicMute
+                } else {
+                    SoundCue::MicUnmute
+                });
+                self.emit_event("capture-status", status);
+            }
+            return;
+        }
+        if event.pressed {
+            self.dispatch_hotkey_action(event.action);
+        }
+    }
+
     pub fn dispatch_hotkey_action(self: &Arc<Self>, action: Action) {
         tracing::info!(action = action.id(), "global hotkey triggered");
         match action {
@@ -2030,6 +2223,12 @@ impl AppState {
                         let _ = window.set_focus();
                     }
                 }
+            }
+            Action::MicControl => {
+                self.dispatch_hotkey_event(ActionEvent {
+                    action: Action::MicControl,
+                    pressed: true,
+                });
             }
         }
     }
@@ -2183,6 +2382,12 @@ impl AppState {
                 merge_audio_tracks: p.merge_audio_tracks,
                 system_gain: p.system_gain,
                 mic_gain: p.mic_gain,
+                mic_control_mode: p.mic_control_mode,
+                mic_high_pass: p.mic_high_pass,
+                mic_noise_gate_enabled: p.mic_noise_gate_enabled,
+                mic_gate_threshold_db: p.mic_gate_threshold_db,
+                mic_gate_hold_ms: p.mic_gate_hold_ms,
+                mic_gate_release_ms: p.mic_gate_release_ms,
                 record_preroll: p.record_preroll,
                 live_preview: p.live_preview,
                 live_preview_fps: p.live_preview_fps,
@@ -3085,6 +3290,75 @@ mod tests {
 
         // Running migration again is a no-op.
         assert_eq!(migrate_clean_media_sidecars(&layout_clean, &store), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_clips_to_quota_bytes_protects_favorites_and_latest_and_clears_waveform() {
+        let dir = std::env::temp_dir().join(format!("bloop-app-quota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clips_dir = dir.join("clips");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+        let state = AppState::new_with_settings_path(clips_dir.clone(), dir.join("settings.json"))
+            .expect("init state");
+
+        let make = |name: &str, ts: i64, bytes: u64, favorite: bool| {
+            let path = clips_dir.join(format!("{name}.mkv"));
+            std::fs::write(&path, b"x").unwrap();
+            let store = state.store.lock().unwrap();
+            store
+                .upsert_clip(&NewClip {
+                    path,
+                    title: name.to_string(),
+                    created_at_s: ts,
+                    start_ns: 0,
+                    duration_ns: 2_000_000_000,
+                    bytes,
+                    is_hdr: false,
+                    peak_nits: None,
+                    sdr_white_nits: None,
+                    truncated: false,
+                    game: None,
+                    exe_name: None,
+                    favorite,
+                })
+                .unwrap()
+        };
+
+        let fav = make("fav", 10, 500, true);
+        let old = make("old", 20, 400, false);
+        let latest = make("latest", 30, 400, false);
+
+        let wf_old = waveform_path(&state.cache_dir(), old.id);
+        std::fs::create_dir_all(wf_old.parent().unwrap()).unwrap();
+        std::fs::write(&wf_old, b"{}").unwrap();
+
+        let trashed = std::sync::Mutex::new(Vec::<PathBuf>::new());
+        let report = state
+            .prune_clips_to_quota_bytes(900, Some(latest.id), |paths| {
+                trashed.lock().unwrap().extend_from_slice(paths);
+                Ok(())
+            })
+            .expect("prune succeeds");
+
+        assert_eq!(report.pruned_count, 1);
+        assert_eq!(report.freed_bytes, 400);
+        assert!(trashed.lock().unwrap().contains(&old.path));
+        assert!(!wf_old.exists());
+
+        let remaining: Vec<i64> = state
+            .store
+            .lock()
+            .unwrap()
+            .list_clips(ColorFilter::All)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(remaining.contains(&fav.id));
+        assert!(remaining.contains(&latest.id));
+        assert!(!remaining.contains(&old.id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

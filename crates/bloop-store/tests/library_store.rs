@@ -600,3 +600,55 @@ fn persists_game_and_favorite_across_sidecar_patch_and_rescan() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn quota_usage_and_prune_selection_protect_favorites_and_latest_clip() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let make = |name: &str, created_at_s: i64, bytes: u64, favorite: bool| NewClip {
+        path: PathBuf::from(format!("D:\\clips\\{name}.mkv")),
+        title: name.to_string(),
+        created_at_s,
+        start_ns: 0,
+        duration_ns: 5_000_000_000,
+        bytes,
+        is_hdr: false,
+        peak_nits: None,
+        sdr_white_nits: None,
+        truncated: false,
+        game: None,
+        exe_name: None,
+        favorite,
+    };
+
+    let fav = store.upsert_clip(&make("fav-old", 10, 400, true)).unwrap();
+    let c1 = store.upsert_clip(&make("old-1", 20, 300, false)).unwrap();
+    let c2 = store.upsert_clip(&make("old-2", 30, 300, false)).unwrap();
+    let latest = store.upsert_clip(&make("latest", 40, 300, false)).unwrap();
+
+    // Total = 1300, favorites = 400, prunable = 900.
+    let usage = store.clip_quota_usage().unwrap();
+    assert_eq!(usage.total_clip_bytes, 1300);
+    assert_eq!(usage.protected_favorite_bytes, 400);
+    assert_eq!(usage.prunable_clip_bytes, 900);
+    assert_eq!(usage.total_clips, 4);
+    assert_eq!(usage.favorite_clips, 1);
+
+    // Under quota -> empty.
+    assert!(store.select_clips_to_prune_for_quota(1300, None).unwrap().is_empty());
+
+    // Quota 800 requires pruning 500 bytes -> picks old-1 (300) and old-2 (300), skips fav & latest.
+    let selected = store
+        .select_clips_to_prune_for_quota(800, Some(latest.id))
+        .unwrap();
+    let ids: Vec<i64> = selected.iter().map(|c| c.id).collect();
+    assert_eq!(ids, vec![c1.id, c2.id]);
+    assert!(!ids.contains(&fav.id));
+    assert!(!ids.contains(&latest.id));
+
+    // Even if quota is below favorites alone, favorites and protect_clip_id are never selected.
+    let extreme = store
+        .select_clips_to_prune_for_quota(100, Some(latest.id))
+        .unwrap();
+    let extreme_ids: Vec<i64> = extreme.iter().map(|c| c.id).collect();
+    assert_eq!(extreme_ids, vec![c1.id, c2.id]);
+}

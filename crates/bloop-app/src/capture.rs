@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use bloop_core::audio::AudioSource;
+use bloop_core::audio::{AudioSource, MicDspConfig, ProcessedMicSource};
 use bloop_core::color::ColorInfo;
 use bloop_core::encode::{
     probe_encoder_with_preference, D3d11Encoder, EncodeError, EncoderPreference, GpuFormat,
@@ -29,7 +30,8 @@ use bloop_platform::{
 };
 
 use crate::settings::{
-    unique_media_stem, AudioMixerMode, CaptureTarget, CodecPreference, StorageLayout,
+    unique_media_stem, AudioMixerMode, CaptureTarget, CodecPreference, MicControlMode,
+    StorageLayout,
 };
 use crate::state::{unix_now_s, CaptureStartConfigDto, CaptureStatusDto, LivePreviewFramePayload};
 
@@ -66,6 +68,8 @@ pub struct CaptureController {
     worker: Option<JoinHandle<()>>,
     status: Arc<Mutex<CaptureStatusDto>>,
     display_info: Arc<Mutex<Option<DisplayInfo>>>,
+    mic_muted: Arc<AtomicBool>,
+    mic_control_mode: MicControlMode,
 }
 
 impl CaptureController {
@@ -75,7 +79,46 @@ impl CaptureController {
             worker: None,
             status: Arc::new(Mutex::new(CaptureStatusDto::default())),
             display_info: Arc::new(Mutex::new(None)),
+            mic_muted: Arc::new(AtomicBool::new(false)),
+            mic_control_mode: MicControlMode::OpenMic,
         }
+    }
+
+    pub fn toggle_mic_mute(&self) -> Result<(CaptureStatusDto, bool), String> {
+        if !self.is_active() {
+            return Err("capture buffer is not running".to_string());
+        }
+        let next = !self.mic_muted.load(Ordering::Relaxed);
+        self.mic_muted.store(next, Ordering::Relaxed);
+        let mut status = self.status.lock().expect("capture status lock");
+        status.mic_muted = next;
+        Ok((status.clone(), next))
+    }
+
+    /// Drive mic mute state from the global `Action::MicControl` press/release event.
+    /// Returns `Some((updated_status, new_muted))` only when state changed.
+    pub fn handle_mic_hotkey(&self, pressed: bool) -> Option<(CaptureStatusDto, bool)> {
+        if !self.is_active() {
+            return None;
+        }
+        let current = self.mic_muted.load(Ordering::Relaxed);
+        let next = match self.mic_control_mode {
+            MicControlMode::OpenMic => {
+                if !pressed {
+                    return None;
+                }
+                !current
+            }
+            MicControlMode::PushToTalk => !pressed,
+            MicControlMode::PushToMute => pressed,
+        };
+        if next == current {
+            return None;
+        }
+        self.mic_muted.store(next, Ordering::Relaxed);
+        let mut status = self.status.lock().expect("capture status lock");
+        status.mic_muted = next;
+        Some((status.clone(), next))
     }
 
     pub fn status(&self) -> CaptureStatusDto {
@@ -109,6 +152,10 @@ impl CaptureController {
         let (cmd_tx, cmd_rx) = mpsc::channel::<CaptureCmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<CaptureStatusDto, String>>();
 
+        let initial_muted = matches!(config.mic_control_mode, MicControlMode::PushToTalk);
+        self.mic_control_mode = config.mic_control_mode;
+        self.mic_muted.store(initial_muted, Ordering::Relaxed);
+        let mic_muted_arc = Arc::clone(&self.mic_muted);
         let status_arc = Arc::clone(&self.status);
         let display_info_arc = Arc::clone(&self.display_info);
 
@@ -123,6 +170,7 @@ impl CaptureController {
                     ready_tx,
                     status_arc,
                     display_info_arc,
+                    mic_muted_arc,
                     callbacks,
                 );
             })
@@ -280,6 +328,8 @@ fn waiting_status_dto(config: &CaptureStartConfigDto, exe_name: &str) -> Capture
         replay_s: config.replay_s,
         audio_system: config.audio_system,
         audio_mic: config.audio_mic,
+        mic_muted: matches!(config.mic_control_mode, MicControlMode::PushToTalk),
+        mic_control_mode: config.mic_control_mode.as_str().to_string(),
         waiting_exe: Some(exe_name.to_string()),
         target_label: Some(exe_name.to_string()),
         error: None,
@@ -301,6 +351,7 @@ fn run_capture_thread(
     ready_tx: mpsc::Sender<Result<CaptureStatusDto, String>>,
     status_arc: Arc<Mutex<CaptureStatusDto>>,
     display_info_arc: Arc<Mutex<Option<DisplayInfo>>>,
+    mic_muted: Arc<AtomicBool>,
     callbacks: CaptureCallbacks,
 ) {
     elevate_capture_thread();
@@ -426,6 +477,7 @@ fn run_capture_thread(
             &mut ready_tx,
             &status_arc,
             &display_info_arc,
+            &mic_muted,
             &callbacks,
         );
 
@@ -464,6 +516,7 @@ fn run_active_capture_session(
     ready_tx: &mut Option<mpsc::Sender<Result<CaptureStatusDto, String>>>,
     status_arc: &Arc<Mutex<CaptureStatusDto>>,
     display_info_arc: &Arc<Mutex<Option<DisplayInfo>>>,
+    mic_muted: &Arc<AtomicBool>,
     callbacks: &CaptureCallbacks,
 ) -> SessionOutcome {
     let display = source.display_info();
@@ -665,7 +718,21 @@ fn run_active_capture_session(
     if config.audio_mic {
         match open_mic_with_fallback(config.mic_device_id.as_deref(), &mut deferred_notices) {
             Ok(mic) => {
-                audio_sources.push(Box::new(mic));
+                let dsp = MicDspConfig {
+                    high_pass_enabled: config.mic_high_pass,
+                    high_pass_hz: 80.0,
+                    noise_gate_enabled: config.mic_noise_gate_enabled,
+                    open_threshold_db: config.mic_gate_threshold_db.clamp(-70.0, -10.0),
+                    hysteresis_db: 6.0,
+                    attack_ms: 5.0,
+                    hold_ms: config.mic_gate_hold_ms.clamp(20, 1_000) as f32,
+                    release_ms: config.mic_gate_release_ms.clamp(20, 1_000) as f32,
+                };
+                audio_sources.push(Box::new(ProcessedMicSource::new(
+                    Box::new(mic),
+                    dsp,
+                    Arc::clone(mic_muted),
+                )));
                 audio_stem_gains.push(config.mic_gain.clamp(0.0, 2.0));
             }
             Err(err) => {
@@ -789,6 +856,8 @@ fn run_active_capture_session(
         replay_s: config.replay_s,
         audio_system: config.audio_system,
         audio_mic: config.audio_mic,
+        mic_muted: mic_muted.load(Ordering::Relaxed),
+        mic_control_mode: config.mic_control_mode.as_str().to_string(),
         waiting_exe: None,
         target_label: Some(target_label.clone()),
         error: None,
@@ -1107,6 +1176,8 @@ fn run_active_capture_session(
                 replay_s: config.replay_s,
                 audio_system: config.audio_system,
                 audio_mic: config.audio_mic,
+                mic_muted: mic_muted.load(Ordering::Relaxed),
+                mic_control_mode: config.mic_control_mode.as_str().to_string(),
                 waiting_exe: None,
                 target_label: Some(target_label.clone()),
                 error: final_error.clone(),
@@ -1193,6 +1264,8 @@ fn run_active_capture_session(
         replay_s: config.replay_s,
         audio_system: config.audio_system,
         audio_mic: config.audio_mic,
+        mic_muted: mic_muted.load(Ordering::Relaxed),
+        mic_control_mode: config.mic_control_mode.as_str().to_string(),
         waiting_exe: None,
         target_label: None,
         error: final_error.clone(),

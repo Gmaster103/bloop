@@ -23,6 +23,8 @@ pub enum SoundCue {
     RecordingStart,
     RecordingStop,
     Screenshot,
+    MicMute,
+    MicUnmute,
 }
 
 impl SoundCue {
@@ -32,6 +34,8 @@ impl SoundCue {
             "recording_start" | "rec_start" => SoundCue::RecordingStart,
             "recording_stop" | "rec_stop" => SoundCue::RecordingStop,
             "screenshot" | "shot" => SoundCue::Screenshot,
+            "mic_mute" | "mute" => SoundCue::MicMute,
+            "mic_unmute" | "unmute" => SoundCue::MicUnmute,
             _ => SoundCue::SaveClip,
         }
     }
@@ -50,6 +54,8 @@ pub fn synthesize_cue_wav(cue: SoundCue, volume: f32) -> Vec<u8> {
         SoundCue::RecordingStart => render_recording_start(gain),
         SoundCue::RecordingStop => render_recording_stop(gain),
         SoundCue::Screenshot => render_screenshot(gain),
+        SoundCue::MicMute => render_mic_mute(gain),
+        SoundCue::MicUnmute => render_mic_unmute(gain),
     };
 
     encode_wav_pcm16(&samples, SAMPLE_RATE, CHANNELS)
@@ -108,6 +114,20 @@ fn render_recording_stop(gain: f32) -> Vec<i16> {
     // Crisp falling tone (~135 ms total).
     let mut out = Vec::with_capacity((SAMPLE_RATE as usize * 135) / 1000);
     append_glide(&mut out, 659.25, 440.0, 135, 0.008, 0.055, 0.40 * gain); // E5 -> A4
+    out
+}
+
+fn render_mic_mute(gain: f32) -> Vec<i16> {
+    // Subtle short descending pip (~70 ms).
+    let mut out = Vec::with_capacity((SAMPLE_RATE as usize * 70) / 1000);
+    append_glide(&mut out, 466.16, 329.63, 70, 0.005, 0.030, 0.30 * gain); // Bb4 -> E4
+    out
+}
+
+fn render_mic_unmute(gain: f32) -> Vec<i16> {
+    // Subtle short rising pip (~70 ms).
+    let mut out = Vec::with_capacity((SAMPLE_RATE as usize * 70) / 1000);
+    append_glide(&mut out, 392.00, 587.33, 70, 0.005, 0.030, 0.30 * gain); // G4 -> D5
     out
 }
 
@@ -244,6 +264,8 @@ mod tests {
             SoundCue::RecordingStart,
             SoundCue::RecordingStop,
             SoundCue::Screenshot,
+            SoundCue::MicMute,
+            SoundCue::MicUnmute,
         ];
         let mut payloads = Vec::new();
         for cue in cues {

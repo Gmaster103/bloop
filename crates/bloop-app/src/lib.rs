@@ -99,6 +99,18 @@ pub fn run(initial_root: PathBuf) {
                 }
             }
 
+            if startup_settings.storage.clip_quota_gib.is_some() {
+                let state_quota = Arc::clone(&state);
+                std::thread::Builder::new()
+                    .name("bloop-quota-prune".to_string())
+                    .spawn(move || {
+                        if let Err(err) = state_quota.prune_clips_to_quota(None) {
+                            tracing::warn!("startup quota auto-prune failed: {err}");
+                        }
+                    })
+                    .ok();
+            }
+
             // Queue missing poster thumbnails in the background for already-indexed clips.
             {
                 let store = state.store.lock().expect("store lock");
@@ -264,6 +276,10 @@ pub fn run(initial_root: PathBuf) {
             commands::download_and_verify_update,
             commands::install_staged_update,
             commands::open_external_url,
+            commands::get_clip_waveform,
+            commands::toggle_mic_mute,
+            commands::get_storage_quota_status,
+            commands::prune_clips_to_quota_now,
         ])
         .run(tauri::generate_context!())
     {

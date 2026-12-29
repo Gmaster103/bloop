@@ -52,7 +52,7 @@ fn ten_seconds_of_capture_yields_a_playable_hdr_clip() {
     let decode = Command::new(ffmpeg_tool("ffmpeg"))
         .args(["-v", "error", "-i"])
         .arg(&clips[0])
-        .args(["-f", "null", "-"])
+        .args(["-fps_mode", "passthrough", "-enc_time_base", "-1", "-f", "null", "-"])
         .output()
         .expect("run ffmpeg decode check");
     assert_eq!(decode.status.code(), Some(0));

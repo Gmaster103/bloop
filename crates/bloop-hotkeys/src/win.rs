@@ -32,24 +32,47 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
     UnregisterClassW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, RI_MOUSE_BUTTON_4_DOWN,
-    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-    RI_MOUSE_RIGHT_BUTTON_DOWN, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_LEFT_BUTTON_DOWN,
+    RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
+    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, WH_KEYBOARD_LL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
 };
 
-use crate::{Action, Bind, Key, Modifier, MouseButton, NamedKey};
+use crate::{Action, ActionEvent, Bind, Key, Modifier, MouseButton, NamedKey};
 
-/// Actions the listener sends to the application.
+/// Actions the listener sends to the application (press transitions only).
 pub type ActionReceiver = Receiver<Action>;
+/// Press and release events the listener sends to the application.
+pub type EventReceiver = Receiver<ActionEvent>;
 
 /// One listener per process: raw input registration is per window, and two
 /// listeners would silently steal each other's mouse buttons.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+enum EventSink {
+    PressOnly(SyncSender<Action>),
+    Events(SyncSender<ActionEvent>),
+}
+
+impl EventSink {
+    fn emit(&self, event: ActionEvent) {
+        match self {
+            EventSink::PressOnly(tx) => {
+                if event.pressed {
+                    let _ = tx.try_send(event.action);
+                }
+            }
+            EventSink::Events(tx) => {
+                let _ = tx.try_send(event);
+            }
+        }
+    }
+}
+
 /// The binding table and the channel to the application, for the hook thread.
 struct Binds {
     matchers: Vec<Matcher>,
-    sender: SyncSender<Action>,
+    sink: EventSink,
 }
 
 /// A binding reduced to virtual-key codes and a modifier mask.
@@ -72,6 +95,10 @@ thread_local! {
     static ACTIVE: RefCell<Option<Rc<Binds>>> = const { RefCell::new(None) };
     /// Which virtual keys are down. Fixed size, so the hook never allocates.
     static HELD: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
+    /// Which mouse buttons are down (Left, Right, Middle, Four, Five).
+    static MOUSE_HELD: RefCell<[bool; 5]> = const { RefCell::new([false; 5]) };
+    /// Per-matcher pressed state pre-allocated when installing the binding table.
+    static MATCHER_ACTIVE: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Why the listener could not start.
@@ -134,19 +161,31 @@ impl HotkeyListener {
     /// The call returns only once the hooks are installed, so an action that
     /// happens immediately after `start` is not lost.
     pub fn start(binds: Vec<(Action, Bind)>) -> Result<(Self, ActionReceiver), HotkeyError> {
+        let (sender, receiver) = mpsc::sync_channel(64);
+        let listener = Self::start_with_sink(binds, EventSink::PressOnly(sender))?;
+        Ok((listener, receiver))
+    }
+
+    /// Install the hooks and deliver both press and release transitions.
+    pub fn start_events(binds: Vec<(Action, Bind)>) -> Result<(Self, EventReceiver), HotkeyError> {
+        let (sender, receiver) = mpsc::sync_channel(64);
+        let listener = Self::start_with_sink(binds, EventSink::Events(sender))?;
+        Ok((listener, receiver))
+    }
+
+    fn start_with_sink(binds: Vec<(Action, Bind)>, sink: EventSink) -> Result<Self, HotkeyError> {
         if RUNNING.swap(true, Ordering::SeqCst) {
             return Err(HotkeyError::AlreadyRunning);
         }
 
         // Bounded so a stalled application cannot grow the hook thread without limit.
-        let (sender, receiver) = mpsc::sync_channel(64);
         let thread_id = Arc::new(AtomicU32::new(0));
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
 
         let shared_id = Arc::clone(&thread_id);
         let spawned = thread::Builder::new()
             .name("bloop-hotkeys".to_string())
-            .spawn(move || run(binds, sender, shared_id, ready_sender));
+            .spawn(move || run(binds, sink, shared_id, ready_sender));
 
         let handle = match spawned {
             Ok(handle) => handle,
@@ -157,13 +196,10 @@ impl HotkeyListener {
         };
 
         match ready_receiver.recv() {
-            Ok(Ok(())) => Ok((
-                Self {
-                    thread: Some(handle),
-                    thread_id,
-                },
-                receiver,
-            )),
+            Ok(Ok(())) => Ok(Self {
+                thread: Some(handle),
+                thread_id,
+            }),
             Ok(Err(error)) => {
                 let _ = handle.join();
                 RUNNING.store(false, Ordering::SeqCst);
@@ -198,7 +234,7 @@ impl Drop for HotkeyListener {
 /// The listener thread: build the table, install everything, pump messages.
 fn run(
     binds: Vec<(Action, Bind)>,
-    sender: SyncSender<Action>,
+    sink: EventSink,
     thread_id: Arc<AtomicU32>,
     ready: SyncSender<Result<(), HotkeyError>>,
 ) {
@@ -207,9 +243,12 @@ fn run(
             .iter()
             .map(|(action, bind)| matcher(*action, bind))
             .collect(),
-        sender,
+        sink,
     });
+    let matcher_len = table.matchers.len();
     ACTIVE.with(|slot| *slot.borrow_mut() = Some(table));
+    MATCHER_ACTIVE.with(|slot| *slot.borrow_mut() = vec![false; matcher_len]);
+    MOUSE_HELD.with(|slot| *slot.borrow_mut() = [false; 5]);
 
     // SAFETY: the setup calls only use handles that stay alive inside `setup`;
     // the hook and window are torn down before the thread returns.
@@ -219,6 +258,7 @@ fn run(
         Err(error) => {
             let _ = ready.send(Err(error));
             ACTIVE.with(|slot| slot.borrow_mut().take());
+            MATCHER_ACTIVE.with(|slot| slot.borrow_mut().clear());
             return;
         }
     };
@@ -239,6 +279,8 @@ fn run(
     // Dropping the setup unhooks, destroys the window and unregisters the class.
     drop(setup);
     ACTIVE.with(|slot| slot.borrow_mut().take());
+    MATCHER_ACTIVE.with(|slot| slot.borrow_mut().clear());
+    MOUSE_HELD.with(|slot| *slot.borrow_mut() = [false; 5]);
     HELD.with(|held| *held.borrow_mut() = [false; 256]);
 }
 
@@ -463,7 +505,54 @@ fn sync_matcher_keys(held: &mut [bool; 256], matchers: &[Matcher], skip_vk: Opti
     }
 }
 
+fn mouse_index(button: MouseButton) -> usize {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Four => 3,
+        MouseButton::Five => 4,
+    }
+}
+
+fn matcher_is_satisfied(matcher: &Matcher, held: &[bool; 256], mouse_held: &[bool; 5]) -> bool {
+    let modifiers = mask_of(held);
+    if matcher.modifiers != modifiers {
+        return false;
+    }
+    if let Some(button) = matcher.mouse {
+        if !mouse_held[mouse_index(button)] {
+            return false;
+        }
+    }
+    matcher
+        .keys
+        .iter()
+        .all(|key| held.get(*key).copied().unwrap_or(false))
+}
+
+fn update_releases(
+    matchers: &[Matcher],
+    active: &mut [bool],
+    held: &[bool; 256],
+    mouse_held: &[bool; 5],
+    mut on_event: impl FnMut(ActionEvent),
+) {
+    for (idx, matcher) in matchers.iter().enumerate() {
+        if let Some(slot) = active.get_mut(idx) {
+            if *slot && !matcher_is_satisfied(matcher, held, mouse_held) {
+                *slot = false;
+                on_event(ActionEvent {
+                    action: matcher.action,
+                    pressed: false,
+                });
+            }
+        }
+    }
+}
+
 /// Evaluate keyboard bindings for a newly pressed `trigger_vk` without allocating.
+#[cfg(test)]
 fn for_each_key_match(
     matchers: &[Matcher],
     held: &[bool; 256],
@@ -483,6 +572,59 @@ fn for_each_key_match(
             && matcher.keys.iter().all(|key| down(*key))
         {
             on_match(matcher.action);
+        }
+    }
+}
+
+fn handle_key_press_transition(
+    matchers: &[Matcher],
+    active: &mut [bool],
+    held: &[bool; 256],
+    mouse_held: &[bool; 5],
+    trigger_vk: usize,
+    mut on_event: impl FnMut(ActionEvent),
+) {
+    if is_modifier_vk(trigger_vk) {
+        return;
+    }
+    for (idx, matcher) in matchers.iter().enumerate() {
+        if matcher.mouse.is_none()
+            && !matcher.keys.is_empty()
+            && matcher.keys.contains(&trigger_vk)
+            && matcher_is_satisfied(matcher, held, mouse_held)
+        {
+            if let Some(slot) = active.get_mut(idx) {
+                if !*slot {
+                    *slot = true;
+                    on_event(ActionEvent {
+                        action: matcher.action,
+                        pressed: true,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn handle_mouse_press_transition(
+    matchers: &[Matcher],
+    active: &mut [bool],
+    held: &[bool; 256],
+    mouse_held: &[bool; 5],
+    button: MouseButton,
+    mut on_event: impl FnMut(ActionEvent),
+) {
+    for (idx, matcher) in matchers.iter().enumerate() {
+        if matcher.mouse == Some(button) && matcher_is_satisfied(matcher, held, mouse_held) {
+            if let Some(slot) = active.get_mut(idx) {
+                if !*slot {
+                    *slot = true;
+                    on_event(ActionEvent {
+                        action: matcher.action,
+                        pressed: true,
+                    });
+                }
+            }
         }
     }
 }
@@ -560,14 +702,25 @@ fn key_down(vk: usize) {
                 return;
             };
             sync_matcher_keys(&mut held, &binds.matchers, Some(vk));
-            for_each_key_match(&binds.matchers, &held, vk, |action| {
-                let _ = binds.sender.try_send(action);
+            MOUSE_HELD.with(|mouse| {
+                let mouse_held = mouse.borrow();
+                MATCHER_ACTIVE.with(|act| {
+                    let mut active = act.borrow_mut();
+                    handle_key_press_transition(
+                        &binds.matchers,
+                        &mut active,
+                        &held,
+                        &mouse_held,
+                        vk,
+                        |ev| binds.sink.emit(ev),
+                    );
+                });
             });
         });
     });
 }
 
-/// Note a key going up.
+/// Note a key going up and release any active bindings invalidated by it.
 fn key_up(vk: usize) {
     if vk >= 256 {
         return;
@@ -582,6 +735,22 @@ fn key_up(vk: usize) {
         } else if vk == VK_LSHIFT.0 as usize || vk == VK_RSHIFT.0 as usize {
             held[VK_SHIFT.0 as usize] = false;
         }
+
+        ACTIVE.with(|slot| {
+            let slot = slot.borrow();
+            let Some(binds) = slot.as_ref() else {
+                return;
+            };
+            MOUSE_HELD.with(|mouse| {
+                let mouse_held = mouse.borrow();
+                MATCHER_ACTIVE.with(|act| {
+                    let mut active = act.borrow_mut();
+                    update_releases(&binds.matchers, &mut active, &held, &mouse_held, |ev| {
+                        binds.sink.emit(ev)
+                    });
+                });
+            });
+        });
     });
 }
 
@@ -600,7 +769,7 @@ unsafe extern "system" fn window_proc(
     DefWindowProcW(window, message, wparam, lparam)
 }
 
-/// Read one raw input packet and fire a mouse binding when a button went down.
+/// Read one raw input packet and handle mouse button press and release transitions.
 unsafe fn raw_mouse(lparam: LPARAM) {
     let mut raw = RAWINPUT::default();
     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
@@ -623,37 +792,75 @@ unsafe fn raw_mouse(lparam: LPARAM) {
         (RI_MOUSE_BUTTON_4_DOWN as u16, MouseButton::Four),
         (RI_MOUSE_BUTTON_5_DOWN as u16, MouseButton::Five),
     ];
+    let released = [
+        (RI_MOUSE_LEFT_BUTTON_UP as u16, MouseButton::Left),
+        (RI_MOUSE_RIGHT_BUTTON_UP as u16, MouseButton::Right),
+        (RI_MOUSE_MIDDLE_BUTTON_UP as u16, MouseButton::Middle),
+        (RI_MOUSE_BUTTON_4_UP as u16, MouseButton::Four),
+        (RI_MOUSE_BUTTON_5_UP as u16, MouseButton::Five),
+    ];
 
     for (flag, button) in pressed {
         if buttons & flag != 0 {
             mouse_down(button);
         }
     }
+    for (flag, button) in released {
+        if buttons & flag != 0 {
+            mouse_up(button);
+        }
+    }
 }
 
 /// Fire every binding that uses `button`, with exactly its modifiers held.
 fn mouse_down(button: MouseButton) {
-    ACTIVE.with(|slot| {
-        let slot = slot.borrow();
-        let Some(binds) = slot.as_ref() else {
-            return;
-        };
-        HELD.with(|held| {
-            let mut held = held.borrow_mut();
-            sync_modifiers(&mut held, None);
-            sync_matcher_keys(&mut held, &binds.matchers, None);
-            let modifiers = mask_of(&held);
-            for matcher in &binds.matchers {
-                if matcher.mouse == Some(button)
-                    && matcher.modifiers == modifiers
-                    && matcher
-                        .keys
-                        .iter()
-                        .all(|key| held.get(*key).copied().unwrap_or(false))
-                {
-                    let _ = binds.sender.try_send(matcher.action);
-                }
-            }
+    MOUSE_HELD.with(|mouse| {
+        let mut mouse_held = mouse.borrow_mut();
+        mouse_held[mouse_index(button)] = true;
+        ACTIVE.with(|slot| {
+            let slot = slot.borrow();
+            let Some(binds) = slot.as_ref() else {
+                return;
+            };
+            HELD.with(|held| {
+                let mut held = held.borrow_mut();
+                sync_modifiers(&mut held, None);
+                sync_matcher_keys(&mut held, &binds.matchers, None);
+                MATCHER_ACTIVE.with(|act| {
+                    let mut active = act.borrow_mut();
+                    handle_mouse_press_transition(
+                        &binds.matchers,
+                        &mut active,
+                        &held,
+                        &mouse_held,
+                        button,
+                        |ev| binds.sink.emit(ev),
+                    );
+                });
+            });
+        });
+    });
+}
+
+/// Record a mouse button release and emit release events for active matchers.
+fn mouse_up(button: MouseButton) {
+    MOUSE_HELD.with(|mouse| {
+        let mut mouse_held = mouse.borrow_mut();
+        mouse_held[mouse_index(button)] = false;
+        ACTIVE.with(|slot| {
+            let slot = slot.borrow();
+            let Some(binds) = slot.as_ref() else {
+                return;
+            };
+            HELD.with(|held| {
+                let held = held.borrow();
+                MATCHER_ACTIVE.with(|act| {
+                    let mut active = act.borrow_mut();
+                    update_releases(&binds.matchers, &mut active, &held, &mouse_held, |ev| {
+                        binds.sink.emit(ev)
+                    });
+                });
+            });
         });
     });
 }
@@ -751,5 +958,82 @@ mod tests {
         let mut fired_c = Vec::new();
         for_each_key_match(&matchers, &held, 0x43, |a| fired_c.push(a));
         assert!(fired_c.is_empty());
+    }
+
+    #[test]
+    fn press_release_transitions_cover_keyboard_modifiers_and_mouse_ptt() {
+        let matchers = vec![
+            matcher(Action::MicControl, &parse_bind("Ctrl+V").expect("Ctrl+V")),
+            matcher(Action::MicControl, &parse_bind("Mouse4").expect("Mouse4")),
+        ];
+        let mut active = vec![false; matchers.len()];
+        let mut held = [false; 256];
+        let mut mouse_held = [false; 5];
+        let mut events = Vec::new();
+
+        // Keyboard PTT press + duplicate press suppression.
+        held[VK_LCONTROL.0 as usize] = true;
+        held[0x56] = true; // 'V'
+        handle_key_press_transition(&matchers, &mut active, &held, &mouse_held, 0x56, |e| {
+            events.push(e)
+        });
+        handle_key_press_transition(&matchers, &mut active, &held, &mouse_held, 0x56, |e| {
+            events.push(e)
+        });
+        assert_eq!(
+            events,
+            vec![ActionEvent {
+                action: Action::MicControl,
+                pressed: true,
+            }]
+        );
+
+        // Releasing the modifier releases the active chord.
+        held[VK_LCONTROL.0 as usize] = false;
+        update_releases(&matchers, &mut active, &held, &mouse_held, |e| {
+            events.push(e)
+        });
+        held[0x56] = false;
+        update_releases(&matchers, &mut active, &held, &mouse_held, |e| {
+            events.push(e)
+        });
+        assert_eq!(events.len(), 2);
+        assert!(!events[1].pressed);
+
+        // Mouse4 press & release.
+        events.clear();
+        mouse_held[mouse_index(MouseButton::Four)] = true;
+        handle_mouse_press_transition(
+            &matchers,
+            &mut active,
+            &held,
+            &mouse_held,
+            MouseButton::Four,
+            |e| events.push(e),
+        );
+        assert_eq!(
+            events,
+            vec![ActionEvent {
+                action: Action::MicControl,
+                pressed: true,
+            }]
+        );
+        mouse_held[mouse_index(MouseButton::Four)] = false;
+        update_releases(&matchers, &mut active, &held, &mouse_held, |e| {
+            events.push(e)
+        });
+        assert_eq!(
+            events,
+            vec![
+                ActionEvent {
+                    action: Action::MicControl,
+                    pressed: true,
+                },
+                ActionEvent {
+                    action: Action::MicControl,
+                    pressed: false,
+                },
+            ]
+        );
     }
 }

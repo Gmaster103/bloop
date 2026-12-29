@@ -35,6 +35,25 @@ pub enum AudioMixerMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum MicControlMode {
+    #[default]
+    OpenMic,
+    PushToTalk,
+    PushToMute,
+}
+
+impl MicControlMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MicControlMode::OpenMic => "open_mic",
+            MicControlMode::PushToTalk => "push_to_talk",
+            MicControlMode::PushToMute => "push_to_mute",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EncoderLoadSetting {
     Light,
     #[default]
@@ -94,6 +113,12 @@ pub struct CaptureProfile {
     pub audio_apps: Vec<String>,
     pub system_gain: f32,
     pub mic_gain: f32,
+    pub mic_control_mode: MicControlMode,
+    pub mic_high_pass: bool,
+    pub mic_noise_gate_enabled: bool,
+    pub mic_gate_threshold_db: f32,
+    pub mic_gate_hold_ms: u32,
+    pub mic_gate_release_ms: u32,
     pub preserve_stems: bool,
     pub merge_audio_tracks: bool,
     pub record_preroll: bool,
@@ -138,6 +163,12 @@ impl Default for CaptureProfile {
             audio_apps: Vec::new(),
             system_gain: 1.0,
             mic_gain: 1.0,
+            mic_control_mode: MicControlMode::OpenMic,
+            mic_high_pass: false,
+            mic_noise_gate_enabled: false,
+            mic_gate_threshold_db: -40.0,
+            mic_gate_hold_ms: 180,
+            mic_gate_release_ms: 150,
             preserve_stems: false,
             merge_audio_tracks: false,
             record_preroll: false,
@@ -153,6 +184,7 @@ pub struct StorageSettings {
     pub data_folder: Option<PathBuf>,
     pub screenshot_folder: Option<PathBuf>,
     pub proxy_retention_days: Option<u32>,
+    pub clip_quota_gib: Option<u32>,
     pub free_space_floor_gib: u32,
     pub detect_active_app: bool,
     pub game_subfolders: bool,
@@ -166,6 +198,7 @@ impl Default for StorageSettings {
             data_folder: None,
             screenshot_folder: None,
             proxy_retention_days: None,
+            clip_quota_gib: None,
             free_space_floor_gib: 10,
             detect_active_app: true,
             game_subfolders: false,
@@ -465,6 +498,7 @@ pub struct HotkeySettings {
     pub screenshot_full: String,
     pub screenshot_region: String,
     pub open_library: String,
+    pub mic_control: String,
 }
 
 impl Default for HotkeySettings {
@@ -475,18 +509,20 @@ impl Default for HotkeySettings {
             screenshot_full: "F15".to_string(),
             screenshot_region: "F16".to_string(),
             open_library: "Ctrl+Shift+B".to_string(),
+            mic_control: String::new(),
         }
     }
 }
 
 impl HotkeySettings {
-    pub fn entries(&self) -> [(Action, &str); 5] {
+    pub fn entries(&self) -> [(Action, &str); 6] {
         [
             (Action::SaveClip, self.save_clip.as_str()),
             (Action::ToggleRecording, self.toggle_recording.as_str()),
             (Action::ScreenshotFull, self.screenshot_full.as_str()),
             (Action::ScreenshotRegion, self.screenshot_region.as_str()),
             (Action::OpenLibrary, self.open_library.as_str()),
+            (Action::MicControl, self.mic_control.as_str()),
         ]
     }
 
@@ -506,7 +542,7 @@ impl HotkeySettings {
     }
 
     pub fn normalize_all(&mut self) -> Result<Vec<HotkeyConflictDto>, String> {
-        let mut parsed = Vec::with_capacity(5);
+        let mut parsed = Vec::with_capacity(6);
         for (action, raw) in self.entries() {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -525,6 +561,7 @@ impl HotkeySettings {
                 Action::ScreenshotFull => self.screenshot_full = formatted,
                 Action::ScreenshotRegion => self.screenshot_region = formatted,
                 Action::OpenLibrary => self.open_library = formatted,
+                Action::MicControl => self.mic_control = formatted,
             }
         }
         let conflicts = detect_conflicts(&parsed)
@@ -722,6 +759,13 @@ impl AppSettings {
             profile.live_preview_fps = profile.live_preview_fps.clamp(1, 10);
             profile.system_gain = profile.system_gain.clamp(0.0, 2.0);
             profile.mic_gain = profile.mic_gain.clamp(0.0, 2.0);
+            profile.mic_gate_threshold_db = if profile.mic_gate_threshold_db.is_finite() {
+                profile.mic_gate_threshold_db.clamp(-70.0, -10.0)
+            } else {
+                -40.0
+            };
+            profile.mic_gate_hold_ms = profile.mic_gate_hold_ms.clamp(20, 1_000);
+            profile.mic_gate_release_ms = profile.mic_gate_release_ms.clamp(20, 1_000);
             profile.system_device_id = profile
                 .system_device_id
                 .take()
@@ -758,6 +802,7 @@ impl AppSettings {
             0.4
         };
         self.storage.free_space_floor_gib = self.storage.free_space_floor_gib.clamp(0, 500);
+        self.storage.clip_quota_gib = self.storage.clip_quota_gib.map(|v| v.clamp(5, 10_000));
         self.exports.upload_caps.free_bytes = self.exports.upload_caps.free_bytes.max(1024 * 1024);
         self.exports.upload_caps.nitro_basic_bytes =
             self.exports.upload_caps.nitro_basic_bytes.max(1024 * 1024);
@@ -865,6 +910,24 @@ pub const SETTINGS_HELP: &[HelpEntryDto] = &[
         label: "Auto-Discord on save",
         tooltip: "Automatically queue a Discord SDR MP4 copy whenever a replay clip is saved (skipped with a toast if the clip exceeds the upload cap).",
         caption: "Off by default so saving stays instant; turning this on queues an automatic Discord SDR copy after each clip save.",
+    },
+    HelpEntryDto {
+        id: "mic_control_mode",
+        label: "Mic control mode",
+        tooltip: "Open Mic toggles mute on hotkey press. Push-to-Talk keeps the mic muted except while held. Push-to-Mute mutes only while held.",
+        caption: "Pair with the optional Mic Mute / PTT hotkey in Settings → Hotkeys (empty by default).",
+    },
+    HelpEntryDto {
+        id: "mic_noise_gate",
+        label: "Mic noise gate & high-pass",
+        tooltip: "Pure-Rust 80 Hz high-pass filter and hysteresis noise gate (zero extra dependencies, 0 ms latency). Adjust threshold while watching the live VU meter marker.",
+        caption: "Closes smoothly during silence to suppress keyboard clicks and fan hum without clipping speech.",
+    },
+    HelpEntryDto {
+        id: "clip_quota_gib",
+        label: "Clip folder quota",
+        tooltip: "Off by default. When set, oldest non-favorite clips move to the Windows Recycle Bin automatically after saving and on startup. Favorites ★ and screenshots are never pruned.",
+        caption: "Uses the Windows Recycle Bin (recoverable) and never touches starred favorites or screenshots.",
     },
     HelpEntryDto {
         id: "allow_while_buffering",
@@ -1150,6 +1213,7 @@ mod tests {
             screenshot_full: "f15".to_string(),
             screenshot_region: "mouse4".to_string(),
             open_library: "".to_string(),
+            mic_control: "".to_string(),
         };
         let conflicts = hk.normalize_all().expect("normalizes");
         assert_eq!(conflicts.len(), 1);
@@ -1218,6 +1282,7 @@ mod tests {
             data_folder: Some(custom_data.clone()),
             screenshot_folder: None,
             proxy_retention_days: None,
+            clip_quota_gib: None,
             free_space_floor_gib: 10,
             detect_active_app: true,
             game_subfolders: false,
@@ -1281,6 +1346,7 @@ mod tests {
             data_folder: None,
             screenshot_folder: None,
             proxy_retention_days: None,
+            clip_quota_gib: None,
             free_space_floor_gib: 10,
             detect_active_app: true,
             game_subfolders: true,
@@ -1305,6 +1371,7 @@ mod tests {
             data_folder: Some(data.clone()),
             screenshot_folder: None,
             proxy_retention_days: None,
+            clip_quota_gib: None,
             free_space_floor_gib: 10,
             detect_active_app: true,
             game_subfolders: true,
@@ -1325,6 +1392,7 @@ mod tests {
             data_folder: Some(data),
             screenshot_folder: Some(custom_shots.clone()),
             proxy_retention_days: None,
+            clip_quota_gib: None,
             free_space_floor_gib: 10,
             detect_active_app: true,
             game_subfolders: true,
@@ -1497,5 +1565,34 @@ mod tests {
             Some(data.join("metadata").join("screenshots"))
         );
         assert_eq!(layout.hdr_master_dir, Some(data.join("hdr-masters")));
+    }
+
+    #[test]
+    fn v070_settings_defaults_mic_dsp_and_quota_backward_compat() {
+        let mut parsed: AppSettings = serde_json::from_str("{}").expect("empty json");
+        let conflicts = parsed.validate().expect("validate defaults");
+        assert!(conflicts.is_empty());
+        let p = &parsed.profiles[0];
+        assert_eq!(p.mic_control_mode, MicControlMode::OpenMic);
+        assert!(!p.mic_high_pass);
+        assert!(!p.mic_noise_gate_enabled);
+        assert!((p.mic_gate_threshold_db - (-40.0)).abs() < 1e-5);
+        assert_eq!(p.mic_gate_hold_ms, 180);
+        assert_eq!(p.mic_gate_release_ms, 150);
+        assert_eq!(parsed.hotkeys.mic_control, "");
+        assert_eq!(parsed.storage.clip_quota_gib, None);
+
+        parsed.profiles[0].mic_control_mode = MicControlMode::PushToTalk;
+        parsed.profiles[0].mic_gate_threshold_db = -120.0;
+        parsed.profiles[0].mic_gate_hold_ms = 5_000;
+        parsed.profiles[0].mic_gate_release_ms = 1;
+        parsed.storage.clip_quota_gib = Some(1);
+        parsed.hotkeys.mic_control = "mouse4".to_string();
+        let _ = parsed.validate().expect("validate clamps");
+        assert!((parsed.profiles[0].mic_gate_threshold_db - (-70.0)).abs() < 1e-5);
+        assert_eq!(parsed.profiles[0].mic_gate_hold_ms, 1_000);
+        assert_eq!(parsed.profiles[0].mic_gate_release_ms, 20);
+        assert_eq!(parsed.storage.clip_quota_gib, Some(5));
+        assert_eq!(parsed.hotkeys.mic_control, "Mouse4");
     }
 }

@@ -7,9 +7,10 @@ use std::sync::Arc;
 use bloop_core::save::save_clip;
 use bloop_export::fit::DEFAULT_AUDIO_BPS;
 use bloop_export::{
-    compute_fit, extract_comparison_frame_with_accel, extract_poster, generate_hdr_test_pattern,
-    generate_proxy, probe_media, AudioMixOptions, DiscordPlan, ExportPreset, FitEstimate,
-    MediaProbe, ScreenshotRegion, TonemapConfig, TonemapCurve, TrimRange, UploadCapTable,
+    compute_fit, extract_clip_waveform, extract_comparison_frame_with_accel, extract_poster,
+    generate_hdr_test_pattern, generate_proxy, probe_media, AudioMixOptions, ClipWaveform,
+    DiscordPlan, ExportPreset, FitEstimate, MediaProbe, ScreenshotRegion, TonemapConfig,
+    TonemapCurve, TrimRange, UploadCapTable,
 };
 use bloop_platform::{
     copy_files_to_clipboard, copy_image_to_clipboard, list_audio_app_candidates,
@@ -19,8 +20,8 @@ use bloop_platform::{
     play_sound_cue, set_launch_at_login, supports_process_loopback, SoundCue,
 };
 use bloop_store::{
-    poster_path, sidecar_path_for, ClipRecord, ColorFilter, LibraryStore, ProxyStatus, ScanReport,
-    ScreenshotRecord,
+    poster_path, sidecar_path_for, waveform_path, ClipRecord, ColorFilter, LibraryStore,
+    ProxyStatus, ScanReport, ScreenshotRecord,
 };
 use tauri::{AppHandle, Manager, State};
 
@@ -32,8 +33,9 @@ use crate::settings::{
 use crate::state::{
     unix_now_s, AppInfoDto, AppState, AudioAppCandidateDto, AudioDevicesDto, AudioProcessesDto,
     CaptureStartConfigDto, CaptureStatusDto, DisplayDto, ExportOrigin, ExportPresetKindDto,
-    ExportRequestDto, JobRecord, RegionFreezeDto, RunningProcessDto, ScreenshotSavedPayload,
-    SettingsSnapshotDto, TonemapCompareDto, TopmostToastPayload, TrimRequestDto, WindowInfoDto,
+    ExportRequestDto, JobRecord, QuotaPruneReportDto, RegionFreezeDto, RunningProcessDto,
+    ScreenshotSavedPayload, SettingsSnapshotDto, StorageQuotaStatusDto, TonemapCompareDto,
+    TopmostToastPayload, TrimRequestDto, WindowInfoDto,
 };
 
 #[tauri::command]
@@ -726,7 +728,8 @@ pub async fn delete_clip(state: State<'_, Arc<AppState>>, clip_id: i64) -> Resul
         let trash_paths = collect_clip_trash_paths(&clip, sidecar_dir.as_deref());
         bloop_platform::trash_files(&trash_paths)
             .map_err(|e| format!("Failed to move files to Recycle Bin: {e}"))?;
-        let cache_paths = collect_clip_cache_paths(&clip);
+        let mut cache_paths = collect_clip_cache_paths(&clip);
+        cache_paths.push(waveform_path(&state_clone.cache_dir(), clip.id));
         remove_cache_paths(&cache_paths);
         {
             let store = state_clone.store.lock().expect("store lock");
@@ -765,9 +768,11 @@ pub async fn delete_clips(
         let sidecar_dir = state_clone.storage_layout().sidecar_dir;
         let mut trash_paths = Vec::new();
         let mut cache_paths = Vec::new();
+        let cache_dir = state_clone.cache_dir();
         for clip in &targets {
             trash_paths.extend(collect_clip_trash_paths(clip, sidecar_dir.as_deref()));
             cache_paths.extend(collect_clip_cache_paths(clip));
+            cache_paths.push(waveform_path(&cache_dir, clip.id));
         }
         bloop_platform::trash_files(&trash_paths)
             .map_err(|e| format!("Failed to move files to Recycle Bin: {e}"))?;
@@ -2040,6 +2045,99 @@ pub async fn install_staged_update(
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
     bloop_platform::open_external_url(&url).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedWaveform {
+    bytes: u64,
+    modified_s: i64,
+    waveform: ClipWaveform,
+}
+
+#[tauri::command]
+pub async fn get_clip_waveform(
+    state: State<'_, Arc<AppState>>,
+    clip_id: i64,
+) -> Result<ClipWaveform, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = {
+            let store = state_clone.store.lock().expect("store lock");
+            store
+                .get_clip(clip_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("clip {clip_id} not found"))?
+        };
+        let meta = fs::metadata(&clip.path).map_err(|e| format!("cannot read clip: {e}"))?;
+        let bytes = meta.len();
+        let modified_s = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let wf_path = waveform_path(&state_clone.cache_dir(), clip_id);
+        if let Ok(raw) = fs::read_to_string(&wf_path) {
+            if let Ok(cached) = serde_json::from_str::<CachedWaveform>(&raw) {
+                if cached.bytes == bytes && cached.modified_s == modified_s {
+                    return Ok(cached.waveform);
+                }
+            }
+        }
+
+        let waveform = extract_clip_waveform(&clip.path, 280)
+            .map_err(|e| format!("waveform extraction failed: {e}"))?;
+        if let Some(parent) = wf_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let cached = CachedWaveform {
+            bytes,
+            modified_s,
+            waveform: waveform.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&cached) {
+            let tmp = wf_path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &wf_path);
+            }
+        }
+        Ok(waveform)
+    })
+    .await
+    .map_err(|e| format!("waveform task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn toggle_mic_mute(state: State<'_, Arc<AppState>>) -> Result<CaptureStatusDto, String> {
+    let (status, muted) = {
+        let capture = state.capture.lock().expect("capture lock");
+        capture.toggle_mic_mute()?
+    };
+    state.play_cue_if_enabled(if muted {
+        SoundCue::MicMute
+    } else {
+        SoundCue::MicUnmute
+    });
+    state.emit_event("capture-status", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn get_storage_quota_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<StorageQuotaStatusDto, String> {
+    state.storage_quota_status()
+}
+
+#[tauri::command]
+pub async fn prune_clips_to_quota_now(
+    state: State<'_, Arc<AppState>>,
+) -> Result<QuotaPruneReportDto, String> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || state_clone.prune_clips_to_quota(None))
+        .await
+        .map_err(|e| format!("quota prune task failed: {e}"))?
 }
 
 #[cfg(test)]

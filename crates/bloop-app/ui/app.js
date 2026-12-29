@@ -36,6 +36,9 @@ const state = {
   appVersion: "",
   updateInfo: null,
   verifiedUpdate: null,
+  clipWaveform: null,
+  hiddenWaveformStems: new Set(),
+  quotaStatus: null,
   trimDurationS: 0,
   trimStartS: 0,
   trimEndS: 0,
@@ -132,6 +135,11 @@ function updateTrimUI() {
   const fill = el("trim-track-fill");
   fill.style.left = `${inPct}%`;
   fill.style.width = `${Math.max(0, outPct - inPct)}%`;
+
+  const maskLeft = el("trim-mask-left");
+  const maskRight = el("trim-mask-right");
+  if (maskLeft) maskLeft.style.width = `${inPct}%`;
+  if (maskRight) maskRight.style.width = `${Math.max(0, 100 - outPct)}%`;
 
   const winDur = Math.max(0, state.trimEndS - state.trimStartS);
   const narrowed = isWindowNarrowed();
@@ -1210,6 +1218,7 @@ async function selectClip(clipId) {
   updateOutputPathDefault(clip);
   updatePresetVisibility(clip);
   initTrimBounds(clip.duration_ns > 0 ? clip.duration_ns / 1e9 : 1);
+  loadClipWaveform(clip.id);
 
   // Trigger async proxy generation if needed and probe media stems.
   invoke("ensure_proxy", { clipId: clip.id }).catch((e) => console.error(e));
@@ -2031,6 +2040,38 @@ function applyCaptureStatus(status) {
   el("transport-audio-system").disabled = active;
   el("transport-audio-mic").disabled = active;
 
+  const micPill = el("btn-transport-mic-mute");
+  if (micPill) {
+    const showMic = buffering && !!status.audio_mic;
+    micPill.classList.toggle("hidden", !showMic);
+    if (showMic) {
+      const mode = status.mic_control_mode || "open_mic";
+      const muted = !!status.mic_muted;
+      micPill.classList.remove("is-muted", "is-ptt-idle");
+      micPill.setAttribute("aria-pressed", String(muted));
+      if (mode === "push_to_talk") {
+        if (muted) {
+          micPill.classList.add("is-ptt-idle");
+          micPill.textContent = "PTT Idle";
+        } else {
+          micPill.textContent = "PTT Live";
+        }
+      } else if (mode === "push_to_mute") {
+        if (muted) {
+          micPill.classList.add("is-muted");
+          micPill.textContent = "PTM Muted";
+        } else {
+          micPill.textContent = "Mic Live";
+        }
+      } else if (muted) {
+        micPill.classList.add("is-muted");
+        micPill.textContent = "Mic Muted";
+      } else {
+        micPill.textContent = "Mic Live";
+      }
+    }
+  }
+
   const healthPill = el("transport-health-pill");
   healthPill.className = "health-pill";
   if (status.health === "all_black") {
@@ -2416,6 +2457,12 @@ function bindEvents() {
 
   el("preview-video").addEventListener("timeupdate", () => {
     const video = el("preview-video");
+    const playhead = el("trim-playhead");
+    if (playhead && !video.classList.contains("hidden") && state.trimDurationS > 0.1) {
+      const pct = Math.max(0, Math.min(100, (video.currentTime / state.trimDurationS) * 100));
+      playhead.style.left = `${pct}%`;
+      playhead.classList.remove("hidden");
+    }
     if (state.previewBoundStop && video.currentTime >= state.trimEndS) {
       video.pause();
       state.previewBoundStop = false;
@@ -3183,6 +3230,7 @@ function openSettingsModal() {
   populateSettingsModal();
   refreshAudioProcessesList();
   refreshAudioDevicesList();
+  refreshStorageQuotaStatus();
   el("settings-modal").classList.remove("hidden");
   syncAudioMeter();
 }
@@ -3238,6 +3286,10 @@ function populateSettingsModal() {
       ? ""
       : String(d.storage.proxy_retention_days);
   el("set-free-floor-gib").value = String(d.storage.free_space_floor_gib ?? 10);
+  el("set-clip-quota-gib").value =
+    d.storage.clip_quota_gib === null || d.storage.clip_quota_gib === undefined
+      ? ""
+      : String(d.storage.clip_quota_gib);
   el("set-detect-active-app").checked = d.storage.detect_active_app !== false;
   el("set-game-subfolders").checked = !!d.storage.game_subfolders;
   renderDraftGameAliases();
@@ -3280,6 +3332,7 @@ function populateSettingsModal() {
   el("hk-shot-full").value = d.hotkeys.screenshot_full || "";
   el("hk-shot-region").value = d.hotkeys.screenshot_region || "";
   el("hk-open-lib").value = d.hotkeys.open_library || "";
+  el("hk-mic-control").value = d.hotkeys.mic_control || "";
   refreshHotkeyConflictBanner();
 
   // Startup
@@ -3451,6 +3504,15 @@ function loadEditingProfileFields() {
   populateAudioDeviceSelects(p.system_device_id || "", p.mic_device_id || "");
   el("prof-system-gain").value = String(Math.round((p.system_gain ?? 1) * 100));
   el("prof-mic-gain").value = String(Math.round((p.mic_gain ?? 1) * 100));
+  el("prof-mic-control-mode").value = p.mic_control_mode || "open_mic";
+  el("prof-mic-high-pass").checked = !!p.mic_high_pass;
+  el("prof-mic-gate-enabled").checked = !!p.mic_noise_gate_enabled;
+  const gateDb = Math.round(p.mic_gate_threshold_db ?? -40);
+  el("prof-mic-gate-threshold").value = String(gateDb);
+  el("prof-mic-gate-threshold-val").textContent = `${gateDb} dB`;
+  el("prof-mic-gate-hold").value = String(p.mic_gate_hold_ms ?? 180);
+  el("prof-mic-gate-release").value = String(p.mic_gate_release_ms ?? 150);
+  syncMicGateMarkerUi();
   el("prof-merge-audio-tracks").checked = !!p.merge_audio_tracks;
   el("prof-record-preroll").checked = !!p.record_preroll;
   el("prof-live-preview").checked = !!p.live_preview;
@@ -3499,6 +3561,12 @@ function commitEditingProfileFields() {
   p.excluded_audio_app = exclApp ? exclApp : null;
   p.system_gain = Math.max(0, Math.min(200, Number(el("prof-system-gain").value) || 100)) / 100;
   p.mic_gain = Math.max(0, Math.min(200, Number(el("prof-mic-gain").value) || 100)) / 100;
+  p.mic_control_mode = el("prof-mic-control-mode").value || "open_mic";
+  p.mic_high_pass = el("prof-mic-high-pass").checked;
+  p.mic_noise_gate_enabled = el("prof-mic-gate-enabled").checked;
+  p.mic_gate_threshold_db = Math.max(-70, Math.min(-10, Number(el("prof-mic-gate-threshold").value) || -40));
+  p.mic_gate_hold_ms = Math.max(20, Math.min(1000, Number(el("prof-mic-gate-hold").value) || 180));
+  p.mic_gate_release_ms = Math.max(20, Math.min(1000, Number(el("prof-mic-gate-release").value) || 150));
   p.merge_audio_tracks = el("prof-merge-audio-tracks").checked;
   p.record_preroll = el("prof-record-preroll").checked;
   p.live_preview = el("prof-live-preview").checked;
@@ -4061,6 +4129,8 @@ function collectDraftSettingsFromDom() {
   const daysRaw = el("set-proxy-days").value.trim();
   d.storage.proxy_retention_days = daysRaw === "" ? null : Math.max(0, Number(daysRaw) || 0);
   d.storage.free_space_floor_gib = Math.max(0, Number(el("set-free-floor-gib").value) || 0);
+  const quotaRaw = el("set-clip-quota-gib").value.trim();
+  d.storage.clip_quota_gib = quotaRaw === "" ? null : Math.max(5, Math.min(10000, Number(quotaRaw) || 5));
   d.storage.detect_active_app = el("set-detect-active-app").checked;
   d.storage.game_subfolders = el("set-game-subfolders").checked;
 
@@ -4098,6 +4168,7 @@ function collectDraftSettingsFromDom() {
     screenshot_full: el("hk-shot-full").value.trim(),
     screenshot_region: el("hk-shot-region").value.trim(),
     open_library: el("hk-open-lib").value.trim(),
+    mic_control: el("hk-mic-control").value.trim(),
   };
 
   d.startup = {
@@ -4136,6 +4207,7 @@ function refreshHotkeyConflictBanner() {
     ["Screenshot Full", el("hk-shot-full").value],
     ["Screenshot Region", el("hk-shot-region").value],
     ["Open Library", el("hk-open-lib").value],
+    ["Mic Control", el("hk-mic-control").value],
   ];
   const seen = new Map();
   for (const [label, val] of inputs) {
@@ -4572,6 +4644,7 @@ function bindSettingsEvents() {
     el("hk-shot-full").value = "F15";
     el("hk-shot-region").value = "F16";
     el("hk-open-lib").value = "Ctrl+Shift+B";
+    el("hk-mic-control").value = "";
     refreshHotkeyConflictBanner();
   });
 
@@ -4698,6 +4771,353 @@ function bindSettingsEvents() {
       showToast("Failed to launch installer", String(err), { error: true });
     }
   });
+
+  // v0.7.0 Live Mic mute pill & DSP threshold marker
+  el("btn-transport-mic-mute").addEventListener("click", async () => {
+    try {
+      const updated = await invoke("toggle_mic_mute");
+      applyCaptureStatus(updated);
+    } catch (err) {
+      showToast("Mic toggle failed", String(err), { error: true });
+    }
+  });
+
+  el("prof-mic-gate-threshold").addEventListener("input", () => {
+    const val = Math.round(Number(el("prof-mic-gate-threshold").value) || -40);
+    el("prof-mic-gate-threshold-val").textContent = `${val} dB`;
+    syncMicGateMarkerUi();
+  });
+  el("prof-mic-gate-enabled").addEventListener("change", syncMicGateMarkerUi);
+
+  // v0.7.0 Storage Quota & Prune Now
+  el("set-clip-quota-gib").addEventListener("input", renderQuotaUsageUi);
+  el("btn-prune-quota-now").addEventListener("click", async () => {
+    const btn = el("btn-prune-quota-now");
+    btn.disabled = true;
+    try {
+      const report = await invoke("prune_clips_to_quota_now");
+      await refreshLibrary();
+      await refreshStorageQuotaStatus();
+      if (report.pruned_count > 0) {
+        showToast(
+          "Quota prune complete",
+          `Moved ${report.pruned_count} clip(s) (${formatBytes(report.freed_bytes)}) to Recycle Bin.`
+        );
+      } else {
+        showToast("Quota OK", "No clips needed to be moved.");
+      }
+    } catch (err) {
+      showToast("Quota prune failed", String(err), { error: true });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // v0.7.0 Waveform click/drag seek
+  const wfWrap = el("trim-waveform-wrap");
+  if (wfWrap) {
+    let wfSeeking = false;
+    const seekFromPointer = (ev) => {
+      const video = el("preview-video");
+      if (!video || video.classList.contains("hidden") || state.trimDurationS <= 0.1) return;
+      const rect = wfWrap.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      video.currentTime = ratio * state.trimDurationS;
+      const playhead = el("trim-playhead");
+      if (playhead) {
+        playhead.style.left = `${ratio * 100}%`;
+        playhead.classList.remove("hidden");
+      }
+    };
+    wfWrap.addEventListener("pointerdown", (ev) => {
+      if (ev.target.classList?.contains("trim-range-input")) return;
+      wfSeeking = true;
+      seekFromPointer(ev);
+    });
+    window.addEventListener("pointermove", (ev) => {
+      if (wfSeeking) seekFromPointer(ev);
+    });
+    window.addEventListener("pointerup", () => {
+      wfSeeking = false;
+    });
+  }
+
+  // v0.7.0 NLE keyboard shortcuts inside Clip Inspector
+  document.addEventListener("keydown", handleNlePlayerKeydown);
+}
+
+const STEM_COLORS = {
+  system: "#38bdf8",
+  mic: "#34d399",
+  mix: "#a78bfa",
+};
+
+async function loadClipWaveform(clipId) {
+  state.clipWaveform = null;
+  state.hiddenWaveformStems = new Set();
+  const legend = el("trim-waveform-legend");
+  if (legend) {
+    legend.innerHTML = "";
+    legend.classList.add("hidden");
+  }
+  renderClipWaveform();
+  try {
+    const wf = await invoke("get_clip_waveform", { clipId });
+    if (state.selectedClipId !== clipId) return;
+    state.clipWaveform = wf;
+    renderWaveformLegend(wf);
+    renderClipWaveform();
+  } catch {
+    // Non-fatal: silently keep flat trim track if clip has no audio or FFmpeg fails.
+  }
+}
+
+function renderWaveformLegend(wf) {
+  const legend = el("trim-waveform-legend");
+  if (!legend) return;
+  legend.innerHTML = "";
+  const stems = wf?.stems || [];
+  if (stems.length === 0) {
+    legend.classList.add("hidden");
+    return;
+  }
+  for (const stem of stems) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "waveform-chip";
+    chip.dataset.stemIndex = String(stem.index);
+    const color = STEM_COLORS[stem.kind] || "#38bdf8";
+    const dot = document.createElement("span");
+    dot.className = "waveform-dot";
+    dot.style.background = color;
+    const label = document.createElement("span");
+    label.textContent = stem.title || stem.kind;
+    chip.appendChild(dot);
+    chip.appendChild(label);
+    chip.addEventListener("click", () => {
+      if (state.hiddenWaveformStems.has(stem.index)) {
+        state.hiddenWaveformStems.delete(stem.index);
+        chip.classList.remove("is-muted");
+      } else {
+        state.hiddenWaveformStems.add(stem.index);
+        chip.classList.add("is-muted");
+      }
+      renderClipWaveform();
+    });
+    legend.appendChild(chip);
+  }
+  legend.classList.remove("hidden");
+}
+
+function renderClipWaveform() {
+  const canvas = el("trim-waveform-canvas");
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const width = Math.max(1, Math.round(rect.width || 320));
+  const height = Math.max(1, Math.round(rect.height || 52));
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, width, height);
+
+  const stems = (state.clipWaveform?.stems || []).filter(
+    (s) => !state.hiddenWaveformStems.has(s.index)
+  );
+  if (stems.length === 0) return;
+
+  const lanes = stems.length;
+  const laneH = height / lanes;
+  stems.forEach((stem, laneIdx) => {
+    const peaks = stem.peaks || [];
+    if (peaks.length === 0) return;
+    const color = STEM_COLORS[stem.kind] || "#38bdf8";
+    const midY = laneIdx * laneH + laneH / 2;
+    const maxAmp = Math.max(2, laneH * 0.44);
+    const barW = Math.max(1, width / peaks.length);
+    ctx.fillStyle = color;
+    ctx.globalAlpha = lanes > 1 ? 0.85 : 0.9;
+    for (let i = 0; i < peaks.length; i++) {
+      const p = Math.max(0.03, Math.min(1, peaks[i] || 0));
+      const h = p * maxAmp;
+      const x = (i / peaks.length) * width;
+      ctx.fillRect(x, midY - h, Math.max(1, barW - 0.5), h * 2);
+    }
+  });
+  ctx.globalAlpha = 1;
+}
+
+let ratePillTimer = null;
+function showPreviewRatePill(rate) {
+  const pill = el("preview-rate-pill");
+  if (!pill) return;
+  pill.textContent = `${rate}×`;
+  pill.classList.remove("hidden");
+  clearTimeout(ratePillTimer);
+  if (Math.abs(rate - 1) < 0.01) {
+    ratePillTimer = setTimeout(() => pill.classList.add("hidden"), 700);
+  }
+}
+
+function isTypingOrModalOpen(target) {
+  if (target) {
+    const tag = (target.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) {
+      return true;
+    }
+  }
+  const modalIds = [
+    "settings-modal",
+    "peek-modal",
+    "compare-modal",
+    "rename-clip-form",
+    "bulk-game-popover",
+    "bulk-delete-confirm",
+  ];
+  return modalIds.some((id) => {
+    const node = el(id);
+    return node && !node.classList.contains("hidden");
+  });
+}
+
+function handleNlePlayerKeydown(ev) {
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (state.view !== "clips" || state.selectedClipId === null) return;
+  if (isTypingOrModalOpen(ev.target)) return;
+  const video = el("preview-video");
+  if (!video || video.classList.contains("hidden")) return;
+
+  const key = ev.key;
+  const dur = Number.isFinite(video.duration) ? video.duration : state.trimDurationS;
+  const frameS = 1 / 60;
+
+  if (key === " ") {
+    ev.preventDefault();
+    if (video.paused) {
+      video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  } else if (key === "i" || key === "I") {
+    ev.preventDefault();
+    if (ev.shiftKey) {
+      video.currentTime = state.trimStartS;
+    } else {
+      state.trimStartS = Math.max(0, Math.min(video.currentTime, state.trimEndS - 0.1));
+      el("trim-in-slider").value = String(state.trimStartS);
+      updateTrimUI();
+      scheduleRefreshFit();
+    }
+  } else if (key === "o" || key === "O") {
+    ev.preventDefault();
+    if (ev.shiftKey) {
+      video.currentTime = state.trimEndS;
+    } else {
+      state.trimEndS = Math.min(state.trimDurationS, Math.max(video.currentTime, state.trimStartS + 0.1));
+      el("trim-out-slider").value = String(state.trimEndS);
+      updateTrimUI();
+      scheduleRefreshFit();
+    }
+  } else if (key === ",") {
+    ev.preventDefault();
+    video.pause();
+    video.currentTime = Math.max(0, video.currentTime - frameS);
+  } else if (key === ".") {
+    ev.preventDefault();
+    video.pause();
+    video.currentTime = Math.min(dur, video.currentTime + frameS);
+  } else if (key === "j" || key === "J") {
+    ev.preventDefault();
+    video.playbackRate = 1;
+    video.currentTime = Math.max(0, video.currentTime - 5);
+    showPreviewRatePill(1);
+  } else if (key === "k" || key === "K") {
+    ev.preventDefault();
+    video.pause();
+    video.playbackRate = 1;
+    showPreviewRatePill(1);
+  } else if (key === "l" || key === "L") {
+    ev.preventDefault();
+    if (video.paused) {
+      video.playbackRate = 1;
+      video.play().catch(() => {});
+    } else if (video.playbackRate < 1.4) {
+      video.playbackRate = 1.5;
+    } else if (video.playbackRate < 1.9) {
+      video.playbackRate = 2;
+    } else {
+      video.playbackRate = 1;
+    }
+    showPreviewRatePill(video.playbackRate);
+  } else if (key === "[") {
+    ev.preventDefault();
+    video.currentTime = Math.max(0, video.currentTime - 1);
+  } else if (key === "]") {
+    ev.preventDefault();
+    video.currentTime = Math.min(dur, video.currentTime + 1);
+  }
+}
+
+function dbToMeterPct(db) {
+  return Math.max(0, Math.min(100, ((db + 70) / 70) * 100));
+}
+
+function syncMicGateMarkerUi() {
+  const enabled = el("prof-mic-gate-enabled")?.checked;
+  const threshDb = Math.max(-70, Math.min(-10, Number(el("prof-mic-gate-threshold")?.value) || -40));
+  const marker = el("vu-mic-gate-marker");
+  const zone = el("vu-mic-gate-zone");
+  const pct = dbToMeterPct(threshDb);
+  if (marker) {
+    marker.classList.toggle("hidden", !enabled);
+    marker.style.left = `${pct}%`;
+  }
+  if (zone) {
+    zone.classList.toggle("hidden", !enabled);
+    zone.style.width = `${pct}%`;
+  }
+}
+
+async function refreshStorageQuotaStatus() {
+  try {
+    state.quotaStatus = await invoke("get_storage_quota_status");
+    renderQuotaUsageUi();
+  } catch {
+    const r = el("quota-usage-readout");
+    if (r) r.textContent = "Unable to read clip disk usage.";
+  }
+}
+
+function renderQuotaUsageUi() {
+  const qs = state.quotaStatus;
+  const readout = el("quota-usage-readout");
+  const favBar = el("quota-bar-fav");
+  const pruneBar = el("quota-bar-prunable");
+  const pruneBtn = el("btn-prune-quota-now");
+  if (!qs || !readout) return;
+
+  const rawInput = el("set-clip-quota-gib")?.value?.trim() || "";
+  const quotaGib = rawInput === "" ? null : Math.max(5, Number(rawInput) || 5);
+  const quotaBytes = quotaGib ? quotaGib * 1024 * 1024 * 1024 : null;
+  const denom = Math.max(1, quotaBytes || qs.total_clip_bytes || 1);
+  const favPct = Math.min(100, (qs.protected_favorite_bytes / denom) * 100);
+  const prunePct = Math.min(Math.max(0, 100 - favPct), (qs.prunable_clip_bytes / denom) * 100);
+  if (favBar) favBar.style.width = `${favPct}%`;
+  if (pruneBar) pruneBar.style.width = `${prunePct}%`;
+  if (pruneBtn) pruneBtn.disabled = !quotaBytes || qs.total_clip_bytes <= quotaBytes;
+
+  if (!quotaBytes) {
+    readout.textContent = `Clips: ${formatBytes(qs.total_clip_bytes)} across ${qs.total_clips} clip(s) (Favorites ★: ${formatBytes(qs.protected_favorite_bytes)}). Quota unlimited.`;
+  } else if (qs.total_clip_bytes <= quotaBytes) {
+    readout.textContent = `Clips: ${formatBytes(qs.total_clip_bytes)} / ${quotaGib} GiB (Favorites ★: ${formatBytes(qs.protected_favorite_bytes)}). Within quota.`;
+  } else {
+    const overBytes = qs.total_clip_bytes - quotaBytes;
+    const extra = qs.would_prune_count > 0 && qs.quota_gib === quotaGib
+      ? ` · ${qs.would_prune_count} clip(s) (${formatBytes(qs.would_prune_bytes)}) would move to Recycle Bin.`
+      : ` · Over quota by ${formatBytes(overBytes)} (oldest non-favorites move to Recycle Bin on save/prune).`;
+    readout.textContent = `Clips: ${formatBytes(qs.total_clip_bytes)} / ${quotaGib} GiB (Favorites ★: ${formatBytes(qs.protected_favorite_bytes)})${extra}`;
+  }
 }
 
 function showUpdateBanner(info) {
@@ -4786,11 +5206,28 @@ async function init() {
     if (!state.audioMeterRunning) return;
     const lv = event.payload || {};
     const outPct = Math.round(Math.max(0, Math.min(1, lv.output_peak || 0)) * 100);
-    const inPct = Math.round(Math.max(0, Math.min(1, lv.input_peak || 0)) * 100);
+    const inPeak = Math.max(0, Math.min(1, lv.input_peak || 0));
+    const gateEnabled = !!el("prof-mic-gate-enabled")?.checked;
+    const threshDb = Math.max(-70, Math.min(-10, Number(el("prof-mic-gate-threshold")?.value) || -40));
+    const inDb = inPeak > 0.00001 ? Math.max(-70, 20 * Math.log10(inPeak)) : -70;
+    const inPct = Math.round(gateEnabled ? dbToMeterPct(inDb) : inPeak * 100);
     const outBar = el("vu-output-bar");
     const inBar = el("vu-input-bar");
     if (outBar) outBar.style.width = `${outPct}%`;
     if (inBar) inBar.style.width = `${inPct}%`;
+    const dbPill = el("vu-mic-db-pill");
+    if (dbPill) {
+      dbPill.classList.remove("is-open", "is-gated");
+      if (!lv.input_available) {
+        dbPill.textContent = "— dB";
+      } else if (gateEnabled) {
+        const isOpen = inDb >= threshDb;
+        dbPill.classList.add(isOpen ? "is-open" : "is-gated");
+        dbPill.textContent = `${Math.round(inDb)} dB · ${isOpen ? "Open" : "Gated"}`;
+      } else {
+        dbPill.textContent = `${Math.round(inDb)} dB`;
+      }
+    }
   });
   await listen("screenshot-saved", async (event) => {
     const { screenshot, clipboard_ok } = event.payload;

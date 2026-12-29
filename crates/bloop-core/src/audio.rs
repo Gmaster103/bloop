@@ -836,6 +836,280 @@ impl AudioMixEncoder {
     }
 }
 
+/// Configuration for the zero-dependency pure-Rust microphone DSP chain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MicDspConfig {
+    /// Enable the 2nd-order Butterworth high-pass filter.
+    pub high_pass_enabled: bool,
+    /// High-pass cutoff frequency in Hz (typically 80 Hz).
+    pub high_pass_hz: f32,
+    /// Enable the hysteresis noise gate.
+    pub noise_gate_enabled: bool,
+    /// Gate open threshold in dBFS (e.g. `-40.0`).
+    pub open_threshold_db: f32,
+    /// Closing hysteresis below `open_threshold_db` in dB (e.g. `6.0`).
+    pub hysteresis_db: f32,
+    /// Gate attack time in ms.
+    pub attack_ms: f32,
+    /// Gate hold time in ms after falling below the close threshold.
+    pub hold_ms: f32,
+    /// Gate release time in ms after hold expires.
+    pub release_ms: f32,
+}
+
+impl Default for MicDspConfig {
+    fn default() -> Self {
+        Self {
+            high_pass_enabled: false,
+            high_pass_hz: 80.0,
+            noise_gate_enabled: false,
+            open_threshold_db: -40.0,
+            hysteresis_db: 6.0,
+            attack_ms: 5.0,
+            hold_ms: 180.0,
+            release_ms: 150.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BiquadState {
+    z1: f32,
+    z2: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl BiquadCoeffs {
+    fn butterworth_high_pass(cutoff_hz: f32, sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000) as f32;
+        let fc = cutoff_hz.clamp(20.0, sr * 0.45);
+        let w0 = 2.0 * std::f32::consts::PI * fc / sr;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        let alpha = sin_w0 / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w0) * 0.5) / a0,
+            b1: (-(1.0 + cos_w0)) / a0,
+            b2: ((1.0 + cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+        }
+    }
+
+    #[inline]
+    fn process(&self, state: &mut BiquadState, input: f32) -> f32 {
+        let x = if input.is_finite() { input } else { 0.0 };
+        let y = self.b0 * x + state.z1;
+        state.z1 = self.b1 * x - self.a1 * y + state.z2;
+        state.z2 = self.b2 * x - self.a2 * y;
+        if y.is_finite() {
+            y
+        } else {
+            state.z1 = 0.0;
+            state.z2 = 0.0;
+            0.0
+        }
+    }
+}
+
+/// Stateful per-channel microphone DSP processor: HPF 80 Hz -> hysteresis noise gate -> mute ramp.
+pub struct MicProcessor {
+    cfg: MicDspConfig,
+    sample_rate: u32,
+    hpf_coeffs: BiquadCoeffs,
+    hpf_states: Vec<BiquadState>,
+    env: f32,
+    gate_open: bool,
+    hold_remaining: u32,
+    gate_gain: f32,
+    mute_gain: f32,
+}
+
+impl MicProcessor {
+    pub fn new(cfg: MicDspConfig, initial_muted: bool) -> Self {
+        let sr = MASTER_SAMPLE_RATE;
+        Self {
+            cfg,
+            sample_rate: sr,
+            hpf_coeffs: BiquadCoeffs::butterworth_high_pass(cfg.high_pass_hz, sr),
+            hpf_states: vec![BiquadState::default(); 2],
+            env: 0.0,
+            gate_open: false,
+            hold_remaining: 0,
+            gate_gain: if cfg.noise_gate_enabled { 0.0 } else { 1.0 },
+            mute_gain: if initial_muted { 0.0 } else { 1.0 },
+        }
+    }
+
+    /// Clear filter delay lines and envelope follower (used on device reconnect).
+    pub fn reset(&mut self) {
+        for st in &mut self.hpf_states {
+            *st = BiquadState::default();
+        }
+        self.env = 0.0;
+        self.gate_open = false;
+        self.hold_remaining = 0;
+        self.gate_gain = if self.cfg.noise_gate_enabled { 0.0 } else { 1.0 };
+    }
+
+    /// Process an interleaved `f32` PCM chunk in place.
+    pub fn process_chunk(&mut self, chunk: &mut AudioChunk, muted: bool) {
+        let channels = usize::from(chunk.channels.max(1));
+        if chunk.sample_rate != 0 && chunk.sample_rate != self.sample_rate {
+            self.sample_rate = chunk.sample_rate;
+            self.hpf_coeffs =
+                BiquadCoeffs::butterworth_high_pass(self.cfg.high_pass_hz, self.sample_rate);
+        }
+        if self.hpf_states.len() < channels {
+            self.hpf_states.resize(channels, BiquadState::default());
+        }
+
+        let sr = self.sample_rate.max(8_000) as f32;
+        let open_db = self.cfg.open_threshold_db.clamp(-80.0, -3.0);
+        let close_db = (open_db - self.cfg.hysteresis_db.clamp(0.0, 24.0)).max(-90.0);
+        let open_lin = db_to_linear(open_db);
+        let close_lin = db_to_linear(close_db);
+
+        let env_atk = exp_coeff_ms(1.0, sr);
+        let env_rel = exp_coeff_ms(50.0, sr);
+        let gate_atk = exp_coeff_ms(self.cfg.attack_ms.max(0.5), sr);
+        let gate_rel = exp_coeff_ms(self.cfg.release_ms.max(2.0), sr);
+        let hold_samples = ((self.cfg.hold_ms.max(0.0) * sr) / 1000.0).round() as u32;
+        let mute_step = 1.0 / (0.005 * sr).max(1.0);
+        let mute_target = if muted { 0.0 } else { 1.0 };
+
+        for frame in chunk.samples.chunks_exact_mut(channels) {
+            let mut peak = 0.0_f32;
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                let s = if self.cfg.high_pass_enabled {
+                    self.hpf_coeffs.process(&mut self.hpf_states[ch], *sample)
+                } else if sample.is_finite() {
+                    *sample
+                } else {
+                    0.0
+                };
+                *sample = s;
+                let a = s.abs();
+                if a > peak {
+                    peak = a;
+                }
+            }
+
+            let gate_g = if self.cfg.noise_gate_enabled {
+                if peak > self.env {
+                    self.env += (peak - self.env) * env_atk;
+                } else {
+                    self.env += (peak - self.env) * env_rel;
+                }
+
+                if !self.gate_open {
+                    if self.env >= open_lin {
+                        self.gate_open = true;
+                        self.hold_remaining = hold_samples;
+                    }
+                } else if self.env >= close_lin {
+                    self.hold_remaining = hold_samples;
+                } else if self.hold_remaining > 0 {
+                    self.hold_remaining -= 1;
+                } else {
+                    self.gate_open = false;
+                }
+
+                let target = if self.gate_open { 1.0 } else { 0.0 };
+                let coeff = if target > self.gate_gain {
+                    gate_atk
+                } else {
+                    gate_rel
+                };
+                self.gate_gain += (target - self.gate_gain) * coeff;
+                if !self.gate_open && self.gate_gain < 1e-4 {
+                    self.gate_gain = 0.0;
+                }
+                self.gate_gain
+            } else {
+                1.0
+            };
+
+            if self.mute_gain < mute_target {
+                self.mute_gain = (self.mute_gain + mute_step).min(mute_target);
+            } else if self.mute_gain > mute_target {
+                self.mute_gain = (self.mute_gain - mute_step).max(mute_target);
+            }
+
+            let total_gain = gate_g * self.mute_gain;
+            if (total_gain - 1.0).abs() > 1e-6 {
+                for sample in frame.iter_mut() {
+                    *sample *= total_gain;
+                }
+            }
+        }
+    }
+}
+
+fn db_to_linear(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+fn exp_coeff_ms(ms: f32, sample_rate: f32) -> f32 {
+    let samples = (ms * sample_rate / 1000.0).max(1.0);
+    1.0 - (-1.0 / samples).exp()
+}
+
+/// [`AudioSource`] decorator applying [`MicProcessor`] DSP and live click-free mute.
+pub struct ProcessedMicSource {
+    inner: Box<dyn AudioSource>,
+    processor: MicProcessor,
+    muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ProcessedMicSource {
+    pub fn new(
+        inner: Box<dyn AudioSource>,
+        cfg: MicDspConfig,
+        muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let initial_muted = muted.load(std::sync::atomic::Ordering::Relaxed);
+        Self {
+            inner,
+            processor: MicProcessor::new(cfg, initial_muted),
+            muted,
+        }
+    }
+}
+
+impl AudioSource for ProcessedMicSource {
+    fn kind(&self) -> &StemKind {
+        self.inner.kind()
+    }
+
+    fn drain_chunks(&mut self) -> Result<Vec<AudioChunk>, AudioSourceError> {
+        let mut chunks = self.inner.drain_chunks()?;
+        let is_muted = self.muted.load(std::sync::atomic::Ordering::Relaxed);
+        for chunk in &mut chunks {
+            self.processor.process_chunk(chunk, is_muted);
+        }
+        Ok(chunks)
+    }
+
+    fn reconnect(&mut self) -> Result<(), AudioSourceError> {
+        let res = self.inner.reconnect();
+        if res.is_ok() {
+            self.processor.reset();
+        }
+        res
+    }
+}
+
 /// C1-smooth soft clipper preventing harsh digital wrap/clipping above `0.95`.
 pub fn soft_clip(x: f32) -> f32 {
     if !x.is_finite() {
@@ -931,5 +1205,111 @@ mod tests {
             .expect("drain succeeds");
         assert!(!packets.is_empty());
         assert!(packets.iter().all(|pkt| pkt.stream() == 1));
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        (sum_sq / samples.len() as f32).sqrt()
+    }
+
+    fn sine_chunk(freq_hz: f32, amp: f32, frames: usize, offset: usize) -> AudioChunk {
+        let sr = MASTER_SAMPLE_RATE as f32;
+        let samples = (0..frames)
+            .map(|i| {
+                let t = (offset + i) as f32 / sr;
+                amp * (2.0 * std::f32::consts::PI * freq_hz * t).sin()
+            })
+            .collect();
+        AudioChunk {
+            pts_ns: 0,
+            samples,
+            sample_rate: MASTER_SAMPLE_RATE,
+            channels: 1,
+        }
+    }
+
+    #[test]
+    fn mic_hpf_attenuates_50hz_rumble_and_preserves_1khz_speech() {
+        let cfg = MicDspConfig {
+            high_pass_enabled: true,
+            high_pass_hz: 80.0,
+            noise_gate_enabled: false,
+            ..MicDspConfig::default()
+        };
+
+        let mut low_proc = MicProcessor::new(cfg, false);
+        let mut low_chunk = sine_chunk(50.0, 0.5, 24_000, 0);
+        low_proc.process_chunk(&mut low_chunk, false);
+        let low_in_rms = 0.5 / std::f32::consts::SQRT_2;
+        let low_out_rms = rms(&low_chunk.samples[12_000..]);
+        let low_atten_db = 20.0 * (low_out_rms / low_in_rms).log10();
+        assert!(
+            low_atten_db <= -6.0,
+            "expected 50 Hz attenuation <= -6 dB, got {low_atten_db:.2} dB"
+        );
+
+        let mut mid_proc = MicProcessor::new(cfg, false);
+        let mut mid_chunk = sine_chunk(1_000.0, 0.5, 24_000, 0);
+        mid_proc.process_chunk(&mut mid_chunk, false);
+        let mid_out_rms = rms(&mid_chunk.samples[12_000..]);
+        let mid_gain_db = 20.0 * (mid_out_rms / low_in_rms).log10();
+        assert!(
+            mid_gain_db > -0.5 && mid_gain_db < 0.5,
+            "expected 1 kHz near unity gain, got {mid_gain_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn mic_noise_gate_mutes_quiet_noise_opens_on_speech_and_holds_short_gaps() {
+        let cfg = MicDspConfig {
+            high_pass_enabled: false,
+            noise_gate_enabled: true,
+            open_threshold_db: -40.0,
+            hysteresis_db: 6.0,
+            attack_ms: 5.0,
+            hold_ms: 180.0,
+            release_ms: 150.0,
+            ..MicDspConfig::default()
+        };
+        let mut proc = MicProcessor::new(cfg, false);
+
+        // -55 dB background noise stays gated at ~0.
+        let mut quiet = sine_chunk(400.0, db_to_linear(-55.0), 12_000, 0);
+        proc.process_chunk(&mut quiet, false);
+        assert!(rms(&quiet.samples[4_000..]) < 1e-4);
+
+        // -15 dB speech opens cleanly.
+        let mut speech = sine_chunk(400.0, db_to_linear(-15.0), 12_000, 0);
+        proc.process_chunk(&mut speech, false);
+        let speech_rms = rms(&speech.samples[6_000..]);
+        assert!(speech_rms > 0.1, "expected open gate speech RMS > 0.1, got {speech_rms}");
+
+        // Short 60 ms gap (< 180 ms hold) stays open.
+        let mut short_gap = sine_chunk(400.0, db_to_linear(-30.0), 2_880, 0);
+        proc.process_chunk(&mut short_gap, false);
+        assert!(rms(&short_gap.samples[1_440..]) > 0.015);
+
+        // Long silence (1 s > hold + release) closes cleanly back to ~0.
+        let mut long_quiet = sine_chunk(400.0, db_to_linear(-55.0), 48_000, 0);
+        proc.process_chunk(&mut long_quiet, false);
+        assert!(rms(&long_quiet.samples[40_000..]) < 1e-4);
+    }
+
+    #[test]
+    fn mic_mute_ramp_transitions_smoothly_to_silence_and_back() {
+        let mut proc = MicProcessor::new(MicDspConfig::default(), false);
+        let mut mute_chunk = sine_chunk(440.0, 0.5, 4_800, 0); // 100 ms
+        proc.process_chunk(&mut mute_chunk, true);
+        // First sample shouldn't jump directly to 0 (ramping over 5 ms = 240 samples).
+        assert!(mute_chunk.samples[1].abs() > 0.0);
+        // Tail after 5 ms ramp is exact silence.
+        assert!(mute_chunk.samples[1_000..].iter().all(|&s| s == 0.0));
+
+        let mut unmute_chunk = sine_chunk(440.0, 0.5, 4_800, 0);
+        proc.process_chunk(&mut unmute_chunk, false);
+        assert!(rms(&unmute_chunk.samples[1_000..]) > 0.3);
     }
 }

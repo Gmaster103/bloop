@@ -418,6 +418,7 @@
                 playsinline
                 preload="metadata"
               ></video>
+              <span id="preview-rate-pill" class="preview-rate-pill hidden" aria-live="polite">1×</span>
               <div id="preview-overlay" class="preview-overlay hidden">
                 <div class="spinner" id="preview-spinner"></div>
                 <span id="preview-status-text">Generating 720p SDR preview…</span>
@@ -477,9 +478,14 @@
               <span class="sub-heading">Trim / Segment Window</span>
               <span id="trim-window-readout" class="trim-readout">Full clip</span>
             </div>
-            <div class="trim-track-wrap">
+            <div id="trim-waveform-legend" class="waveform-legend hidden" aria-label="Audio waveform stems"></div>
+            <div class="trim-track-wrap trim-waveform-wrap" id="trim-waveform-wrap">
               <div class="trim-track-bg"></div>
+              <canvas id="trim-waveform-canvas" class="trim-waveform-canvas" aria-hidden="true"></canvas>
+              <div id="trim-mask-left" class="trim-mask trim-mask-left"></div>
+              <div id="trim-mask-right" class="trim-mask trim-mask-right"></div>
               <div id="trim-track-fill" class="trim-track-fill"></div>
+              <div id="trim-playhead" class="trim-playhead hidden"></div>
               <input
                 id="trim-in-slider"
                 class="trim-range-input"
@@ -533,6 +539,9 @@
                 Reset
               </button>
             </div>
+            <p class="shortcut-legend" aria-label="Player keyboard shortcuts">
+              Space Play · I/O Trim · Shift+I/O Jump · ,/. Frame · J/K/L Shuttle · [/] ±1s
+            </p>
 
             <div class="trim-save-box">
               <div class="trim-mode-grid" role="radiogroup" aria-label="Trim mode">
@@ -1050,6 +1059,15 @@
             <input type="checkbox" id="transport-audio-mic" />
             <span>Mic</span>
           </label>
+          <button
+            id="btn-transport-mic-mute"
+            type="button"
+            class="mic-live-pill hidden"
+            aria-pressed="false"
+            data-tooltip="Live microphone status. Click to toggle mute in Open Mic mode; use your Mic hotkey for Push-to-Talk / Push-to-Mute."
+          >
+            Mic Live
+          </button>
         </div>
 
         <div class="transport-center">
@@ -1377,8 +1395,53 @@
                   </div>
                   <div class="vu-row">
                     <span class="vu-label">Mic</span>
-                    <div class="vu-track">
+                    <div class="vu-track vu-track-mic">
+                      <div id="vu-mic-gate-zone" class="vu-gate-zone hidden"></div>
                       <div id="vu-input-bar" class="vu-fill"></div>
+                      <div id="vu-mic-gate-marker" class="vu-gate-marker hidden"></div>
+                    </div>
+                    <span id="vu-mic-db-pill" class="vu-db-pill">— dB</span>
+                  </div>
+                </div>
+
+                <div class="sub-box">
+                  <div class="field-row">
+                    <span class="sub-heading">Microphone Control &amp; DSP</span>
+                    <span class="setting-caption">Pure Rust · 0 ms latency</span>
+                  </div>
+                  <div class="field-col">
+                    <label for="prof-mic-control-mode">Mic Control Mode</label>
+                    <select id="prof-mic-control-mode" data-tooltip="Open Mic toggles mute on hotkey press. Push-to-Talk keeps the mic muted except while held. Push-to-Mute mutes only while held.">
+                      <option value="open_mic">Open Mic (Toggle Mute)</option>
+                      <option value="push_to_talk">Push-to-Talk (hold hotkey)</option>
+                      <option value="push_to_mute">Push-to-Mute (hold hotkey)</option>
+                    </select>
+                  </div>
+                  <div class="field-grid-2">
+                    <label class="checkbox-row" data-tooltip="2nd-order Butterworth 80 Hz high-pass filter cutting desk rumble and plosives.">
+                      <input type="checkbox" id="prof-mic-high-pass" />
+                      <span>High-Pass Filter (80 Hz)</span>
+                    </label>
+                    <label class="checkbox-row" data-tooltip="Hysteresis noise gate silencing keyboard clicks and fan hum during quiet gaps.">
+                      <input type="checkbox" id="prof-mic-gate-enabled" />
+                      <span>Enable Noise Gate</span>
+                    </label>
+                  </div>
+                  <div class="field-col">
+                    <div class="field-row">
+                      <label for="prof-mic-gate-threshold">Gate Open Threshold</label>
+                      <span id="prof-mic-gate-threshold-val" class="trim-readout">-40 dB</span>
+                    </div>
+                    <input id="prof-mic-gate-threshold" type="range" min="-70" max="-10" step="1" value="-40" data-tooltip="Speak at normal volume and watch the vertical marker on the Mic VU meter above." />
+                  </div>
+                  <div class="field-grid-2">
+                    <div class="field-col">
+                      <label for="prof-mic-gate-hold">Gate Hold (ms)</label>
+                      <input id="prof-mic-gate-hold" type="number" min="20" max="1000" step="10" value="180" data-tooltip="Keeps the gate open briefly after speech stops to avoid cutting word tails." />
+                    </div>
+                    <div class="field-col">
+                      <label for="prof-mic-gate-release">Gate Release (ms)</label>
+                      <input id="prof-mic-gate-release" type="number" min="20" max="1000" step="10" value="150" data-tooltip="Fade-out time after hold expires." />
                     </div>
                   </div>
                 </div>
@@ -1420,6 +1483,8 @@
                       <option value="recording_start">Rec Start</option>
                       <option value="recording_stop">Rec Stop</option>
                       <option value="screenshot">Screenshot</option>
+                      <option value="mic_mute">Mic Mute</option>
+                      <option value="mic_unmute">Mic Unmute</option>
                     </select>
                     <button id="btn-test-sound-cue" type="button" class="btn btn-secondary btn-xs">Test</button>
                   </div>
@@ -1484,6 +1549,22 @@
                   </div>
                 </div>
                 <p id="set-free-disk-readout" class="setting-caption">Free space on library volume: —</p>
+
+                <div id="quota-usage-box" class="sub-box">
+                  <div class="field-row">
+                    <span class="sub-heading">Clip Folder Quota &amp; Auto-Prune</span>
+                    <button id="btn-prune-quota-now" type="button" class="btn btn-secondary btn-xs" data-tooltip="Move oldest non-favorite clips to the Windows Recycle Bin to fit within the quota.">Prune Now</button>
+                  </div>
+                  <div class="field-col">
+                    <label for="set-clip-quota-gib">Max Clips Size (GiB, blank = unlimited)</label>
+                    <input id="set-clip-quota-gib" type="number" min="5" max="10000" step="1" placeholder="Unlimited" data-tooltip="Off by default. When set, oldest non-favorite clips move to the Windows Recycle Bin automatically after saving and at startup. Favorites ★ and screenshots are never pruned." />
+                  </div>
+                  <div class="quota-bar" aria-hidden="true">
+                    <div id="quota-bar-fav" class="quota-bar-fav"></div>
+                    <div id="quota-bar-prunable" class="quota-bar-prunable"></div>
+                  </div>
+                  <p id="quota-usage-readout" class="setting-caption">Loading clip disk usage…</p>
+                </div>
 
                 <div class="field-row"><span class="sub-heading">Game Detection &amp; Naming</span></div>
                 <label class="checkbox-row" data-tooltip="Inspects the topmost window on the captured monitor offline (no hooks, no network) to name files and tag clips/screenshots.">
@@ -1674,6 +1755,11 @@
                     <span>Open Library</span>
                     <input id="hk-open-lib" type="text" data-hk-action="open_library" />
                     <button type="button" class="btn btn-secondary btn-xs hk-record-btn" data-hk-record="hk-open-lib">Record</button>
+                  </div>
+                  <div class="hk-row">
+                    <span>Mic Mute / Push-to-Talk</span>
+                    <input id="hk-mic-control" type="text" placeholder="Unassigned" data-hk-action="mic_control" />
+                    <button type="button" class="btn btn-secondary btn-xs hk-record-btn" data-hk-record="hk-mic-control">Record</button>
                   </div>
                 </div>
 

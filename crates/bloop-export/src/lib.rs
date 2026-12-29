@@ -8,6 +8,7 @@ pub mod runner;
 pub mod screenshot;
 pub mod tonemap;
 pub mod trim;
+pub mod waveform;
 
 pub use fit::{compute_fit, DiscordPlan, FitEstimate, UploadCapTable};
 pub use preset::{AudioMixOptions, ExportPreset, TikTokReframe};
@@ -38,3 +39,4 @@ pub use trim::{
     default_trimmed_path, probe_keyframes, snap_start_to_keyframe, trim_clip,
     trim_clip_with_options, TrimMode, TrimRange, TrimResult,
 };
+pub use waveform::{compute_waveform_peaks, extract_clip_waveform, ClipWaveform, WaveformStem};

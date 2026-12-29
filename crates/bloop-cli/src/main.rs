@@ -533,7 +533,7 @@ fn handle_action(
                 Err(err) => eprintln!("screenshot failed: {err}"),
             }
         }
-        Action::ScreenshotRegion | Action::OpenLibrary => {}
+        Action::ScreenshotRegion | Action::OpenLibrary | Action::MicControl => {}
     }
     Ok(())
 }

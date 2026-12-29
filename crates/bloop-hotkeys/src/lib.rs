@@ -12,7 +12,7 @@ use std::fmt;
 pub mod win;
 
 #[cfg(windows)]
-pub use win::{ActionReceiver, HotkeyError, HotkeyListener};
+pub use win::{ActionReceiver, EventReceiver, HotkeyError, HotkeyListener};
 
 /// What a hotkey asks the application to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,17 +27,27 @@ pub enum Action {
     ScreenshotRegion,
     /// Show the library window.
     OpenLibrary,
+    /// Toggle mic mute or drive Push-to-Talk / Push-to-Mute on press/release.
+    MicControl,
+}
+
+/// Press or release transition for a global hotkey binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionEvent {
+    pub action: Action,
+    pub pressed: bool,
 }
 
 impl Action {
     /// All configurable hotkey actions in canonical UI/settings order.
-    pub fn all() -> [Action; 5] {
+    pub fn all() -> [Action; 6] {
         [
             Action::SaveClip,
             Action::ToggleRecording,
             Action::ScreenshotFull,
             Action::ScreenshotRegion,
             Action::OpenLibrary,
+            Action::MicControl,
         ]
     }
 
@@ -49,6 +59,7 @@ impl Action {
             Action::ScreenshotFull => "screenshot_full",
             Action::ScreenshotRegion => "screenshot_region",
             Action::OpenLibrary => "open_library",
+            Action::MicControl => "mic_control",
         }
     }
 }

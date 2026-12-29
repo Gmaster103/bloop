@@ -37,14 +37,14 @@ impl AppHotkeyManager {
             return Ok(conflicts);
         }
 
-        let (listener, receiver) =
-            HotkeyListener::start(binds).map_err(|e| format!("global hotkeys unavailable: {e}"))?;
+        let (listener, receiver) = HotkeyListener::start_events(binds)
+            .map_err(|e| format!("global hotkeys unavailable: {e}"))?;
 
         let dispatch_thread = thread::Builder::new()
             .name("bloop-hotkey-dispatch".to_string())
             .spawn(move || {
-                while let Ok(action) = receiver.recv() {
-                    state.dispatch_hotkey_action(action);
+                while let Ok(event) = receiver.recv() {
+                    state.dispatch_hotkey_event(event);
                 }
             })
             .map_err(|e| format!("failed to spawn hotkey dispatcher: {e}"))?;

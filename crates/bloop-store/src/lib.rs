@@ -269,6 +269,16 @@ pub struct LibraryStore {
     conn: Connection,
 }
 
+/// Disk usage summary across indexed clips for quota reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QuotaUsage {
+    pub total_clip_bytes: u64,
+    pub protected_favorite_bytes: u64,
+    pub prunable_clip_bytes: u64,
+    pub total_clips: usize,
+    pub favorite_clips: usize,
+}
+
 impl LibraryStore {
     /// Open or initialize the SQLite library index at `db_path` (creating
     /// parent directories if missing and enabling WAL mode).
@@ -1290,6 +1300,69 @@ impl LibraryStore {
         Ok(removed)
     }
 
+    /// Compute total, favorite-protected, and prunable bytes across all indexed clips.
+    pub fn clip_quota_usage(&self) -> Result<QuotaUsage, StoreError> {
+        let mut stmt = self.conn.prepare("SELECT bytes, favorite FROM clips")?;
+        let mut usage = QuotaUsage::default();
+        let rows = stmt.query_map([], |row| {
+            let bytes_i64: i64 = row.get(0)?;
+            let fav_i: i32 = row.get(1)?;
+            Ok((u64::try_from(bytes_i64.max(0)).unwrap_or(0), fav_i != 0))
+        })?;
+        for row in rows {
+            let (bytes, fav) = row?;
+            usage.total_clips += 1;
+            usage.total_clip_bytes = usage.total_clip_bytes.saturating_add(bytes);
+            if fav {
+                usage.favorite_clips += 1;
+                usage.protected_favorite_bytes =
+                    usage.protected_favorite_bytes.saturating_add(bytes);
+            } else {
+                usage.prunable_clip_bytes = usage.prunable_clip_bytes.saturating_add(bytes);
+            }
+        }
+        Ok(usage)
+    }
+
+    /// Select the oldest non-favorite clips that must be moved to the Recycle Bin
+    /// to bring total indexed clip size at or below `quota_bytes`.
+    /// Never selects favorites (`favorite = 1`), screenshots, or `protect_clip_id`.
+    pub fn select_clips_to_prune_for_quota(
+        &self,
+        quota_bytes: u64,
+        protect_clip_id: Option<i64>,
+    ) -> Result<Vec<ClipRecord>, StoreError> {
+        let usage = self.clip_quota_usage()?;
+        if usage.total_clip_bytes <= quota_bytes {
+            return Ok(Vec::new());
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, title, created_at_s, start_ns, duration_ns, bytes, \
+             is_hdr, peak_nits, sdr_white_nits, truncated, poster_path, proxy_path, proxy_status, \
+             game, exe_name, favorite \
+             FROM clips \
+             WHERE favorite = 0 \
+             ORDER BY created_at_s ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_record)?;
+
+        let mut remaining = usage.total_clip_bytes;
+        let mut selected = Vec::new();
+        for row in rows {
+            if remaining <= quota_bytes {
+                break;
+            }
+            let rec = row?;
+            if protect_clip_id == Some(rec.id) {
+                continue;
+            }
+            remaining = remaining.saturating_sub(rec.bytes);
+            selected.push(rec);
+        }
+        Ok(selected)
+    }
+
     fn get_by_path(&self, path: &str) -> Result<Option<ClipRecord>, StoreError> {
         self.conn
             .query_row(
@@ -1679,6 +1752,13 @@ pub fn proxy_path(cache_dir: &Path, clip_id: i64) -> PathBuf {
     cache_dir
         .join("proxies")
         .join(format!("clip-{clip_id}.mp4"))
+}
+
+/// Canonical cached waveform JSON location inside `cache_dir`.
+pub fn waveform_path(cache_dir: &Path, clip_id: i64) -> PathBuf {
+    cache_dir
+        .join("waveforms")
+        .join(format!("waveform-{clip_id}.json"))
 }
 
 fn row_to_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> {
